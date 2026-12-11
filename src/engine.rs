@@ -2,35 +2,36 @@
 //! layers, and the mixture of experts. The structure follows llama.cpp's qwen4exp graph.
 
 use crate::cache::{Cache, WORDS_BYTES};
+use crate::prefill::Batch;
 use crate::cuda::{Arg, Gpu, Kernel, Mem, Res, Ring};
 use crate::gguf::{Model, Tensor};
 use crate::quant::{self, Kind};
 use crate::weights::Matrix;
 use std::collections::HashMap;
 
-const D: usize = 2048;
-const HC: usize = 4;
-const WIDE: usize = D * HC;
-const EPS: f32 = 1e-6;
-const ROPE_BASE: f32 = 1e7;
+pub(crate) const D: usize = 2048;
+pub(crate) const HC: usize = 4;
+pub(crate) const WIDE: usize = D * HC;
+pub(crate) const EPS: f32 = 1e-6;
+pub(crate) const ROPE_BASE: f32 = 1e7;
 const ROPE_DIMS: i32 = 64;
-const LAYERS: usize = 40;
+pub(crate) const LAYERS: usize = 40;
 
 /// One hyper-connection mixer: norm weight, down (+ inject) and up matrices.
-struct Mixer {
-    norm: Mem,
-    down: Matrix,
-    up: Matrix,
+pub(crate) struct Mixer {
+    pub norm: Mem,
+    pub down: Matrix,
+    pub up: Matrix,
 }
 
-enum Mix {
+pub(crate) enum Mix {
     /// Gated DeltaNet with its convolution history and state.
     Delta { qkvz: Matrix, beta_alpha: Matrix, dt: Mem, a: Mem, conv: Mem, norm: Mem, out: Matrix, history: Mem, state: Mem },
     /// Full attention with its key/value cache.
     Attention { q: Matrix, k: Matrix, v: Matrix, q_norm: Mem, k_norm: Mem, out: Matrix, keys: Mem, values: Mem },
 }
 
-struct Ple {
+pub(crate) struct Ple {
     key: Matrix,
     value: Matrix,
     norm_key: Mem,
@@ -41,18 +42,19 @@ struct Ple {
     history: Mem,
 }
 
-struct Layer {
-    attn_mixer: Mixer,
-    mix: Mix,
-    ple: Option<Ple>,
-    ffn_mixer: Mixer,
-    router: Matrix,
-    shared_pick: Matrix,
-    shared_gate: Matrix,
-    shared_up: Matrix,
-    shared_down: Matrix,
-    experts: [Tensor; 3],
-    expert_run: [Kernel; 3],
+pub(crate) struct Layer {
+    pub attn_mixer: Mixer,
+    pub mix: Mix,
+    pub ple: Option<Ple>,
+    pub ffn_mixer: Mixer,
+    pub router: Matrix,
+    pub shared_pick: Matrix,
+    pub shared_gate: Matrix,
+    pub shared_up: Matrix,
+    pub shared_down: Matrix,
+    pub experts: [Tensor; 3],
+    pub expert_run: [Kernel; 3],
+    pub expert_run_block: [Kernel; 3],
 }
 
 /// Working vectors of the token in flight.
@@ -82,9 +84,10 @@ struct Scratch {
 }
 
 pub struct Engine<'g> {
-    gpu: &'g Gpu,
+    pub(crate) gpu: &'g Gpu,
     pub model: &'g Model,
-    layers: Vec<Layer>,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) batch: Option<Batch>,
     head: Mixer,
     output: Matrix,
     s: Scratch,
@@ -160,7 +163,8 @@ fn suffix(kind: Kind) -> Res<&'static str> {
     })
 }
 
-const KERNELS: [&str; 18] = [
+const KERNELS: [&str; 33] = [
+    "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_scores_b", "attn_softmax_b", "attn_apply_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
     "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2",
 ];
@@ -233,6 +237,11 @@ impl<'g> Engine<'g> {
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
                 shared_up: matrix(&n("ffn_up_shexp.weight"))?,
                 shared_down: matrix(&n("ffn_down_shexp.weight"))?,
+                expert_run_block: [
+                    gpu.kernel(&format!("inb_ada_{}", suffix(experts[0].kind)?))?,
+                    gpu.kernel(&format!("inb_ada_{}", suffix(experts[1].kind)?))?,
+                    gpu.kernel(&format!("downb_ada_{}", suffix(experts[2].kind)?))?,
+                ],
                 experts,
                 expert_run,
             });
@@ -278,6 +287,7 @@ impl<'g> Engine<'g> {
             heads_per_gram: model.int("qwen4exp.ple.heads_per_ngram")? as usize,
             eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
         };
+        let batch = Some(Batch::new(context)?);
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
         let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache })?;
@@ -285,7 +295,7 @@ impl<'g> Engine<'g> {
             l.experts.iter().for_each(|t| model.prefetch(t));
         }
         gpu.sync()?;
-        Ok(Engine { gpu, model, layers, head, output, s, ring: Ring::new(1 << 16)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], eos, ple_hash })
+        Ok(Engine { gpu, model, layers, batch, head, output, s, ring: Ring::new(1 << 16)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], eos, ple_hash })
     }
 
     pub fn eos(&self) -> u32 {
@@ -311,7 +321,7 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
-    fn mark(&self, section: &'static str) -> Res<()> {
+    pub(crate) fn mark(&self, section: &'static str) -> Res<()> {
         if crate::profile::on() {
             self.gpu.sync()?;
             crate::profile::mark(section);
@@ -319,16 +329,16 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
-    fn run(&self, name: &str, blocks: usize, threads: u32, args: &[Arg]) -> Res<()> {
+    pub(crate) fn run(&self, name: &str, blocks: usize, threads: u32, args: &[Arg]) -> Res<()> {
         self.k[name].launch(blocks as u32, threads, args)
     }
 
     /// An element-wise kernel over `n` items.
-    fn each(&self, name: &str, n: usize, args: &[Arg]) -> Res<()> {
+    pub(crate) fn each(&self, name: &str, n: usize, args: &[Arg]) -> Res<()> {
         self.run(name, n.div_ceil(256), 256, args)
     }
 
-    fn norm(&self, x: u64, w: u64, out: u64, n: usize, group: usize, wlen: usize) -> Res<()> {
+    pub(crate) fn norm(&self, x: u64, w: u64, out: u64, n: usize, group: usize, wlen: usize) -> Res<()> {
         self.run("rms_w", n / group, group.min(256) as u32, &[Arg::Ptr(x), Arg::Ptr(w), Arg::Ptr(out), Arg::I32(group as i32), Arg::I32(wlen as i32), Arg::F32(EPS)])
     }
 
@@ -366,7 +376,7 @@ impl<'g> Engine<'g> {
         self.s.res.write(0, v)
     }
 
-    fn per_layer_embedding(&self, p: &Ple) -> Res<()> {
+    pub(crate) fn per_layer_embedding(&self, p: &Ple) -> Res<()> {
         let table = self.model.tensor("per_layer_token_embd.weight")?;
         let (values, bytes) = table.kind.block();
         let (dim, row) = (table.shape[0], table.shape[0] / values * bytes);
@@ -461,6 +471,9 @@ impl<'g> Engine<'g> {
         self.chosen = ids;
         let mut tables = [0u64; 48];
         for (m, t) in l.experts.iter().enumerate() {
+            if m == 0 {
+                self.cache.begin();
+            }
             let slots = self.cache.get(self.gpu, self.model, t, il, m as u32, &ids)?;
             for (i, p) in slots.into_iter().enumerate() {
                 tables[m * 16 + i] = p;
@@ -531,6 +544,11 @@ impl<'g> Engine<'g> {
         self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
         self.s.logits.read(out)?;
         self.mark("output head")
+    }
+
+    /// The single-token residual buffer.
+    pub(crate) fn residual_ptr(&self) -> u64 {
+        self.s.res.ptr
     }
 
     /// Feeds one token; fills `out` with the next token's scores if given.

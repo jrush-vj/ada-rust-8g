@@ -163,6 +163,22 @@ impl Matrix {
         })
     }
 
+    /// The f32 weights, if the matrix is held that way.
+    pub fn full(&self) -> Option<u64> {
+        match &self.data {
+            Data::Full(w) => Some(w.ptr),
+            Data::Quant { .. } => None,
+        }
+    }
+
+    /// (bytes, scales, offsets or null, weights per scale) of a quantised matrix.
+    pub fn parts(&self) -> Option<(u64, u64, u64, usize)> {
+        match &self.data {
+            Data::Quant { q, scales, offsets, bs } => Some((q.ptr, scales.ptr, offsets.as_ref().map_or(0, |o| o.ptr), *bs)),
+            Data::Full(_) => None,
+        }
+    }
+
     /// out = W x, queued.
     pub fn mul(&self, x: u64, out: u64) -> Res<()> {
         let blocks = self.rows.div_ceil(8).min(192) as u32;

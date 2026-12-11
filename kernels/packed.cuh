@@ -125,7 +125,53 @@ static __device__ void packed_down(const uint64_t * words, const uint64_t * scal
     }
 }
 
+// A block of tokens: the words/scales tables hold 8 entries per token.
+template <class Dec>
+static __device__ void packed_in_b(const uint64_t * words, const uint64_t * scales, const float * __restrict__ x,
+                                   float * __restrict__ out, int count) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * EXPERTS * 512; w += stride) {
+        const int t = w / (EXPERTS * 512), e = (w / 512) % EXPERTS, r = w % 512;
+        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + (size_t) r * 8 * 32,
+                                                 (const float *) scales[t * EXPERTS + e] + (size_t) r * 8,
+                                                 x + (size_t) t * 2048, grid, 8, lane));
+        if (lane == 0) out[w] = v;
+    }
+}
+
+template <class Dec>
+static __device__ void packed_down_b(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
+                                     const float * __restrict__ score, float * __restrict__ out, int count) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * 2048; w += stride) {
+        const int t = w / 2048, r = w % 2048;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < EXPERTS; ++e) {
+            acc += score[t * EXPERTS + e] * packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + (size_t) r * 2 * 32,
+                                                            (const float *) scales[t * EXPERTS + e] + (size_t) r * 2,
+                                                            h + ((size_t) t * EXPERTS + e) * 512, grid, 2, lane);
+        }
+        const float v = warp_sum(acc);
+        if (lane == 0) out[w] = v;
+    }
+}
+
 #define PACKED_KERNELS(name, Dec)                                                                                  \
+    extern "C" __global__ void inb_##name(const uint64_t * w, const uint64_t * sc, const float * x, float * out,  \
+                                          int count) {                                                            \
+        packed_in_b<Dec>(w, sc, x, out, count);                                                                   \
+    }                                                                                                             \
+    extern "C" __global__ void downb_##name(const uint64_t * w, const uint64_t * sc, const float * h,             \
+                                            const float * s, float * out, int count) {                            \
+        packed_down_b<Dec>(w, sc, h, s, out, count);                                                              \
+    }                                                                                                             \
     extern "C" __global__ void in_##name(const uint64_t * w, const uint64_t * sc, const float * x, float * out,   \
                                          int cols, int rows) {                                                     \
         packed_in<Dec>(w, sc, x, out, cols, rows);                                                                 \

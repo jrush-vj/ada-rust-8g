@@ -79,9 +79,7 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
     let mut sampler = Sampler::new();
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
-    for (i, &t) in prompt.iter().enumerate().skip(from) {
-        engine.step(t, (i + 1 == prompt.len()).then_some(&mut logits[..]))?;
-    }
+    feed(engine, &prompt[from..], &mut logits)?;
     stats.prompt_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut pending = Vec::new();
@@ -151,6 +149,66 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool) -> Res<()> {
         stats.generated as f64 / stats.seconds,
         100.0 * engine.cache.hits as f64 / (engine.cache.hits + engine.cache.misses).max(1) as f64
     );
+    Ok(())
+}
+
+/// Feeds a prompt, in blocks where there is enough of it, and leaves the scores after its last token in `logits`.
+fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
+    let mut blocks = prompt.chunks(crate::prefill::block_size()).peekable();
+    while let Some(block) = blocks.next() {
+        let last = blocks.peek().is_none();
+        // A handful of tokens are quicker one at a time.
+        if block.len() < 4 {
+            for (i, &t) in block.iter().enumerate() {
+                engine.step(t, (last && i + 1 == block.len()).then_some(&mut logits[..]))?;
+            }
+        } else {
+            engine.prefill_block(block, last.then_some(&mut logits[..]))?;
+        }
+    }
+    Ok(())
+}
+
+/// The block path must leave the same state and give the same scores as one token at a time.
+pub fn check_prefill(path: &str, text: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let tokenizer = Tokenizer::load(&model)?;
+    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let ids = tokenizer.encode(&chat_prompt(&[("user".into(), text.into())]))?;
+    let (mut one, mut block) = (vec![0f32; engine.vocab], vec![0f32; engine.vocab]);
+    let start = Instant::now();
+    for (i, &t) in ids.iter().enumerate() {
+        engine.step(t, (i + 1 == ids.len()).then_some(&mut one[..]))?;
+    }
+    let slow = start.elapsed().as_secs_f64();
+    let probe = ids[ids.len() - 1];
+    let mut one_after = vec![0f32; engine.vocab];
+    engine.step(probe, Some(&mut one_after))?;
+    engine.reset()?;
+    // Two calls, so the second starts from state the first left behind.
+    let cut = ids.len() / 2 + 3;
+    let start = Instant::now();
+    let mut unused = vec![0f32; engine.vocab];
+    feed(&mut engine, &ids[..cut], &mut unused)?;
+    feed(&mut engine, &ids[cut..], &mut block)?;
+    let fast = start.elapsed().as_secs_f64();
+    if crate::profile::on() {
+        crate::profile::report(ids.len());
+    }
+    let mut block_after = vec![0f32; engine.vocab];
+    engine.step(probe, Some(&mut block_after))?;
+    let top = |l: &[f32]| {
+        let mut i: Vec<usize> = (0..l.len()).collect();
+        i.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        i.truncate(5);
+        i
+    };
+    println!("{} tokens: one at a time {slow:.2} s, in blocks {fast:.2} s ({:.0} tok/s)", ids.len(), ids.len() as f64 / fast);
+    for (label, a, b) in [("after the prompt", &one, &block), ("one token later", &one_after, &block_after)] {
+        let norm = a.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+        println!("{label}: scores differ by {:.1e}; top five {:?} and {:?}", distance(a, b) / norm, top(a), top(b));
+    }
     Ok(())
 }
 

@@ -61,6 +61,9 @@ fn main() {
     println!("cargo:rustc-link-lib=ggml-base");
     println!("cargo:rustc-link-search=native=/usr/lib");
     println!("cargo:rustc-link-lib=cuda");
+    println!("cargo:rustc-link-search=native={cuda}/lib64");
+    println!("cargo:rustc-link-lib=cublas");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{ggml}");
     println!("cargo:rerun-if-changed=kernels");
 }

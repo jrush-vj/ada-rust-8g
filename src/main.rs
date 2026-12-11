@@ -1,3 +1,4 @@
+mod blas;
 mod cache;
 mod commands;
 mod cuda;
@@ -8,6 +9,7 @@ mod gguf;
 mod loader;
 mod moe;
 mod pack;
+mod prefill;
 mod probe;
 mod profile;
 mod quant;

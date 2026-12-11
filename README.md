@@ -8,12 +8,14 @@ The host is Rust; GPU kernels are CUDA.
 
 ## Speed against Vibed Strata (same laptop, same model file, 2026-12-11)
 
-| | ada | Vibed Strata |
+| Through the server | ada | Vibed Strata |
 |---|---|---|
-| Decode, 256 tokens | 34 to 35 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 47 tok/s | 770 to 970 tok/s |
+| Decode | 29 to 33 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 185 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 171 tok/s | |
 
-Vibed uses MTP speculative decoding and processes prompts in batches. ada does neither yet.
+The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
+decoding and much larger prompt blocks (4096).
 
 ## Use
 
@@ -22,7 +24,8 @@ ada run MODEL.gguf "Explain why the sky is blue." -n 200
 ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or not
 ```
 
-Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_PROFILE=1` prints time per part.
+Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
+512), `ADA_PROFILE=1` prints time per part.
 
 Limits: text only; context 4096; beyond 2048 positions attention reads every token where llama.cpp selects blocks;
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
@@ -36,6 +39,7 @@ one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it
 | Tokenizer (qwen35 / qwen4) | `tools/check_tokenizer.sh`, 44,724 tokens | identical to llama.cpp |
 | Disk to VRAM, cold cache | `ada load`, 5.4 GB | 4.4 GB/s (memory map: 2.9 to 3.4; drive limit 4.6) |
 | All 40 layers | `ada verify-model`, layer by layer against llama.cpp | every layer's two halves within 10%; same top five next tokens; router agrees in 7442/7496 slots, the rest near-ties |
+| Prompt processing in blocks | `ada check-prefill`, 3,160 tokens | same next-token scores as one token at a time (2e-6) |
 | MoE block: router, 8 experts, shared expert | `ada verify-moe`, inputs captured from llama.cpp, layers 0, 3, 20, 39 | same experts in 584/584 slots; 2e-7 from exact float; 1 to 3% from llama.cpp, which rounds its input to 8 bits |
 
 ## What the laptop can do (`ada probe`)
@@ -97,10 +101,17 @@ Dense weights are held as bytes plus scales (about 2.2 GB read per token), which
 Goose has no intrinsics, its exported functions may only be called from one thread, and its own threads share no
 memory, so it is not used on a hot path.
 
+## A GPU crash worth knowing about
+
+On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing
+115 W, and needed a reboot. The same prompts then ran cleanly several times at the 55 W limit. The cause is not
+established.
+
 ## Still to build, in order of payoff
 
-1. Batched prompt processing (matrix-matrix kernels, experts grouped across tokens). The largest gap.
-2. 4/5-bit dense kernels: less memory traffic, more room for experts.
+1. Prompt blocks: group experts by token so each is decoded once per block, and overlap fetching with computing.
+   Fetching experts over PCIe is the largest cost.
+2. 4/5-bit dense kernels: less memory traffic in decode, more room for experts.
 3. MTP speculative decoding.
 4. The compressed-attention block selection, and a longer context.
 

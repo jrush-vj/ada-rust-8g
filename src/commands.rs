@@ -9,7 +9,7 @@ use std::io::Read;
 use std::time::Instant;
 
 const USAGE: &str = "ada run MODEL \"prompt\" [-n N] [--temp T] [--raw]   generate text
-ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada verify-model MODEL DIR     every layer against llama.cpp (tools/refdump.cpp)
+ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada check-prefill MODEL TEXT  block prompt processing against one token at a time\nada verify-model MODEL DIR     every layer against llama.cpp (tools/refdump.cpp)
 ada inspect MODEL.gguf          what is in a model (give the first file of a split one)
 ada check-quant MODEL.gguf     decode every tensor and compare with ggml, bit for bit
 ada load MODEL.gguf            time loading the weights from disk into GPU memory
@@ -200,6 +200,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let mut engine = crate::engine::Engine::load(&gpu, &model, run::CONTEXT, run::cache_bytes())?;
             crate::server::serve(&mut engine, &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
         }
+        "check-prefill" => run::check_prefill(need()?, args.get(2).ok_or("give a prompt")?),
         "verify-model" => run::verify(need()?, args.get(2).ok_or("give the capture directory")?),
         "inspect" => inspect(need()?),
         "check-quant" => check_quant(need()?),

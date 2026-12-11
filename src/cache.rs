@@ -58,10 +58,14 @@ impl Cache {
         self.slots
     }
 
+    /// Starts a group of lookups: no slot returned from here on is evicted until the next call to this.
+    pub fn begin(&mut self) {
+        self.clock += 1;
+    }
+
     /// Device addresses of the slots holding `ids` of one expert tensor, loading what is missing. The same slots are
     /// never evicted within one call.
     pub fn get(&mut self, gpu: &Gpu, model: &Model, t: &Tensor, layer: usize, matrix: u32, ids: &[usize; 8]) -> Res<[u64; 8]> {
-        self.clock += 1;
         let mut out = [0u64; 8];
         let mut wanted = Vec::new();
         for (i, &e) in ids.iter().enumerate() {
