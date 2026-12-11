@@ -1,25 +1,21 @@
 //! The routed experts of one layer on the GPU: load, run, verify against ggml, and time.
 
 use crate::cuda::{Arg, Gpu, Kernel, Mem, Res};
-use crate::gguf::{row_bytes, Model};
+use crate::gguf::{Model, Tensor};
+use crate::quant::{self, Kind};
 use std::time::Instant;
 
 pub const EXPERTS: usize = 8;
 
-extern "C" {
-    fn ada_to_float(kind: i32, src: *const u8, dst: *mut f32, n: i64);
-}
-
-fn kernel_suffix(kind: i32) -> Res<&'static str> {
-    // ggml_type ids
+fn kernel_suffix(kind: Kind) -> Res<&'static str> {
     Ok(match kind {
-        16 => "iq2_xxs",
-        17 => "iq2_xs",
-        18 => "iq3_xxs",
-        21 => "iq3_s",
-        22 => "iq2_s",
-        29 => "iq1_m",
-        _ => return Err(format!("no GPU decoder for ggml type {kind} yet").into()),
+        Kind::Iq2Xxs => "iq2_xxs",
+        Kind::Iq2Xs => "iq2_xs",
+        Kind::Iq3Xxs => "iq3_xxs",
+        Kind::Iq3S => "iq3_s",
+        Kind::Iq2S => "iq2_s",
+        Kind::Iq1M => "iq1_m",
+        _ => return Err(format!("no GPU decoder for {kind:?} experts yet").into()),
     })
 }
 
@@ -27,6 +23,11 @@ thread_local! {
     /// Blocks per launch of the packed kernels (ADA_BLOCKS overrides, for tuning).
     static BLOCKS: std::cell::Cell<usize> = std::cell::Cell::new(
         std::env::var("ADA_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(768));
+}
+
+fn row_bytes(t: &Tensor) -> usize {
+    let (values, bytes) = t.kind.block();
+    t.shape[0] / values * bytes
 }
 
 /// One of gate / up / down: the 8 routed experts' slices, resident in VRAM.
@@ -45,16 +46,16 @@ impl Matrix {
     fn load(gpu: &Gpu, model: &Model, name: &str, ids: &[usize; EXPERTS], prefix: &str, packed: bool) -> Res<Matrix> {
         let t = model.tensor(name)?;
         let (cols, rows) = (t.shape[0], t.shape[1]);
-        let rb = row_bytes(t.kind, cols);
+        let rb = row_bytes(t);
         let slice = rb * rows;
         let data = model.data(t);
-        let packed = packed && crate::pack::block_bytes(t.kind).is_some();
+        let packed = packed && crate::pack::block_bytes(t.kind.id()).is_some();
         let table = Mem::new(8 * EXPERTS)?;
         let mut pointers = [0u64; EXPERTS];
         let (mem, scales, kernel) = if packed {
             let (mut words, mut scales) = (Vec::new(), Vec::new());
             for &e in ids {
-                crate::pack::pack(t.kind, &data[e * slice..(e + 1) * slice], &mut words, &mut scales);
+                crate::pack::pack(t.kind.id(), &data[e * slice..(e + 1) * slice], &mut words, &mut scales);
             }
             let mem = Mem::new(words.len() * 4)?;
             mem.write(0, &words)?;
@@ -190,15 +191,14 @@ pub fn pick_experts(layer: usize) -> [usize; EXPERTS] {
     std::array::from_fn(|i| (layer * 31 + i * 29 + 5) % 256)
 }
 
-/// Dense f32 rows of one expert, decoded by ggml.
+/// Dense f32 rows of one expert (the Rust decoders are checked against ggml by `ada check-quant`).
 fn reference_rows(model: &Model, name: &str, expert: usize) -> Res<(Vec<f32>, usize)> {
     let t = model.tensor(name)?;
     let (cols, rows) = (t.shape[0], t.shape[1]);
-    let slice = row_bytes(t.kind, cols) * rows;
+    let slice = row_bytes(t) * rows;
     let src = &model.data(t)[expert * slice..(expert + 1) * slice];
     let mut out = vec![0f32; cols * rows];
-    // SAFETY: src holds `rows` rows of `cols` quantised values and out has room for all of them.
-    unsafe { ada_to_float(t.kind, src.as_ptr(), out.as_mut_ptr(), (cols * rows) as i64) };
+    quant::decode(t.kind, src, &mut out);
     Ok((out, cols))
 }
 

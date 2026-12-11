@@ -6,6 +6,7 @@ description = "Inference engine for RTX 40 (Ada) laptops"
 license = "MIT"
 
 [dependencies]
+fancy-regex = "0.14"
 libc = "0.2"
 memmap2 = "0.9"
 

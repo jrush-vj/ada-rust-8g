@@ -3,31 +3,10 @@
 //! Per 256-weight block: 32 words and one f32 scale. Word `n` holds weights `8n..8n+8`, so that a warp's 32 lanes
 //! read the input vector as one contiguous kilobyte.
 
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = (h as u32 >> 15) << 31;
-    let exp = (h as u32 >> 10) & 0x1f;
-    let frac = h as u32 & 0x3ff;
-    match exp {
-        0 => {
-            let v = frac as f32 / (1 << 24) as f32;
-            if sign == 0 { v } else { -v }
-        }
-        31 => f32::from_bits(sign | 0x7f80_0000 | (frac << 13)),
-        _ => f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13)),
-    }
-}
-
-fn u16_at(b: &[u8], i: usize) -> u32 {
-    u16::from_le_bytes([b[i], b[i + 1]]) as u32
-}
-
-/// ggml's `ksigns_iq2xs`: seven stored sign bits, the eighth makes the parity even.
-fn signs7(i: u32) -> u32 {
-    i | ((i.count_ones() & 1) << 7)
-}
+use crate::quant::{f16_to_f32, signs7, u16_at};
 
 /// ggml types that have a packed form, with their block size in bytes.
-pub fn block_bytes(kind: i32) -> Option<usize> {
+pub fn block_bytes(kind: u32) -> Option<usize> {
     Some(match kind {
         16 => 66,  // IQ2_XXS
         17 => 74,  // IQ2_XS
@@ -40,7 +19,7 @@ pub fn block_bytes(kind: i32) -> Option<usize> {
 }
 
 /// `blocks` are whole blocks of `kind` in row order. Appends 32 words and one scale per block.
-pub fn pack(kind: i32, blocks: &[u8], words: &mut Vec<u32>, scales: &mut Vec<f32>) {
+pub fn pack(kind: u32, blocks: &[u8], words: &mut Vec<u32>, scales: &mut Vec<f32>) {
     let size = block_bytes(kind).expect("type has no packed form");
     for b in blocks.chunks_exact(size) {
         scales.push(match kind {

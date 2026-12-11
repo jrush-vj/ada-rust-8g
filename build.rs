@@ -4,6 +4,39 @@ fn run(cmd: &mut Command) {
     assert!(cmd.status().expect("failed to start tool").success(), "command failed: {cmd:?}");
 }
 
+/// Turns ggml-common.h's codebooks into Rust statics.
+fn tables(header: &str) -> String {
+    let wanted = ["iq2xxs_grid", "iq2xs_grid", "iq2s_grid", "iq3xxs_grid", "iq3s_grid", "kvalues_iq4nl", "iq1s_grid"];
+    let mut out = String::new();
+    let mut lines = header.lines();
+    while let Some(line) = lines.next() {
+        let Some(args) = line.strip_prefix("GGML_TABLE_BEGIN(") else { continue };
+        let mut parts = args.trim_end_matches(')').split(',').map(str::trim);
+        let (Some(ty), Some(name)) = (parts.next(), parts.next()) else { continue };
+        if !wanted.contains(&name) {
+            continue;
+        }
+        let ty = match ty {
+            "uint64_t" => "u64",
+            "uint32_t" => "u32",
+            "uint8_t" => "u8",
+            "int8_t" => "i8",
+            other => panic!("table {name} has unexpected type {other}"),
+        };
+        let body: String = lines
+            .by_ref()
+            .take_while(|l| !l.starts_with("GGML_TABLE_END"))
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect();
+        let values: Vec<&str> = body.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
+        out += &format!("pub static {name}: [{ty}; {}] = [{}];\n", values.len(), values.join(","));
+    }
+    for name in wanted {
+        assert!(out.contains(&format!("static {name}:")), "table {name} not found in ggml-common.h");
+    }
+    out
+}
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/opt/cuda".into());
@@ -20,23 +53,14 @@ fn main() {
         .arg("-o")
         .arg(out.join("kernels.fatbin")));
 
-    // The reference decoder: ggml's own CPU dequantisation, used only for verification.
-    run(Command::new("g++")
-        .args(["-O2", "-c", "-fPIC", "-I"])
-        .arg(format!("{ggml_src}/include"))
-        .arg("shim/reference.cpp")
-        .arg("-o")
-        .arg(out.join("reference.o")));
-    run(Command::new("ar").arg("rcs").arg(out.join("libreference.a")).arg(out.join("reference.o")));
+    let header = std::fs::read_to_string(format!("{ggml_src}/src/ggml-common.h")).expect("ggml-common.h");
+    std::fs::write(out.join("tables.rs"), tables(&header)).unwrap();
 
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=reference");
+    // libggml-base is the reference the decoders are checked against; the engine itself does not decode with it.
     println!("cargo:rustc-link-search=native={ggml}");
     println!("cargo:rustc-link-lib=ggml-base");
-    println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-search=native=/usr/lib");
     println!("cargo:rustc-link-lib=cuda");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{ggml}");
     println!("cargo:rerun-if-changed=kernels");
-    println!("cargo:rerun-if-changed=shim");
 }

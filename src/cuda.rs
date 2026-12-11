@@ -46,8 +46,12 @@ fn check(code: c_int, what: &str) -> Res<()> {
 static FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin"));
 
 pub struct Gpu {
+    ctx: Handle,
     module: Handle,
 }
+
+// SAFETY: CUDA contexts and modules are process-wide handles; a thread makes the context current with `bind`.
+unsafe impl Sync for Gpu {}
 
 impl Gpu {
     pub fn new() -> Res<Gpu> {
@@ -60,7 +64,13 @@ impl Gpu {
             check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?;
             check(cuModuleLoadData(&mut module, FATBIN.as_ptr().cast()), "cuModuleLoadData")?;
         }
-        Ok(Gpu { module })
+        Ok(Gpu { ctx, module })
+    }
+
+    /// Makes the GPU usable from the calling thread.
+    pub fn bind(&self) -> Res<()> {
+        // SAFETY: ctx is the retained primary context.
+        check(unsafe { cuCtxSetCurrent(self.ctx) }, "cuCtxSetCurrent")
     }
 
     pub fn kernel(&self, name: &str) -> Res<Kernel> {
@@ -97,10 +107,13 @@ impl Mem {
         check(unsafe { cuMemcpyHtoD_v2(self.ptr + offset as u64, data.as_ptr().cast(), n) }, "cuMemcpyHtoD")
     }
     pub fn read<T: Copy>(&self, data: &mut [T]) -> Res<()> {
+        self.read_at(0, data)
+    }
+    pub fn read_at<T: Copy>(&self, offset: usize, data: &mut [T]) -> Res<()> {
         let n = std::mem::size_of_val(data);
-        assert!(n <= self.bytes);
+        assert!(offset + n <= self.bytes);
         // SAFETY: bounds checked above.
-        check(unsafe { cuMemcpyDtoH_v2(data.as_mut_ptr().cast(), self.ptr, n) }, "cuMemcpyDtoH")
+        check(unsafe { cuMemcpyDtoH_v2(data.as_mut_ptr().cast(), self.ptr + offset as u64, n) }, "cuMemcpyDtoH")
     }
 }
 

@@ -3,8 +3,18 @@
 Target: Qwen4-35B-A3B (GSQ IQ3_XXS) on an i7-13650HX + RTX 4060 Laptop 8 GB + 24 GB DDR5, with higher prefill
 and decode speed than Vibed Strata.
 
-**Status: early. It does not generate text yet.** What exists is the GGUF reader, the CUDA layer, the hardware
-probes and the routed-expert (MoE) kernels, verified against ggml.
+**Status: early. It does not generate text yet.** What works: reading every Qwen GGUF here, the tokenizer, fast
+loading into VRAM, and the whole mixture-of-experts block of Qwen4. The host is Rust; GPU kernels are CUDA.
+
+## Verified
+
+| Piece | How | Result |
+|---|---|---|
+| GGUF reader | Qwen3.5-9B and three Qwen4 quants, split files included | 912 tensors opened in 12 ms |
+| 15 tensor formats, decoded in Rust | `ada check-quant` | bit-identical to ggml |
+| Tokenizer (qwen35 / qwen4) | `tools/check_tokenizer.sh`, 44,724 tokens | identical to llama.cpp |
+| Disk to VRAM, cold cache | `ada load`, 5.4 GB | 4.4 GB/s (memory map: 2.9 to 3.4; drive limit 4.6) |
+| MoE block: router, 8 experts, shared expert | `ada verify-moe`, inputs captured from llama.cpp, layers 0, 3, 20, 39 | same experts in 584/584 slots; 2e-7 from exact float; 1 to 3% from llama.cpp, which rounds its input to 8 bits |
 
 ## The bar (Vibed Strata, `bench/baseline.py`, 2026-12-11)
 
@@ -67,15 +77,15 @@ memory, so it is not used on a hot path.
 
 ## Still to build, in order
 
-1. A reference dumper: llama.cpp's intermediate tensors for a fixed prompt, so each block is checked on real data.
-2. The full MoE block: router, shared experts, expert VRAM cache with PCIe streaming.
-3. Hyper-connections and per-layer embeddings.
-4. The 30 gated DeltaNet layers.
-5. The 10 compressed full-attention layers.
-6. Tokenizer, sampler, server API.
-7. Prefill paths (batched matrix-matrix kernels), then MTP speculative decoding.
+1. Expert VRAM cache with PCIe streaming (every expert will not fit).
+2. Hyper-connections and per-layer embeddings.
+3. The 30 gated DeltaNet layers.
+4. The 10 compressed full-attention layers.
+5. Sampler and server API.
+6. Prefill paths (batched matrix-matrix kernels), then MTP speculative decoding.
 
-Only after step 6 can speeds be compared with Vibed.
+Only after step 5 can speeds be compared with Vibed. Each block is checked against llama.cpp the same way
+(`tools/refdump.cpp` captures its intermediate tensors).
 
 ## Build
 
