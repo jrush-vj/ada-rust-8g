@@ -3,7 +3,7 @@
 
 use crate::cache::{Cache, WORDS_BYTES};
 use crate::prefill::Batch;
-use crate::cuda::{Arg, Gpu, Kernel, Mem, Res, Ring};
+use crate::cuda::{Arg, Gpu, Kernel, Mem, Pinned, Res, Ring};
 use crate::gguf::{Model, Tensor};
 use crate::quant::{self, Kind};
 use crate::weights::Matrix;
@@ -92,6 +92,7 @@ pub struct Engine<'g> {
     output: Matrix,
     s: Scratch,
     ring: Ring,
+    pinned: Pinned,
     k: HashMap<&'static str, Kernel>,
     pub cache: Cache,
     pub context: usize,
@@ -295,7 +296,7 @@ impl<'g> Engine<'g> {
             l.experts.iter().for_each(|t| model.prefetch(t));
         }
         gpu.sync()?;
-        Ok(Engine { gpu, model, layers, batch, head, output, s, ring: Ring::new(1 << 16)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], eos, ple_hash })
+        Ok(Engine { gpu, model, layers, batch, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], eos, ple_hash })
     }
 
     pub fn eos(&self) -> u32 {
@@ -464,18 +465,17 @@ impl<'g> Engine<'g> {
         let l = &self.layers[il];
         let s = &self.s;
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
+        s.logits8.read_pinned(&mut self.pinned, 256 * 4)?;
         let mut logits = [0f32; 256];
-        s.logits8.read(&mut logits)?;
+        logits.copy_from_slice(self.pinned.floats(256));
         self.mark("router")?;
         let (ids, scores) = crate::moe::route(&logits);
         self.chosen = ids;
         let mut tables = [0u64; 48];
-        for (m, t) in l.experts.iter().enumerate() {
-            if m == 0 {
-                self.cache.begin();
-            }
-            let slots = self.cache.get(self.gpu, self.model, t, il, m as u32, &ids)?;
-            for (i, p) in slots.into_iter().enumerate() {
+        self.cache.begin();
+        let slots = self.cache.get_layer(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &ids)?;
+        for (m, row) in slots.iter().enumerate() {
+            for (i, &p) in row.iter().enumerate() {
                 tables[m * 16 + i] = p;
                 tables[m * 16 + 8 + i] = p + WORDS_BYTES as u64;
             }

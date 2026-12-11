@@ -89,16 +89,8 @@ fn at(m: &Mem, floats: usize) -> u64 {
 impl Engine<'_> {
     /// out[t] = W x[t] for `n` tokens, inputs `stride` floats apart.
     fn mm(&self, b: &Batch, w: &Matrix, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
-        let weights = match w.full() {
-            Some(ptr) => ptr,
-            None => {
-                let (q, scales, offsets, bs) = w.parts().ok_or("a matrix is neither full nor quantised")?;
-                let len = w.rows * w.cols;
-                assert!(len * 4 <= b.weights.bytes, "matrix larger than the scratch space");
-                self.each("dequant", len, &[Arg::Ptr(q), Arg::Ptr(scales), Arg::Ptr(offsets), Arg::Ptr(b.weights.ptr), Arg::I32(len as i32), Arg::I32(bs as i32)])?;
-                b.weights.ptr
-            }
-        };
+        assert!(w.rows * w.cols * 4 <= b.weights.bytes, "matrix larger than the scratch space");
+        let weights = w.expanded(b.weights.ptr)?;
         b.blas.mul(weights, w.rows, w.cols, x, stride, out, n)
     }
 
@@ -175,9 +167,10 @@ impl Engine<'_> {
         for (t, row) in logits.chunks_exact(256).enumerate() {
             let (ids, s) = crate::moe::route(row);
             scores[t * 8..][..8].copy_from_slice(&s);
-            for (m, tensor) in self.layers[il].experts.iter().enumerate() {
-                let slots = self.cache.get(self.gpu, self.model, tensor, il, m as u32, &ids)?;
-                for (i, p) in slots.into_iter().enumerate() {
+            let l = &self.layers[il];
+            let slots = self.cache.get_layer(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &ids)?;
+            for (m, row) in slots.iter().enumerate() {
+                for (i, &p) in row.iter().enumerate() {
                     // six tables of block x 8: words then scales of gate, up, down
                     tables[(2 * m) * block * 8 + t * 8 + i] = p;
                     tables[(2 * m + 1) * block * 8 + t * 8 + i] = p + WORDS_BYTES as u64;

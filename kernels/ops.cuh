@@ -260,3 +260,70 @@ extern "C" __global__ void ple_gate(const float * __restrict__ key, const float 
 extern "C" __global__ void add2(float * __restrict__ x, const float * __restrict__ a, const float * __restrict__ b, int n) {
     GRID_1D(n) x[i] += a[i] + b[i];
 }
+
+// ---------------------------------------------------------------------------------------- 4- and 5-bit dense
+
+// IQ4's 16 non-linear levels.
+static __device__ __constant__ float IQ4_LEVELS[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// An integer 0..31 as a float without the slow integer-to-float conversion: 2^23 + v is exact.
+static __device__ __forceinline__ float small_float(unsigned v) {
+    return __uint_as_float(0x4B000000u | v) - 8388608.0f;
+}
+
+// One 32-bit word holds 8 weights, 4 bits each; with `hi`, a byte of fifth bits per 8 weights. w = scale * value + offset,
+// where the value is the integer (Q4_K, Q5_K) or, with iq4, the level it indexes. Scale and offset are per 32 weights.
+template <bool IQ4>
+static __device__ __forceinline__ float nib_dot(unsigned w, unsigned high, const float * levels, float4 a, float4 b) {
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned n = (w >> (4 * j)) & 15u;
+        v[j] = IQ4 ? levels[n] : small_float(n | (((high >> j) & 1u) << 4));
+    }
+    return v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+}
+
+template <bool IQ4>
+static __device__ void mv_nib_impl(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const float * __restrict__ scales,
+                                   const float * __restrict__ offsets, const float * xs, const float * levels, float * __restrict__ out,
+                                   int cols, int rows) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const unsigned * row = q + (size_t) r * (cols / 8);
+        const unsigned char * high = hi ? hi + (size_t) r * (cols / 8) : nullptr;
+        const float * s = scales + (size_t) r * (cols / 32);
+        const float * o = offsets ? offsets + (size_t) r * (cols / 32) : nullptr;
+        float sum = 0.0f;
+        for (int i = lane; i < cols / 8; i += 32) {
+            const unsigned w = row[i], h = high ? high[i] : 0u;
+            const float4 a = ((const float4 *) xs)[2 * i], b = ((const float4 *) xs)[2 * i + 1];
+            sum += s[i >> 2] * nib_dot<IQ4>(w, h, levels, a, b);
+            if (o) sum += o[i >> 2] * (a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w);
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_nib(const unsigned * q, const unsigned char * hi, const float * scales, const float * offsets,
+                                  const float * x, float * out, int cols, int rows, int iq4) {
+    __shared__ __align__(16) float xs[8192];   // the 4-bit matrices have at most 4096 columns
+    __shared__ float levels[16];
+    if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
+    share(xs, x, cols);
+    __syncthreads();
+    if (iq4) mv_nib_impl<true>(q, hi, scales, offsets, xs, levels, out, cols, rows);
+    else mv_nib_impl<false>(q, hi, scales, offsets, xs, levels, out, cols, rows);
+}
+
+extern "C" __global__ void dequant_nib(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const float * __restrict__ scales,
+                                       const float * __restrict__ offsets, float * __restrict__ out, int n, int iq4) {
+    GRID_1D(n) {
+        const int word = i / 8, j = i % 8;
+        const unsigned w = q[word], h = hi ? hi[word] : 0u;
+        const unsigned nib = (w >> (4 * j)) & 15u;
+        const float v = iq4 ? IQ4_LEVELS[nib] : small_float(nib | (((h >> j) & 1u) << 4));
+        out[i] = scales[i / 32] * v + (offsets ? offsets[i / 32] : 0.0f);
+    }
+}

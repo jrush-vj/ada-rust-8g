@@ -8,14 +8,15 @@ The host is Rust; GPU kernels are CUDA.
 
 ## Speed against Vibed Strata (same laptop, same model file, 2026-12-11)
 
-| Through the server | ada | Vibed Strata |
+| Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 29 to 33 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 185 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 171 tok/s | |
+| Decode | 27 to 33 tok/s (39 on an ordinary story prompt) | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 205 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 189 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
-decoding and much larger prompt blocks (4096).
+decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
+than ordinary text (about 93%), which is most of the difference between the two decode figures.
 
 ## Use
 
@@ -73,33 +74,26 @@ What mattered, in order:
 
 Not worth it: codebooks in `__constant__` memory (6x slower: divergent indices serialise).
 
-## Where a token's time goes (decode, `ADA_PROFILE=1`)
+## Where a token's time goes (decode, `ADA_PROFILE=1`, which itself adds waiting)
 
 | Part | ms |
 |---|---|
-| Expert cache misses (about 8% of lookups in a long reply) | about 6 to 9 |
-| 30 DeltaNet layers | 7 |
+| 30 DeltaNet layers | 5.6 |
+| Expert cache misses (about 7% of lookups) | 4.5 |
 | Hyper-connection mixers | 4 |
-| Expert maths | 3 |
-| Output matrix | 2.5 |
-| Attention, router, per-layer embeddings, rest | 6 |
+| Expert maths | 3.2 |
+| Output matrix | 3 |
+| Attention, router, per-layer embeddings, rest | 5 |
 
-Dense weights are held as bytes plus scales (about 2.2 GB read per token), which is a floor of about 10 ms at
-216 GB/s. Keeping K-quants in 4 and 5 bits would lower both that and the VRAM they take from the expert cache.
+What helped most, in order: fetching only what is missing and repacking it on the GPU (98 to 12 ms); keeping Q4_K,
+Q5_K and IQ4_XS matrices in 4 or 5 bits with their own GPU kernels (deltanet 6.8 to 5.6 ms); a sampled
+eviction with credit for popular experts (hit rate +1%, and cheap enough to use).
 
-## Goose
+Not worth it: one block per row for few-row matrices (no change), a hash-map popularity lookup per candidate slot
+(27% slower), batching a layer's miss transfers (no change).
 
-`goose/` holds the same 8-bit matrix-vector kernel in Goose and in Rust (single P-core):
-
-| | us |
-|---|---|
-| Rust, AVX2 intrinsics | 24 |
-| Goose, clang | 76 |
-| Goose, gcc | 90 |
-| Rust, safe loops | 277 |
-
-Goose has no intrinsics, its exported functions may only be called from one thread, and its own threads share no
-memory, so it is not used on a hot path.
+Much of the mixers' time is the gap between hundreds of tiny dependent launches. CUDA graphs, with routing kept on
+the GPU, are the likely next step.
 
 ## A GPU crash worth knowing about
 
@@ -109,10 +103,9 @@ established.
 
 ## Still to build, in order of payoff
 
-1. Prompt blocks: group experts by token so each is decoded once per block, and overlap fetching with computing.
-   Fetching experts over PCIe is the largest cost.
-2. 4/5-bit dense kernels: less memory traffic in decode, more room for experts.
-3. MTP speculative decoding.
+1. MTP speculative decoding (Vibed's biggest decode advantage).
+2. Prompt blocks: group tokens by expert so each is decoded once, and overlap fetching with computing.
+3. CUDA graphs for the per-layer launches.
 4. The compressed-attention block selection, and a longer context.
 
 ## Build

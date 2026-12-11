@@ -23,6 +23,7 @@ extern "C" {
     fn cuMemFreeHost(p: *mut c_void) -> c_int;
     fn cuMemcpyHtoD_v2(dst: Ptr, src: *const c_void, bytes: usize) -> c_int;
     fn cuMemcpyHtoDAsync_v2(dst: Ptr, src: *const c_void, bytes: usize, stream: Handle) -> c_int;
+    fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: Ptr, bytes: usize, stream: Handle) -> c_int;
     fn cuMemcpyDtoH_v2(dst: *mut c_void, src: Ptr, bytes: usize) -> c_int;
     fn cuLaunchKernel(
         f: Handle, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint,
@@ -109,6 +110,28 @@ impl Ring {
         Ok(Ring { host: Pinned::new(bytes)?, at: 0 })
     }
 
+    /// Queues one copy of several pieces, laid end to end, to `dst`.
+    pub fn send_all(&mut self, gpu: &Gpu, dst: Ptr, parts: &[&[u8]]) -> Res<()> {
+        let n: usize = parts.iter().map(|p| p.len()).sum();
+        assert!(n <= self.host.len, "larger than the ring");
+        if self.at + n > self.host.len {
+            gpu.sync()?;
+            self.at = 0;
+        }
+        let at = self.at;
+        // SAFETY: `at + n` is inside the allocation, and nothing queued still reads this stretch (see `send`).
+        unsafe {
+            let mut to = self.host.ptr.cast::<u8>().add(at);
+            for p in parts {
+                std::ptr::copy_nonoverlapping(p.as_ptr(), to, p.len());
+                to = to.add(p.len());
+            }
+            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, std::ptr::null_mut()), "cuMemcpyHtoDAsync")?;
+        }
+        self.at = (at + n).next_multiple_of(64);
+        Ok(())
+    }
+
     /// Queues a copy of `data` to the device, behind the work already queued. Waits only when the ring wraps.
     pub fn send<T: Copy>(&mut self, gpu: &Gpu, dst: Ptr, data: &[T]) -> Res<()> {
         let n = std::mem::size_of_val(data);
@@ -152,6 +175,15 @@ impl Mem {
         // SAFETY: the whole of an allocation we own.
         check(unsafe { cuMemsetD8_v2(self.ptr, 0, self.bytes) }, "cuMemsetD8")
     }
+    /// Reads into page-locked memory and waits: quicker than a read into ordinary memory, which is staged.
+    pub fn read_pinned(&self, host: &mut Pinned, bytes: usize) -> Res<()> {
+        assert!(bytes <= host.len && bytes <= self.bytes);
+        // SAFETY: bounds checked above; the copy is complete when the context synchronises.
+        check(unsafe { cuMemcpyDtoHAsync_v2(host.ptr, self.ptr, bytes, std::ptr::null_mut()) }, "cuMemcpyDtoHAsync")?;
+        // SAFETY: no arguments.
+        check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")
+    }
+
     pub fn read<T: Copy>(&self, data: &mut [T]) -> Res<()> {
         self.read_at(0, data)
     }
@@ -183,6 +215,12 @@ impl Pinned {
         check(unsafe { cuMemAllocHost_v2(&mut ptr, len) }, "cuMemAllocHost")?;
         Ok(Pinned { ptr, len })
     }
+    pub fn floats(&self, n: usize) -> &[f32] {
+        assert!(n * 4 <= self.len);
+        // SAFETY: the allocation holds at least n floats and is only written by `read_pinned`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast(), n) }
+    }
+
     pub fn slice(&mut self) -> &mut [u8] {
         // SAFETY: the allocation is len bytes and exclusively borrowed.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.cast(), self.len) }
@@ -210,17 +248,21 @@ pub enum Arg {
 
 impl Kernel {
     pub fn launch(&self, blocks: u32, threads: u32, args: &[Arg]) -> Res<()> {
-        let mut values: Vec<u64> = args
-            .iter()
-            .map(|a| match *a {
+        assert!(args.len() <= 16, "too many kernel arguments");
+        let mut values = [0u64; 16];
+        for (v, a) in values.iter_mut().zip(args) {
+            *v = match *a {
                 Arg::Ptr(p) => p,
                 Arg::I32(v) => v as u32 as u64,
                 Arg::Size(v) => v as u64,
                 Arg::F32(v) => v.to_bits() as u64,
-            })
-            .collect();
+            };
+        }
         // Little-endian: a pointer to the u64 is also a valid pointer to its low 32 bits.
-        let mut params: Vec<*mut c_void> = values.iter_mut().map(|v| (v as *mut u64).cast()).collect();
+        let mut params = [std::ptr::null_mut::<c_void>(); 16];
+        for (p, v) in params.iter_mut().zip(values.iter_mut()).take(args.len()) {
+            *p = (v as *mut u64).cast();
+        }
         // SAFETY: params holds one pointer per kernel parameter, all alive for the call.
         check(
             unsafe {

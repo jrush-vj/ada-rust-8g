@@ -69,14 +69,13 @@ fn convert(kind: Kind, data: &[u8], q: &mut [i8], scales: &mut [f32], offsets: &
             Kind::Iq4Xs => {
                 let (d, high) = (half(b, 0), u16_at(b, 2));
                 let (low, qs) = (&b[4..8], &b[8..136]);
-                const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
                 for ib in 0..8 {
                     let ls = ((low[ib / 2] >> (4 * (ib % 2))) & 0xf) as u32 | (((high >> (2 * ib)) & 3) << 4);
                     s[ib] = d * (ls as i32 - 32) as f32;
                     for j in 0..16 {
                         let v = qs[ib * 16 + j];
-                        q[ib * 32 + j] = KV[(v & 0xf) as usize];
-                        q[ib * 32 + j + 16] = KV[(v >> 4) as usize];
+                        q[ib * 32 + j] = (v & 0xf) as i8;
+                        q[ib * 32 + j + 16] = (v >> 4) as i8;
                     }
                 }
             }
@@ -137,6 +136,8 @@ fn upload<T: Copy>(data: &[T]) -> Res<Mem> {
 
 enum Data {
     Quant { q: Mem, scales: Mem, offsets: Option<Mem>, bs: usize },
+    /// 4 bits a weight (5 with `hi`): Q4_K, Q5_K, and IQ4_XS where the value is an index into 16 levels.
+    Nibbles { q: Mem, hi: Option<Mem>, scales: Mem, offsets: Option<Mem>, iq4: bool },
     Full(Mem),
 }
 
@@ -145,6 +146,7 @@ pub struct Matrix {
     pub cols: usize,
     pub rows: usize,
     run: Kernel,
+    expand: Kernel,
 }
 
 impl Matrix {
@@ -152,31 +154,60 @@ impl Matrix {
         let cols = t.shape[0];
         let rows = t.elements() / cols;
         let data = model.data(t);
-        Ok(if bytes_form(t.kind).is_some() && cols % 128 == 0 {
+        Ok(if bytes_form(t.kind).is_some() && cols % 256 == 0 {
             let b = to_bytes(t.kind, data, rows, cols);
             let offsets = if b.offsets.is_empty() { None } else { Some(upload(&b.offsets)?) };
-            Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")? }
+            if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
+                // Eight weights to a word.
+                let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
+                let hi: Option<Vec<u8>> = (t.kind == Kind::Q5K).then(|| b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u8, |h, (j, &v)| h | ((((v as u8) >> 4) & 1) << j))).collect());
+                let hi = match hi {
+                    Some(h) => Some(upload(&h)?),
+                    None => None,
+                };
+                Matrix {
+                    data: Data::Nibbles { q: upload(&words)?, hi, scales: upload(&b.scales)?, offsets, iq4: t.kind == Kind::Iq4Xs },
+                    cols,
+                    rows,
+                    run: gpu.kernel("mv_nib")?,
+                    expand: gpu.kernel("dequant_nib")?,
+                }
+            } else {
+                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, expand: gpu.kernel("dequant")? }
+            }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")? }
+            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, expand: gpu.kernel("copy_f32")? }
         })
     }
 
-    /// The f32 weights, if the matrix is held that way.
-    pub fn full(&self) -> Option<u64> {
+    /// The weights as f32 for a matrix-matrix multiply: the matrix's own memory if it is held that way, else `scratch`.
+    pub fn expanded(&self, scratch: u64) -> Res<u64> {
+        let n = self.rows * self.cols;
+        let blocks = n.div_ceil(256) as u32;
         match &self.data {
-            Data::Full(w) => Some(w.ptr),
-            Data::Quant { .. } => None,
+            Data::Full(w) => return Ok(w.ptr),
+            Data::Quant { q, scales, offsets, bs } => self.expand.launch(
+                blocks,
+                256,
+                &[Arg::Ptr(q.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(scratch), Arg::I32(n as i32), Arg::I32(*bs as i32)],
+            )?,
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.expand.launch(
+                blocks,
+                256,
+                &[
+                    Arg::Ptr(q.ptr),
+                    Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
+                    Arg::Ptr(scales.ptr),
+                    Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)),
+                    Arg::Ptr(scratch),
+                    Arg::I32(n as i32),
+                    Arg::I32(i32::from(*iq4)),
+                ],
+            )?,
         }
-    }
-
-    /// (bytes, scales, offsets or null, weights per scale) of a quantised matrix.
-    pub fn parts(&self) -> Option<(u64, u64, u64, usize)> {
-        match &self.data {
-            Data::Quant { q, scales, offsets, bs } => Some((q.ptr, scales.ptr, offsets.as_ref().map_or(0, |o| o.ptr), *bs)),
-            Data::Full(_) => None,
-        }
+        Ok(scratch)
     }
 
     /// out = W x, queued.
@@ -196,6 +227,21 @@ impl Matrix {
                     cols,
                     rows,
                     Arg::I32(*bs as i32),
+                ],
+            ),
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.run.launch(
+                blocks,
+                256,
+                &[
+                    Arg::Ptr(q.ptr),
+                    Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
+                    Arg::Ptr(scales.ptr),
+                    Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)),
+                    Arg::Ptr(x),
+                    Arg::Ptr(out),
+                    cols,
+                    rows,
+                    Arg::I32(i32::from(*iq4)),
                 ],
             ),
             Data::Full(w) => self.run.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
