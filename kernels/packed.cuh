@@ -1,0 +1,143 @@
+// The engine's own expert layout, made from IQ blocks at load time without loss.
+//
+// Per output row: one 32-bit word for every 8 weights, ordered so that the 32 lanes of a warp read the 32 words of a
+// 256-weight super-block as one aligned 128-byte access, and one f32 scale per super-block.
+// A word holds codebook indices, sign bits and the block's 4-bit scale. Codebooks sit in shared memory.
+
+// out[e * rows + r] = dot(W[e][r], x)
+template <class Dec>
+static __device__ __forceinline__ float packed_row(const uint32_t * __restrict__ words, const float * __restrict__ scales,
+                                                   const float * __restrict__ x, const typename Dec::grid_t * grid,
+                                                   int superblocks, int lane) {
+    const float * xl = x + 8 * lane;
+    float sum = 0.0f;
+    #pragma unroll 8
+    for (int sb = 0; sb < superblocks; ++sb) {
+        const uint32_t w = words[32 * sb + lane];
+        sum += Dec::dot(w, grid, xl + 256 * sb) * scales[sb];
+    }
+    return sum;
+}
+
+static __device__ __forceinline__ float flip(float v, uint32_t bit) {
+    return __int_as_float(__float_as_int(v) ^ (int) (bit << 31));
+}
+
+// The four magnitudes packed in one codebook word, signed and multiplied into x.
+static __device__ __forceinline__ float dot4(uint32_t m, uint32_t signs, const float * x) {
+    const float4 u = *(const float4 *) x;
+    return flip((float) (m & 255), signs & 1) * u.x + flip((float) ((m >> 8) & 255), (signs >> 1) & 1) * u.y
+         + flip((float) ((m >> 16) & 255), (signs >> 2) & 1) * u.z + flip((float) (m >> 24), (signs >> 3) & 1) * u.w;
+}
+
+// IQ3: word = grid1 (9 bits) | grid2 (9) | signs (8) | scale (4); each grid entry gives four magnitudes.
+template <bool XXS>
+struct Iq3 {
+    typedef uint32_t grid_t;
+    static const int GRID = XXS ? 256 : 512;
+    static __device__ __forceinline__ grid_t entry(int i) { return XXS ? iq3xxs_grid[i] : iq3s_grid[i]; }
+    static __device__ __forceinline__ float dot(uint32_t w, const grid_t * grid, const float * x) {
+        const float s = dot4(grid[w & 511], w >> 18, x) + dot4(grid[(w >> 9) & 511], w >> 22, x + 4);
+        const uint32_t k = w >> 26;
+        return s * (XXS ? (0.5f + k) * 0.5f : (float) (1 + 2 * k));
+    }
+};
+
+// IQ2: word = grid (10 bits) | signs (8) | scale (4); each grid entry gives eight magnitudes.
+template <int TABLE>
+struct Iq2 {
+    typedef uint2 grid_t;
+    static const int GRID = TABLE == 0 ? 256 : TABLE == 1 ? 512 : 1024;
+    static __device__ __forceinline__ grid_t entry(int i) {
+        const uint64_t v = TABLE == 0 ? iq2xxs_grid[i] : TABLE == 1 ? iq2xs_grid[i] : iq2s_grid[i];
+        return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
+    }
+    static __device__ __forceinline__ float dot(uint32_t w, const grid_t * grid, const float * x) {
+        const uint2 g = grid[w & 1023];
+        const float s = dot4(g.x, w >> 10, x) + dot4(g.y, w >> 14, x + 4);
+        return s * ((0.5f + ((w >> 18) & 15)) * 0.25f);
+    }
+};
+
+// IQ1_M: word = grid (11 bits) | shift sign (1) | scale (3); the entry holds eight signed 4-bit values.
+struct Iq1m {
+    typedef uint32_t grid_t;
+    static const int GRID = 2048;
+    static __device__ __forceinline__ grid_t entry(int i) { return iq1s_grid_gpu[i]; }
+    static __device__ __forceinline__ float dot(uint32_t w, const grid_t * grid, const float * x) {
+        const uint32_t g = grid[w & 2047];
+        const uint32_t lo = g & 0x0f0f0f0fu, hi = (g >> 4) & 0x0f0f0f0fu;
+        const float delta = (w & 2048) ? -1.0f - IQ1M_DELTA : -1.0f + IQ1M_DELTA;
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s += ((float) (int8_t) (lo >> (8 * j)) + delta) * x[j];
+            s += ((float) (int8_t) (hi >> (8 * j)) + delta) * x[j + 4];
+        }
+        return s * (float) (2 * ((w >> 12) & 7) + 1);
+    }
+};
+
+#define EXPERTS 8
+
+// Copies `n` floats into shared memory, cooperatively. Every row of a matrix multiplies the same input, so a block
+// reads it once and its warps then stream the weights past it.
+static __device__ __forceinline__ void share(float * dst, const float * __restrict__ src, int n) {
+    for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((float4 *) dst)[i] = ((const float4 *) src)[i];
+}
+
+template <class Dec>
+static __device__ void packed_in(const uint64_t * words, const uint64_t * scales, const float * __restrict__ x,
+                                 float * __restrict__ out, int cols, int rows) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float xs[2048];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    share(xs, x, cols);
+    __syncthreads();
+    const int nsb = cols / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < EXPERTS * rows; row += stride) {
+        const int e = row / rows, r = row % rows;
+        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[e] + (size_t) r * nsb * 32,
+                                                 (const float *) scales[e] + (size_t) r * nsb, xs, grid, nsb, lane));
+        if (lane == 0) out[row] = v;
+    }
+}
+
+// out[r] = sum_e score[e] * dot(W_down[e][r], h[e])
+template <class Dec>
+static __device__ void packed_down(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
+                                   const float * __restrict__ score, float * __restrict__ out, int inner, int rows) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float hs[EXPERTS * 512];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    share(hs, h, EXPERTS * inner);
+    __syncthreads();
+    const int nsb = inner / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < EXPERTS; ++e) {
+            acc += score[e] * packed_row<Dec>((const uint32_t *) words[e] + (size_t) r * nsb * 32,
+                                              (const float *) scales[e] + (size_t) r * nsb, hs + e * inner, grid, nsb, lane);
+        }
+        const float v = warp_sum(acc);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+#define PACKED_KERNELS(name, Dec)                                                                                  \
+    extern "C" __global__ void in_##name(const uint64_t * w, const uint64_t * sc, const float * x, float * out,   \
+                                         int cols, int rows) {                                                     \
+        packed_in<Dec>(w, sc, x, out, cols, rows);                                                                 \
+    }                                                                                                              \
+    extern "C" __global__ void down_##name(const uint64_t * w, const uint64_t * sc, const float * h,              \
+                                           const float * s, float * out, int inner, int rows) {                    \
+        packed_down<Dec>(w, sc, h, s, out, inner, rows);                                                           \
+    }
+
+PACKED_KERNELS(ada_iq3_s, Iq3<false>)
+PACKED_KERNELS(ada_iq3_xxs, Iq3<true>)
+PACKED_KERNELS(ada_iq2_xxs, Iq2<0>)
+PACKED_KERNELS(ada_iq2_xs, Iq2<1>)
+PACKED_KERNELS(ada_iq2_s, Iq2<2>)
+PACKED_KERNELS(ada_iq1_m, Iq1m)
