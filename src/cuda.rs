@@ -13,13 +13,16 @@ extern "C" {
     fn cuDevicePrimaryCtxRetain(ctx: *mut Handle, dev: c_int) -> c_int;
     fn cuCtxSetCurrent(ctx: Handle) -> c_int;
     fn cuCtxSynchronize() -> c_int;
+    fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> c_int;
     fn cuModuleLoadData(module: *mut Handle, image: *const c_void) -> c_int;
     fn cuModuleGetFunction(f: *mut Handle, module: Handle, name: *const c_char) -> c_int;
     fn cuMemAlloc_v2(p: *mut Ptr, bytes: usize) -> c_int;
     fn cuMemFree_v2(p: Ptr) -> c_int;
+    fn cuMemsetD8_v2(p: Ptr, value: u8, bytes: usize) -> c_int;
     fn cuMemAllocHost_v2(p: *mut *mut c_void, bytes: usize) -> c_int;
     fn cuMemFreeHost(p: *mut c_void) -> c_int;
     fn cuMemcpyHtoD_v2(dst: Ptr, src: *const c_void, bytes: usize) -> c_int;
+    fn cuMemcpyHtoDAsync_v2(dst: Ptr, src: *const c_void, bytes: usize, stream: Handle) -> c_int;
     fn cuMemcpyDtoH_v2(dst: *mut c_void, src: Ptr, bytes: usize) -> c_int;
     fn cuLaunchKernel(
         f: Handle, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint,
@@ -81,9 +84,47 @@ impl Gpu {
         Ok(Kernel(f))
     }
 
+    /// Unallocated VRAM in bytes.
+    pub fn free_memory(&self) -> Res<usize> {
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: two out-parameters.
+        check(unsafe { cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo")?;
+        Ok(free)
+    }
+
     pub fn sync(&self) -> Res<()> {
         // SAFETY: no arguments.
         check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")
+    }
+}
+
+/// Page-locked memory written in turn, for copies to the GPU that do not make the CPU wait.
+pub struct Ring {
+    host: Pinned,
+    at: usize,
+}
+
+impl Ring {
+    pub fn new(bytes: usize) -> Res<Ring> {
+        Ok(Ring { host: Pinned::new(bytes)?, at: 0 })
+    }
+
+    /// Queues a copy of `data` to the device, behind the work already queued. Waits only when the ring wraps.
+    pub fn send<T: Copy>(&mut self, gpu: &Gpu, dst: Ptr, data: &[T]) -> Res<()> {
+        let n = std::mem::size_of_val(data);
+        assert!(n <= self.host.len, "larger than the ring");
+        if self.at + n > self.host.len {
+            gpu.sync()?;
+            self.at = 0;
+        }
+        let at = self.at;
+        // SAFETY: `at + n` is inside the allocation, and nothing queued still reads this stretch (see above).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), self.host.ptr.cast::<u8>().add(at), n);
+            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, std::ptr::null_mut()), "cuMemcpyHtoDAsync")?;
+        }
+        self.at = (at + n).next_multiple_of(64);
+        Ok(())
     }
 }
 
@@ -105,6 +146,11 @@ impl Mem {
         assert!(offset + n <= self.bytes);
         // SAFETY: bounds checked above.
         check(unsafe { cuMemcpyHtoD_v2(self.ptr + offset as u64, data.as_ptr().cast(), n) }, "cuMemcpyHtoD")
+    }
+    /// Fills the allocation with zero bytes.
+    pub fn clear(&self) -> Res<()> {
+        // SAFETY: the whole of an allocation we own.
+        check(unsafe { cuMemsetD8_v2(self.ptr, 0, self.bytes) }, "cuMemsetD8")
     }
     pub fn read<T: Copy>(&self, data: &mut [T]) -> Res<()> {
         self.read_at(0, data)
@@ -159,6 +205,7 @@ pub enum Arg {
     Ptr(Ptr),
     I32(i32),
     Size(usize),
+    F32(f32),
 }
 
 impl Kernel {
@@ -169,6 +216,7 @@ impl Kernel {
                 Arg::Ptr(p) => p,
                 Arg::I32(v) => v as u32 as u64,
                 Arg::Size(v) => v as u64,
+                Arg::F32(v) => v.to_bits() as u64,
             })
             .collect();
         // Little-endian: a pointer to the u64 is also a valid pointer to its low 32 bits.

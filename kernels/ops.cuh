@@ -1,0 +1,262 @@
+// Everything in a Qwen4 layer that is not a routed expert, for one token. Vectors stay on the GPU.
+
+#define GRID_1D(n) for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += gridDim.x * blockDim.x)
+
+// Quantised matrix times vector. Weights are signed bytes with one scale (and, for K-quants with a minimum, one
+// offset) per `bs` of them: w = scale * q + offset. out[r] = dot(W[r], x).
+extern "C" __global__ void mv_q(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
+                                const float * __restrict__ x, float * __restrict__ out, int cols, int rows, int bs) {
+    __shared__ __align__(16) float xs[12288];
+    share(xs, x, cols);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const int * row = q + (size_t) r * (cols / 4);
+        const float * s = scales + (size_t) r * per_row;
+        float sum = 0.0f;
+        if (offsets) {
+            const float * o = offsets + (size_t) r * per_row;
+            for (int i = lane; i < cols / 4; i += 32) {
+                const int a = row[i];
+                const float4 b = ((const float4 *) xs)[i];
+                const float dot = (float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y + (float) (int8_t) (a >> 16) * b.z
+                                  + (float) (a >> 24) * b.w;
+                sum += s[i >> shift] * dot + o[i >> shift] * (b.x + b.y + b.z + b.w);
+            }
+        } else {
+            for (int i = lane; i < cols / 4; i += 32) {
+                const int a = row[i];
+                const float4 b = ((const float4 *) xs)[i];
+                sum += s[i >> shift] * ((float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y
+                                        + (float) (int8_t) (a >> 16) * b.z + (float) (a >> 24) * b.w);
+            }
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+// Grouped RMS norm with a weight: each run of `group` values is scaled to unit RMS, then multiplied by w[i % wlen].
+// One block per group.
+extern "C" __global__ void rms_w(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
+                                 int group, int wlen, float eps) {
+    __shared__ float partial[32];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) sum += g[i] * g[i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const size_t at = (size_t) blockIdx.x * group + i;
+        out[at] = g[i] * k * w[at % wlen];
+    }
+}
+
+// DeltaNet's query/key norm: x / sqrt(sum x^2 + eps), per head. One warp per head of `n` values.
+extern "C" __global__ void l2norm(float * __restrict__ x, int n, int heads, float eps) {
+    const int h = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (h >= heads) return;
+    float * g = x + (size_t) h * n;
+    float sum = 0.0f;
+    for (int i = lane; i < n; i += 32) sum += g[i] * g[i];
+    const float k = rsqrtf(warp_sum(sum) + eps);
+    for (int i = lane; i < n; i += 32) g[i] *= k;
+}
+
+// ---------------------------------------------------------------------------------------- hyper-connections
+
+// The first 256 rows of the down matrix, squashed; the last `hc` rows are the streams' scatter weights.
+extern "C" __global__ void hc_lo(float * __restrict__ li, int n_lo, int hc, float * __restrict__ inject) {
+    GRID_1D(n_lo + hc) {
+        const float v = li[i] / hc;
+        if (i < n_lo) li[i] = v / (1.0f + expf(-v));
+        else inject[i - n_lo] = v;
+    }
+}
+
+// mixed = mean over streams of (normed stream * sigmoid(gate))
+extern "C" __global__ void hc_mixed(const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ out,
+                                    int dim, int hc) {
+    GRID_1D(dim) {
+        float sum = 0.0f;
+        for (int s = 0; s < hc; ++s) sum += xn[s * dim + i] / (1.0f + expf(-gate[s * dim + i]));
+        out[i] = sum / hc;
+    }
+}
+
+// residual[s] += block output * 2 sigmoid(inject[s])
+extern "C" __global__ void hc_combine(float * __restrict__ res, const float * __restrict__ block, const float * __restrict__ inject,
+                                      int dim, int hc) {
+    GRID_1D(dim * hc) res[i] += block[i % dim] * 2.0f / (1.0f + expf(-inject[i / dim]));
+}
+
+// ---------------------------------------------------------------------------------------- shared expert, gates
+
+// out = a + b * sigmoid(gate[0])
+extern "C" __global__ void add_gated(const float * __restrict__ a, const float * __restrict__ b, const float * __restrict__ gate,
+                                     float * __restrict__ out, int n) {
+    GRID_1D(n) out[i] = a[i] + b[i] / (1.0f + expf(-gate[0]));
+}
+
+// x[i] *= sigmoid(z[i])
+extern "C" __global__ void gate_mul(float * __restrict__ x, const float * __restrict__ z, int n) {
+    GRID_1D(n) x[i] /= 1.0f + expf(-z[i]);
+}
+
+// ---------------------------------------------------------------------------------------- gated DeltaNet
+
+// Depthwise causal convolution over the last 4 inputs (older first), then silu.
+extern "C" __global__ void conv4(const float * __restrict__ a, const float * __restrict__ b, const float * __restrict__ c,
+                                 const float * __restrict__ d, const float * __restrict__ w, float * __restrict__ out, int n) {
+    GRID_1D(n) {
+        const float4 k = ((const float4 *) w)[i];
+        const float v = a[i] * k.x + b[i] * k.y + c[i] * k.z + d[i] * k.w;
+        out[i] = v / (1.0f + expf(-v));
+    }
+}
+
+// Per value head: write gate beta = sigmoid(.), decay = exp(softplus(alpha + dt) * a).
+extern "C" __global__ void delta_gates(const float * __restrict__ ba, const float * __restrict__ dt, const float * __restrict__ a,
+                                       float * __restrict__ beta, float * __restrict__ decay, int heads) {
+    GRID_1D(heads) {
+        beta[i] = 1.0f / (1.0f + expf(-ba[i]));
+        const float z = ba[heads + i] + dt[i];
+        const float softplus = z > 20.0f ? z : log1pf(expf(z));
+        decay[i] = expf(softplus * a[i]);
+    }
+}
+
+// One token of the delta rule, one warp per row j of one head's state S (d x d, d = 128):
+//   S <- decay S;  S[j] += beta (v[j] - S[j].k) k;  out[j] = S[j].q / sqrt(d)
+extern "C" __global__ void delta_step(float * __restrict__ state, const float * __restrict__ q, const float * __restrict__ k,
+                                      const float * __restrict__ v, const float * __restrict__ beta,
+                                      const float * __restrict__ decay, float * __restrict__ out, int heads, int kheads) {
+    const int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (warp >= heads * 128) return;
+    const int h = warp / 128, j = warp % 128, kh = h % kheads;
+    float4 * row = (float4 *) (state + ((size_t) h * 128 + j) * 128);
+    const float4 kv = ((const float4 *) (k + kh * 128))[lane], qv = ((const float4 *) (q + kh * 128))[lane];
+    float4 s = row[lane];
+    const float g = decay[h];
+    s.x *= g; s.y *= g; s.z *= g; s.w *= g;
+    const float sk = warp_sum(s.x * kv.x + s.y * kv.y + s.z * kv.z + s.w * kv.w);
+    const float d = (v[h * 128 + j] - sk) * beta[h];
+    s.x += d * kv.x; s.y += d * kv.y; s.z += d * kv.z; s.w += d * kv.w;
+    row[lane] = s;
+    const float o = warp_sum(s.x * qv.x + s.y * qv.y + s.z * qv.z + s.w * qv.w);
+    if (lane == 0) out[h * 128 + j] = o * rsqrtf(128.0f);
+}
+
+// ---------------------------------------------------------------------------------------- attention
+
+// Rotary position embedding on the first `dims` values of each head (pairs i, i + dims/2).
+extern "C" __global__ void rope(float * __restrict__ x, int heads, int stride, int dims, int pos, float base) {
+    GRID_1D(heads * dims / 2) {
+        const int h = i / (dims / 2), p = i % (dims / 2);
+        const float theta = (float) pos * powf(base, -2.0f * p / dims);
+        float s, c;
+        sincosf(theta, &s, &c);
+        float * v = x + (size_t) h * stride;
+        const float a = v[p], b = v[p + dims / 2];
+        v[p] = a * c - b * s;
+        v[p + dims / 2] = a * s + b * c;
+    }
+}
+
+// scores[h][t] = q[h].k[t][h / group] / sqrt(d) for the t cached tokens. q heads are `qstride` apart. One warp per (h, t).
+extern "C" __global__ void attn_scores(const float * __restrict__ q, const float * __restrict__ k, float * __restrict__ scores,
+                                       int heads, int group, int d, int qstride, int n, int cap) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), kheads = heads / group;
+    for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < heads * n; w += stride) {
+        const int h = w / n, t = w % n;
+        const float * a = q + (size_t) h * qstride;
+        const float * b = k + ((size_t) t * kheads + h / group) * d;
+        float sum = 0.0f;
+        for (int i = lane; i < d / 4; i += 32) {
+            const float4 u = ((const float4 *) a)[i], v = ((const float4 *) b)[i];
+            sum += u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w;
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) scores[(size_t) h * cap + t] = sum * rsqrtf((float) d);
+    }
+}
+
+// Softmax over each head's n scores, in place. One block per head.
+extern "C" __global__ void attn_softmax(float * __restrict__ scores, int n, int cap) {
+    __shared__ float partial[32];
+    float * s = scores + (size_t) blockIdx.x * cap;
+    const int lane = threadIdx.x % 32, warps = blockDim.x / 32, warp = threadIdx.x / 32;
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, s[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) partial[warp] = m;
+    __syncthreads();
+    float top = -INFINITY;
+    for (int i = 0; i < warps; ++i) top = fmaxf(top, partial[i]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { const float e = expf(s[i] - top); s[i] = e; sum += e; }
+    sum = warp_sum(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < warps; ++i) total += partial[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] /= total;
+}
+
+// out[h] = sum_t p[h][t] v[t][h / group]. One warp per (h, 4 values of the head dimension): lanes split the tokens.
+extern "C" __global__ void attn_apply(const float * __restrict__ p, const float * __restrict__ v, float * __restrict__ out,
+                                      int heads, int group, int d, int n, int cap) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), kheads = heads / group, quads = d / 4;
+    for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < heads * quads; w += stride) {
+        const int h = w / quads, c = w % quads;
+        const float * prob = p + (size_t) h * cap;
+        float4 acc = make_float4(0, 0, 0, 0);
+        for (int t = lane; t < n; t += 32) {
+            const float4 x = ((const float4 *) (v + ((size_t) t * kheads + h / group) * d))[c];
+            const float a = prob[t];
+            acc.x += a * x.x; acc.y += a * x.y; acc.z += a * x.z; acc.w += a * x.w;
+        }
+        acc.x = warp_sum(acc.x); acc.y = warp_sum(acc.y); acc.z = warp_sum(acc.z); acc.w = warp_sum(acc.w);
+        if (lane == 0) ((float4 *) (out + (size_t) h * d))[c] = acc;
+    }
+}
+
+extern "C" __global__ void copy_f32(const float * __restrict__ src, float * __restrict__ dst, int n) {
+    GRID_1D(n) dst[i] = src[i];
+}
+
+// The q and gate halves of the q projection: q (heads x d) stays in place, gate (heads x d) is gathered.
+extern "C" __global__ void split_gate(const float * __restrict__ qg, float * __restrict__ gate, int heads, int d) {
+    GRID_1D(heads * d) gate[i] = qg[(size_t) (i / d) * 2 * d + d + i % d];
+}
+
+// ---------------------------------------------------------------------------------------- per-layer embeddings
+
+// gate[s] = sigmoid(signed sqrt of key[s].query[s] / sqrt(dim)); gated[s] = value * gate[s]. One block per stream.
+extern "C" __global__ void ple_gate(const float * __restrict__ key, const float * __restrict__ query,
+                                    const float * __restrict__ value, float * __restrict__ gated, int dim) {
+    __shared__ float partial[32];
+    const size_t base = (size_t) blockIdx.x * dim;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += key[base + i] * query[base + i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) s += partial[i];
+    s *= rsqrtf((float) dim);
+    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float signed_mag = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+    const float g = 1.0f / (1.0f + expf(-signed_mag));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) gated[base + i] = value[i] * g;
+}
+
+// hidden += gated + conv
+extern "C" __global__ void add2(float * __restrict__ x, const float * __restrict__ a, const float * __restrict__ b, int n) {
+    GRID_1D(n) x[i] += a[i] + b[i];
+}

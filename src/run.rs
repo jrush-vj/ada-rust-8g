@@ -1,0 +1,244 @@
+//! Generating text, and checking the whole model against llama.cpp layer by layer.
+
+use crate::cuda::{Gpu, Res};
+use crate::engine::Engine;
+use crate::gguf::Model;
+use crate::tokenizer::Tokenizer;
+use std::io::Write;
+use std::time::Instant;
+
+pub const CONTEXT: usize = 4096;
+
+pub fn cache_bytes() -> usize {
+    std::env::var("ADA_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) << 20
+}
+
+pub struct Options {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+}
+
+/// Greedy at temperature 0, else nucleus sampling.
+pub struct Sampler {
+    seed: u64,
+}
+
+impl Sampler {
+    pub fn new() -> Sampler {
+        Sampler { seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1 }
+    }
+
+    pub fn pick(&mut self, logits: &[f32], o: &Options) -> u32 {
+        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0);
+        if o.temperature <= 0.0 {
+            return best as u32;
+        }
+        let top = logits[best];
+        // Anything 20 temperatures below the best has no chance worth sorting.
+        let mut p: Vec<(usize, f32)> = logits.iter().enumerate().filter(|(_, &l)| l > top - 20.0 * o.temperature).map(|(i, &l)| (i, ((l - top) / o.temperature).exp())).collect();
+        p.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let total: f32 = p.iter().map(|v| v.1).sum();
+        let mut kept = 0.0;
+        let n = p.iter().position(|v| {
+            kept += v.1;
+            kept >= o.top_p * total
+        });
+        p.truncate(n.map_or(p.len(), |n| n + 1));
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        let mut r = (self.seed >> 40) as f32 / (1u64 << 24) as f32 * p.iter().map(|v| v.1).sum::<f32>();
+        for &(i, v) in &p {
+            r -= v;
+            if r <= 0.0 {
+                return i as u32;
+            }
+        }
+        best as u32
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub prompt: usize,
+    pub generated: usize,
+    pub prompt_seconds: f64,
+    pub seconds: f64,
+}
+
+/// Runs `prompt` (already templated) and streams the reply's bytes to `emit` until the end token or the limit.
+pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
+    // Reuse the state if the new prompt continues the conversation already in it.
+    let keep = engine.tokens.len();
+    if !(keep < prompt.len() && prompt.starts_with(&engine.tokens)) {
+        engine.reset()?;
+    }
+    let from = engine.tokens.len();
+    let mut logits = vec![0f32; engine.vocab];
+    let mut sampler = Sampler::new();
+    let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
+    let start = Instant::now();
+    for (i, &t) in prompt.iter().enumerate().skip(from) {
+        engine.step(t, (i + 1 == prompt.len()).then_some(&mut logits[..]))?;
+    }
+    stats.prompt_seconds = start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let mut pending = Vec::new();
+    while stats.generated < o.max_tokens {
+        let t = sampler.pick(&logits, o);
+        stats.generated += 1;
+        if t == engine.eos() {
+            engine.step(t, None)?;
+            break;
+        }
+        pending.extend(tokenizer.decode(&[t]));
+        // A character can span tokens: only whole ones are passed on.
+        let whole = match std::str::from_utf8(&pending) {
+            Ok(_) => pending.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => pending.len(),
+        };
+        if whole > 0 {
+            let text = String::from_utf8_lossy(&pending[..whole]).into_owned();
+            pending.drain(..whole);
+            if !emit(&text) {
+                break;
+            }
+        }
+        if stats.generated < o.max_tokens && engine.tokens.len() + 1 < engine.context {
+            engine.step(t, Some(&mut logits))?;
+        } else {
+            break;
+        }
+    }
+    stats.seconds = start.elapsed().as_secs_f64();
+    if crate::profile::on() {
+        crate::profile::report(stats.prompt + stats.generated);
+    }
+    Ok(stats)
+}
+
+/// Qwen's chat format with thinking switched off.
+pub fn chat_prompt(messages: &[(String, String)]) -> String {
+    let mut p = String::new();
+    for (role, content) in messages {
+        let think = if role == "assistant" { "<think>\n\n</think>\n\n" } else { "" };
+        p += &format!("<|im_start|>{role}\n{think}{content}<|im_end|>\n");
+    }
+    p + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+
+pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let tokenizer = Tokenizer::load(&model)?;
+    let start = Instant::now();
+    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    eprintln!("model loaded in {:.1} s; expert cache {} slots", start.elapsed().as_secs_f64(), engine.cache.slots());
+    let text = if raw { prompt.to_string() } else { chat_prompt(&[("user".into(), prompt.into())]) };
+    let ids = tokenizer.encode(&text)?;
+    let stats = generate(&mut engine, &tokenizer, &ids, o, &mut |t| {
+        print!("{t}");
+        std::io::stdout().flush().is_ok()
+    })?;
+    println!();
+    eprintln!(
+        "prompt {} tokens, {:.1} tok/s; generated {} tokens, {:.1} tok/s; expert cache hits {:.1}%",
+        stats.prompt,
+        stats.prompt as f64 / stats.prompt_seconds,
+        stats.generated,
+        stats.generated as f64 / stats.seconds,
+        100.0 * engine.cache.hits as f64 / (engine.cache.hits + engine.cache.misses).max(1) as f64
+    );
+    Ok(())
+}
+
+fn floats(path: &str) -> Res<Vec<f32>> {
+    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+fn distance(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(&x, &y)| (x as f64 - y as f64).powi(2)).sum::<f64>().sqrt()
+}
+
+/// Gives every layer llama.cpp's input for each token and compares what each half of the layer computes.
+pub fn verify(path: &str, dir: &str) -> Res<()> {
+    const WIDE: usize = 8192;
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|f| f.to_bits()).collect();
+    let n = tokens.len();
+    let want: Vec<Vec<f32>> = (0..40).map(|il| floats(&format!("{dir}/{il}-l_last.bin"))).collect::<Res<_>>()?;
+    let chosen: Vec<Vec<u8>> = (0..40).map(|il| std::fs::read(format!("{dir}/{il}-ffn_moe_topk.bin"))).collect::<Result<_, _>>()?;
+    let (mut slots, mut flipped) = (0usize, 0usize);
+    let mut halves = vec![[0f64; 2]; 40];
+    let mut block = vec![0f32; 2048];
+    let blocks: Vec<[Vec<f32>; 2]> = (0..40)
+        .map(|il| {
+            let first = if il % 4 == 3 { "attn_output" } else { "linear_attn_out" };
+            Ok([floats(&format!("{dir}/{il}-{first}.bin"))?, floats(&format!("{dir}/{il}-ffn_out.bin"))?])
+        })
+        .collect::<Res<_>>()?;
+    let mut logits = vec![0f32; engine.vocab];
+    for (t, &token) in tokens.iter().enumerate() {
+        engine.embed(token)?;
+        for il in 0..40 {
+            if il > 0 {
+                engine.set_residual(&want[il - 1][t * WIDE..][..WIDE])?;
+            }
+            for half in 0..2 {
+                if half == 0 {
+                    engine.sequence_half(il)?;
+                } else {
+                    engine.expert_half(il)?;
+                }
+                let theirs = &blocks[il][half];
+                let here = theirs.len() / 2048;
+                if t + here < n {
+                    continue;
+                }
+                let row = t + here - n;
+                // Where the router's near-ties fell the other way, the two sides ran different experts.
+                if half == 1 {
+                    let agree = chosen[il][row * 32..][..32]
+                        .chunks_exact(4)
+                        .filter(|b| engine.chosen.contains(&(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)))
+                        .count();
+                    slots += 8;
+                    flipped += 8 - agree;
+                    if agree < 8 {
+                        continue;
+                    }
+                }
+                engine.block(&mut block)?;
+                let target = &theirs[row * 2048..][..2048];
+                halves[il][half] = halves[il][half].max(distance(&block, target) / distance(target, &[0.0; 2048]).max(1e-9));
+            }
+        }
+    }
+    engine.logits(&mut logits)?;
+    let mut bad = false;
+    for (il, [sequence, experts]) in halves.iter().enumerate() {
+        let kind = if il % 4 == 3 { "attention" } else { "deltanet" };
+        let ok = *sequence < 0.1 && *experts < 0.1;
+        bad |= !ok;
+        println!("layer {il:2} {kind:9}: sequence half off {sequence:.1e}, expert half off {experts:.1e} {}", if ok { "ok" } else { "FAIL" });
+    }
+    println!("router: {} of {slots} expert slots matched llama.cpp ({flipped} near-ties fell the other way)", slots - flipped);
+    let theirs = floats(&format!("{dir}/39-result_output.bin"))?;
+    let theirs = &theirs[theirs.len() - engine.vocab..];
+    let top = |l: &[f32]| {
+        let mut i: Vec<usize> = (0..l.len()).collect();
+        i.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        i.truncate(5);
+        i
+    };
+    println!("next-token scores: ada top five {:?}, llama.cpp {:?}", top(&logits), top(theirs));
+    if bad {
+        return Err("some layers differ from llama.cpp".into());
+    }
+    Ok(())
+}

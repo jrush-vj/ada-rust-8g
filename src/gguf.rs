@@ -205,6 +205,12 @@ impl Model {
         &self.maps[t.file][t.offset..t.offset + t.bytes]
     }
 
+    /// Asks the kernel to bring a tensor into the page cache in the background.
+    pub fn prefetch(&self, t: &Tensor) {
+        // Advice only: a failure changes nothing but speed.
+        let _ = self.maps[t.file].advise_range(memmap2::Advice::WillNeed, t.offset, t.bytes);
+    }
+
     pub fn str(&self, key: &str) -> Res<&str> {
         match self.meta.get(key) {
             Some(Value::Str(s)) => Ok(s),

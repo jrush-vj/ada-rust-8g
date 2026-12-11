@@ -95,7 +95,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// The 8 most probable experts and their probabilities, renormalised to sum to one.
-fn route(logits: &[f32]) -> ([usize; EXPERTS], [f32; EXPERTS]) {
+pub fn route(logits: &[f32]) -> ([usize; EXPERTS], [f32; EXPERTS]) {
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     let ids: [usize; EXPERTS] = std::array::from_fn(|i| order[i]);

@@ -1,14 +1,20 @@
+mod cache;
 mod commands;
 mod cuda;
 mod dense;
+mod engine;
 mod expert;
 mod gguf;
 mod loader;
 mod moe;
 mod pack;
 mod probe;
+mod profile;
 mod quant;
+mod run;
+mod server;
 mod tokenizer;
+mod weights;
 
 fn main() -> cuda::Res<()> {
     commands::run(std::env::args().skip(1).collect())

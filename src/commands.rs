@@ -3,12 +3,14 @@
 use crate::cuda::{Gpu, Res};
 use crate::gguf::{Model, Tensor};
 use crate::quant::{self, Kind};
-use crate::{expert, loader, moe, probe, tokenizer::Tokenizer};
+use crate::{expert, loader, moe, probe, run, tokenizer::Tokenizer};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Instant;
 
-const USAGE: &str = "ada inspect MODEL.gguf          what is in a model (give the first file of a split one)
+const USAGE: &str = "ada run MODEL \"prompt\" [-n N] [--temp T] [--raw]   generate text
+ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada verify-model MODEL DIR     every layer against llama.cpp (tools/refdump.cpp)
+ada inspect MODEL.gguf          what is in a model (give the first file of a split one)
 ada check-quant MODEL.gguf     decode every tensor and compare with ggml, bit for bit
 ada load MODEL.gguf            time loading the weights from disk into GPU memory
 ada tokenize MODEL.gguf        read text on stdin, print token ids
@@ -186,6 +188,19 @@ pub fn run(args: Vec<String>) -> Res<()> {
     let path = args.get(1).map(String::as_str);
     let need = || path.ok_or("give a model file");
     match command {
+        "run" => {
+            let flag = |name: &str, default: f32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
+            let o = run::Options { max_tokens: flag("-n", 200.0) as usize, temperature: flag("--temp", 0.0), top_p: flag("--top-p", 0.95) };
+            run::run_prompt(need()?, args.get(2).ok_or("give a prompt")?, &o, args.iter().any(|a| a == "--raw"))
+        }
+        "serve" => {
+            let gpu = Gpu::new()?;
+            let model = Model::open(need()?)?;
+            let tokenizer = Tokenizer::load(&model)?;
+            let mut engine = crate::engine::Engine::load(&gpu, &model, run::CONTEXT, run::cache_bytes())?;
+            crate::server::serve(&mut engine, &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
+        }
+        "verify-model" => run::verify(need()?, args.get(2).ok_or("give the capture directory")?),
         "inspect" => inspect(need()?),
         "check-quant" => check_quant(need()?),
         "load" => load(need()?),

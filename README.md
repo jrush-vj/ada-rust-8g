@@ -3,8 +3,29 @@
 Target: Qwen4-35B-A3B (GSQ IQ3_XXS) on an i7-13650HX + RTX 4060 Laptop 8 GB + 24 GB DDR5, with higher prefill
 and decode speed than Vibed Strata.
 
-**Status: early. It does not generate text yet.** What works: reading every Qwen GGUF here, the tokenizer, fast
-loading into VRAM, and the whole mixture-of-experts block of Qwen4. The host is Rust; GPU kernels are CUDA.
+**Status: it runs Qwen4 and serves an OpenAI-style API, but it is not yet faster than Vibed Strata.**
+The host is Rust; GPU kernels are CUDA.
+
+## Speed against Vibed Strata (same laptop, same model file, 2026-12-11)
+
+| | ada | Vibed Strata |
+|---|---|---|
+| Decode, 256 tokens | 34 to 35 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 47 tok/s | 770 to 970 tok/s |
+
+Vibed uses MTP speculative decoding and processes prompts in batches. ada does neither yet.
+
+## Use
+
+```sh
+ada run MODEL.gguf "Explain why the sky is blue." -n 200
+ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or not
+```
+
+Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_PROFILE=1` prints time per part.
+
+Limits: text only; context 4096; beyond 2048 positions attention reads every token where llama.cpp selects blocks;
+one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
 
 ## Verified
 
@@ -14,15 +35,8 @@ loading into VRAM, and the whole mixture-of-experts block of Qwen4. The host is 
 | 15 tensor formats, decoded in Rust | `ada check-quant` | bit-identical to ggml |
 | Tokenizer (qwen35 / qwen4) | `tools/check_tokenizer.sh`, 44,724 tokens | identical to llama.cpp |
 | Disk to VRAM, cold cache | `ada load`, 5.4 GB | 4.4 GB/s (memory map: 2.9 to 3.4; drive limit 4.6) |
+| All 40 layers | `ada verify-model`, layer by layer against llama.cpp | every layer's two halves within 10%; same top five next tokens; router agrees in 7442/7496 slots, the rest near-ties |
 | MoE block: router, 8 experts, shared expert | `ada verify-moe`, inputs captured from llama.cpp, layers 0, 3, 20, 39 | same experts in 584/584 slots; 2e-7 from exact float; 1 to 3% from llama.cpp, which rounds its input to 8 bits |
-
-## The bar (Vibed Strata, `bench/baseline.py`, 2026-12-11)
-
-| prompt tokens | prefill tok/s | decode tok/s |
-|---|---|---|
-| 1.1k | 200 to 900 | 56 to 63 |
-| 8.6k | 1100 to 1360 | 60 to 72 |
-| 34k | 1370 to 1420 | 57 to 60 |
 
 ## What the laptop can do (`ada probe`)
 
@@ -55,11 +69,19 @@ What mattered, in order:
 
 Not worth it: codebooks in `__constant__` memory (6x slower: divergent indices serialise).
 
-## Open problems
+## Where a token's time goes (decode, `ADA_PROFILE=1`)
 
-- The packed layout is 37% bigger. That costs VRAM cache hits and PCIe time. IQ2 words use 22 of 32 bits;
-  a 3-byte form, or repacking on the GPU as experts arrive, would recover it.
-- The bench has every expert already in VRAM. A real run needs an expert cache fed over PCIe.
+| Part | ms |
+|---|---|
+| Expert cache misses (about 8% of lookups in a long reply) | about 6 to 9 |
+| 30 DeltaNet layers | 7 |
+| Hyper-connection mixers | 4 |
+| Expert maths | 3 |
+| Output matrix | 2.5 |
+| Attention, router, per-layer embeddings, rest | 6 |
+
+Dense weights are held as bytes plus scales (about 2.2 GB read per token), which is a floor of about 10 ms at
+216 GB/s. Keeping K-quants in 4 and 5 bits would lower both that and the VRAM they take from the expert cache.
 
 ## Goose
 
@@ -75,17 +97,12 @@ Not worth it: codebooks in `__constant__` memory (6x slower: divergent indices s
 Goose has no intrinsics, its exported functions may only be called from one thread, and its own threads share no
 memory, so it is not used on a hot path.
 
-## Still to build, in order
+## Still to build, in order of payoff
 
-1. Expert VRAM cache with PCIe streaming (every expert will not fit).
-2. Hyper-connections and per-layer embeddings.
-3. The 30 gated DeltaNet layers.
-4. The 10 compressed full-attention layers.
-5. Sampler and server API.
-6. Prefill paths (batched matrix-matrix kernels), then MTP speculative decoding.
-
-Only after step 5 can speeds be compared with Vibed. Each block is checked against llama.cpp the same way
-(`tools/refdump.cpp` captures its intermediate tensors).
+1. Batched prompt processing (matrix-matrix kernels, experts grouped across tokens). The largest gap.
+2. 4/5-bit dense kernels: less memory traffic, more room for experts.
+3. MTP speculative decoding.
+4. The compressed-attention block selection, and a longer context.
 
 ## Build
 
