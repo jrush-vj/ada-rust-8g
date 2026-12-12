@@ -161,6 +161,23 @@ impl Batch {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::balance;
+
+    #[test]
+    fn capacities_and_pass_counts() {
+        for cap in [4usize, 256, 512, 1024, 2048, 4096, 6144, 8192] {
+            for n in 1..=262144 {
+                let b = balance(n, cap);
+                assert!(b > 0 && b <= cap);
+                assert_eq!(n.div_ceil(b), n.div_ceil(cap));
+            }
+        }
+        assert_eq!(balance(8193,8192),4352);
+    }
+}
+
 /// Expert lookups of small blocks (MTP checks) that missed / hit the cache.
 pub static SMALL_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SMALL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -238,7 +255,21 @@ fn at(m: &Mem, floats: usize) -> u64 {
     m.ptr + (floats * 4) as u64
 }
 
+// Preserve the number of passes while avoiding a tiny final block. The
+// caller has already bounded capacity using the cache's lendable VRAM.
+fn balance(tokens: usize, cap: usize) -> usize {
+    if tokens <= cap || tokens % cap == 0 { return cap; }
+    tokens.div_ceil(tokens.div_ceil(cap)).next_multiple_of(256).min(cap)
+}
+
 impl Engine<'_> {
+    // Only generated text and text-only micro-prompts have scalar RoPE positions.
+    fn sparse_rows(&self, n: usize) -> bool {
+        self.window < self.context && (self.mtp_check ||
+            (n <= 4 && self.images.is_empty() && std::env::var("ADA_SPARSE_TAIL").as_deref() == Ok("1")
+             && self.layers.iter().all(|l| !matches!(l.mix, Mix::Attention { qsa: None, .. }))))
+    }
+
     /// out[t] = W x[t] for `n` tokens, inputs `stride` floats apart.
     fn mm(&self, b: &Batch, w: &Matrix, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
         self.mm_from(b, w, x, stride, out, n, false)
@@ -323,7 +354,7 @@ impl Engine<'_> {
 
     /// b.mixed -> b.block for tokens at positions `pos..pos + n`.
     fn sequence_block(&self, b: &Batch, mix: &Mix, il: usize, pos: usize, n: usize) -> Res<()> {
-        if self.mtp_check && self.window < self.context && matches!(mix, Mix::Attention { .. }) {
+        if matches!(mix, Mix::Attention { .. }) && self.sparse_rows(n) {
             return self.sparse_check(mix, il, pos, n, b.mixed.ptr, b.block.ptr);
         }
         let count = Arg::I32(n as i32);
@@ -443,7 +474,8 @@ impl Engine<'_> {
         match &l.expert_tc2 {
             Some(k) if std::env::var_os("ADA_TC1").is_none() => {
                 // 64-token jobs: 128-row tiles unless ADA_TALL=0 (each staged input then serves twice the rows)
-                let tall = !wide && std::env::var("ADA_TALL").map_or(true, |v| v != "0");
+                let threshold = std::env::var("ADA_TALL_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let tall = !wide && n >= threshold && std::env::var("ADA_TALL").map_or(true, |v| v != "0");
                 let ((gu, gu_shared), (down, down_shared)) = if tall { (&k.tall[0], &k.tall[1]) } else { (&k.gu[usize::from(wide)], &k.down[usize::from(wide)]) };
                 let rows = if tall { 128 } else { 64 };
                 // inputs in FP16 once; silu(gate) * up in FP16 into b.h's room
@@ -743,8 +775,9 @@ impl Engine<'_> {
         // prompt borrows little and so keeps more experts cached.
         // Attention buffers reach the prompt's end (set by the caller in `prompt_end`), not the whole context.
         let end = self.tokens.len() + n;
+        let sparse = self.sparse_rows(n);
         if self.batch.as_ref().is_some_and(|b| b.cap < n || b.ctx < end ||
-            (!self.mtp_check && end > self.window && b.stage.bytes == 0)) {
+            (!sparse && end > self.window && b.stage.bytes == 0)) {
             self.end_prompt();
         }
         if self.batch.is_none() {
@@ -756,7 +789,7 @@ impl Engine<'_> {
             if self.before_prompt.is_none() && self.prompt_end.saturating_sub(self.tokens.len()) >= REFILL_AFTER {
                 self.before_prompt = Some(self.cache.holding());
             }
-            let stage = if ctx > self.window && !self.mtp_check { ctx } else { 0 };
+            let stage = if ctx > self.window && !sparse { ctx } else { 0 };
             let base = self.cache.lend(Batch::size(ctx, cap, stage))?;
             self.batch = Some(Batch::carve(ctx, base, cap, stage));
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
@@ -969,7 +1002,11 @@ impl Engine<'_> {
         let ctx = end.next_multiple_of(256).min(self.context);
         let stage = if ctx > self.window { ctx } else { 0 };
         let fits = |size: usize| Batch::size(ctx, size, stage) <= self.cache.lendable();
-        [8192, 7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter().filter(|&s| s <= block_size()).find(|&s| fits(s)).unwrap_or(256)
+        let cap = [8192, 7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter()
+            .filter(|&s| s <= block_size()).find(|&s| fits(s)).unwrap_or(256).min(block_size());
+        if std::env::var("ADA_BALANCE").as_deref() == Ok("1") {
+            balance(end.saturating_sub(self.tokens.len()), cap)
+        } else { cap }
     }
 
     /// Gives the prompt buffers' memory back to the expert cache.
