@@ -364,15 +364,22 @@ impl Engine<'_> {
                 self.mm_from(b, beta_alpha, b.mixed.ptr, D, b.four.ptr, n, true)?;
                 self.each("delta_gates_b", n * 32, &[Arg::Ptr(b.four.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
                 // The convolution reads the 3 inputs before the block, then the block's own.
-                for k in 0..3 {
-                    let slot = (pos + CONV_RING - 3 + k) % CONV_RING;
-                    self.each("copy_f32", 8192, &[Arg::Ptr(at(history, slot * 8192)), Arg::Ptr(at(&b.history, k * 8192)), Arg::I32(8192)])?;
-                }
-                self.each("copy_rows", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::I32(12288), Arg::Ptr(at(&b.history, 3 * 8192)), Arg::I32(8192), count])?;
-                self.each("conv_b", n * 8192, &[Arg::Ptr(b.history.ptr), Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), count])?;
-                for t in n.saturating_sub(4)..n {
-                    let slot = (pos + t) % CONV_RING;
-                    self.each("copy_f32", 8192, &[Arg::Ptr(at(&b.history, (3 + t) * 8192)), Arg::Ptr(at(history, slot * 8192)), Arg::I32(8192)])?;
+                if std::env::var("ADA_DIRECT_CONV").as_deref() == Ok("1") {
+                    let (at, slots) = (Arg::I32(pos as i32), Arg::I32(CONV_RING as i32));
+                    self.each("conv_strided", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr),
+                        Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), at, slots, count])?;
+                    self.each("conv_save", n.min(4) * 8192, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr), at, slots, count])?;
+                } else {
+                    for k in 0..3 {
+                        let slot = (pos + CONV_RING - 3 + k) % CONV_RING;
+                        self.each("copy_f32", 8192, &[Arg::Ptr(at(history, slot * 8192)), Arg::Ptr(at(&b.history, k * 8192)), Arg::I32(8192)])?;
+                    }
+                    self.each("copy_rows", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::I32(12288), Arg::Ptr(at(&b.history, 3 * 8192)), Arg::I32(8192), count])?;
+                    self.each("conv_b", n * 8192, &[Arg::Ptr(b.history.ptr), Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), count])?;
+                    for t in n.saturating_sub(4)..n {
+                        let slot = (pos + t) % CONV_RING;
+                        self.each("copy_f32", 8192, &[Arg::Ptr(at(&b.history, (3 + t) * 8192)), Arg::Ptr(at(history, slot * 8192)), Arg::I32(8192)])?;
+                    }
                 }
                 self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
                 // 4096 state rows, a pair of threads each (ADA_DELTA_WARP=1: 4 to a warp)
@@ -499,7 +506,11 @@ impl Engine<'_> {
                 let ((gu, gu_shared), (down, down_shared)) = if tall { (&k.tall[0], &k.tall[1]) } else { (&k.gu[usize::from(wide)], &k.down[usize::from(wide)]) };
                 let rows = if tall { 128 } else { 64 };
                 // inputs in FP16 once; silu(gate) * up in FP16 into b.h's room
-                self.each("rows_to_half", n * D, &[Arg::Ptr(b.mixed.ptr), Arg::I32(D as i32), Arg::I32(D as i32), Arg::Ptr(b.inputs_half.ptr), Arg::I32(n as i32), Arg::I32(D as i32)])?;
+                // The router converted exactly this matrix. Grouping uses
+                // jobs and scores, leaving the converted rows intact.
+                if n <= 8 || !half_dense() || std::env::var("ADA_REUSE_HALF").as_deref() != Ok("1") {
+                    self.each("rows_to_half", n * D, &[Arg::Ptr(b.mixed.ptr), Arg::I32(D as i32), Arg::I32(D as i32), Arg::Ptr(b.inputs_half.ptr), Arg::I32(n as i32), Arg::I32(D as i32)])?;
+                }
                 gu.launch_2d_shared(j as u32, (512 / rows) as u32, 256, *gu_shared, &[table(0), table(1), table(2), table(3), starts, pairs, Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.h.ptr)])?;
                 down.launch_2d_shared(j as u32, (2048 / rows) as u32, 256, *down_shared, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr)])
             }

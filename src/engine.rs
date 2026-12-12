@@ -431,7 +431,7 @@ const KERNELS: [&str; 87] = [
     "mix_down", "mix_up",
     "attn_scores_old", "attn_apply_old",
     "conv4_in", "delta_fused", "rms_gate", "combine_moe",
-    "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
+    "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "conv_strided", "conv_save", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
     "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2", "sum8",
 ];

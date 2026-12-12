@@ -199,6 +199,33 @@ extern "C" __global__ void conv_b(const float * __restrict__ hist, const float *
     }
 }
 
+// The current block already contains four-tap convolution inputs at
+// stride 12288. Negative positions read the previous block's ring.
+// The ring is updated separately after all readers are finished.
+extern "C" __global__ void conv_strided(const float * __restrict__ x, const float * __restrict__ ring,
+        const float * __restrict__ w, float * __restrict__ out, int pos, int slots, int count) {
+    GRID_1D(count * 8192) {
+        const int t = i / 8192, j = i % 8192;
+        const float4 k = ((const float4 *) w)[j];
+        float a[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int s = t + r - 3;
+            a[r] = s >= 0 ? x[s * 12288 + j] : ring[((pos + s + slots) % slots) * 8192 + j];
+        }
+        const float v = a[0] * k.x + a[1] * k.y + a[2] * k.z + a[3] * k.w;
+        out[i] = v / (1.0f + expf(-v));
+    }
+}
+
+extern "C" __global__ void conv_save(const float * __restrict__ x, float * __restrict__ ring,
+                                     int pos, int slots, int count) {
+    GRID_1D(min(count, 4) * 8192) {
+        const int t = count - 1 - i / 8192, j = i % 8192;
+        ring[((pos + t) % slots) * 8192 + j] = x[t * 12288 + j];
+    }
+}
+
 // q and k heads: the first 32 runs of 128 of every token's 8192 values.
 extern "C" __global__ void l2norm_b(float * __restrict__ x, int count, float eps) {
     const int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
