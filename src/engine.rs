@@ -50,6 +50,16 @@ pub(crate) struct HostKv {
     pub slots: usize,
 }
 
+fn host_tier(window: usize, context: usize) -> Res<Option<HostKv>> {
+    if window >= context { return Ok(None); }
+    let (keys, values) = (Pinned::new(context * 2 * KV_ROW)?, Pinned::new(context * 2 * KV_ROW)?);
+    let slots = far_slots();
+    Ok(Some(HostKv {
+        k: keys.device_ptr()?, v: values.device_ptr()?, _keys: keys, _values: values,
+        far: Mem::new(slots * 8192)?, tags: zeroed(slots)?, claim: zeroed(slots)?, slots,
+    }))
+}
+
 /// Old blocks per layer that decoding keeps on the GPU: ADA_FAR (default 2048, 16 MB per layer).
 fn far_slots() -> usize {
     std::env::var("ADA_FAR").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).max(1)
@@ -454,13 +464,7 @@ impl<'g> Engine<'g> {
                     // FP16: half the floats' room
                     keys: zeroed(window * 2 * 256 / 2)?,
                     values: zeroed(window * 2 * 256 / 2)?,
-                    host: if window < context {
-                        let (keys, values) = (Pinned::new(context * 2 * KV_ROW)?, Pinned::new(context * 2 * KV_ROW)?);
-                        let slots = far_slots();
-                        Some(HostKv { k: keys.device_ptr()?, v: values.device_ptr()?, _keys: keys, _values: values, far: Mem::new(slots * 8192)?, tags: zeroed(slots)?, claim: zeroed(slots)?, slots })
-                    } else {
-                        None
-                    },
+                    host: host_tier(window, context)?,
                     qsa: if model.tensors.contains_key(&n("indexer.q_proj.weight")) {
                         Some(Qsa {
                             q: matrix(&n("indexer.q_proj.weight"))?,
@@ -568,16 +572,17 @@ impl<'g> Engine<'g> {
         let vocab = output.rows;
         // the draft layer before the expert cache takes what VRAM is left
         let mtp = if std::env::var_os("ADA_MTP").is_some_and(|v| v != "0") && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight")) {
-            if window < context {
-                eprintln!("MTP needs the whole context on the GPU (ADA_WINDOW at least ADA_CONTEXT): off");
+            if window < context && (std::env::var("ADA_TIERED_MTP").as_deref() != Ok("1") ||
+                layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
+                eprintln!("MTP with a host KV tier requires QSA and ADA_TIERED_MTP=1: off");
                 None
             } else {
                 let started = std::time::Instant::now();
                 // ADA_MTP_FILE: the draft layer from a standalone GGUF (e.g. unsloth's updated mtp-*.gguf) instead of
                 // the model's own blk.40
                 let m = match std::env::var("ADA_MTP_FILE") {
-                    Ok(path) => mtp::Mtp::load(gpu, &Model::open(&path)?, context, vocab)?,
-                    Err(_) => mtp::Mtp::load(gpu, model, context, vocab)?,
+                    Ok(path) => mtp::Mtp::load(gpu, &Model::open(&path)?, context, window, vocab)?,
+                    Err(_) => mtp::Mtp::load(gpu, model, context, window, vocab)?,
                 };
                 eprintln!("MTP draft layer loaded in {:.1} s", started.elapsed().as_secs_f64());
                 Some(m)
@@ -700,6 +705,13 @@ impl<'g> Engine<'g> {
                 p.history.clear()?;
             }
         }
+        if let Some(m) = &self.mtp {
+            m.h_prev.clear()?;
+            if let Mix::Attention { host: Some(h), .. } = &m.mix {
+                h.tags.clear()?;
+                h.claim.clear()?;
+            }
+        }
         self.tokens.clear();
         self.mpos_host.clear();
         self.pos_next = 0;
@@ -739,6 +751,15 @@ impl<'g> Engine<'g> {
                 parts.push(read(&p.history, p.history.bytes)?);
             }
         }
+        if let Some(m) = &self.mtp {
+            parts.push(read(&m.h_prev, m.h_prev.bytes)?);
+            if let Mix::Attention { keys, values, qsa: Some(x), .. } = &m.mix {
+                parts.push(read(keys, pos * 1024)?);
+                parts.push(read(values, pos * 1024)?);
+                parts.push(read(&x.ring, x.ring.bytes)?);
+                parts.push(read(&x.pooled, pos / QSA_POOL * 256)?);
+            }
+        }
         Ok(Snapshot { tokens: self.tokens.clone(), parts, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
     }
 
@@ -769,6 +790,22 @@ impl<'g> Engine<'g> {
             }
             if let Some(p) = &l.ple {
                 p.history.write(0, next()?)?;
+            }
+        }
+        if let Some(m) = &self.mtp {
+            m.h_prev.write(0, next()?)?;
+            if let Mix::Attention { keys, values, host, qsa: Some(x), .. } = &m.mix {
+                keys.write(0, next()?)?;
+                values.write(0, next()?)?;
+                x.ring.write(0, next()?)?;
+                x.pooled.write(0, next()?)?;
+                if let Some(h) = host {
+                    h.tags.clear()?;
+                    h.claim.clear()?;
+                    let n = s.tokens.len();
+                    self.run("kv_ring_to_host", n.max(1), 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr),
+                        Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::I32(n as i32)])?;
+                }
             }
         }
         self.tokens = s.tokens.clone();
@@ -1010,6 +1047,18 @@ impl<'g> Engine<'g> {
                 out.mul(s.gate.ptr, s.block.ptr)
             }
         }
+    }
+
+    // Causal microbatch: write the next KV row only after the preceding
+    // query has gathered its full window. The far cache is shared by rows.
+    pub(crate) fn sparse_check(&self, mix: &Mix, il: usize, pos: usize, n: usize, x: u64, out: u64) -> Res<()> {
+        for t in 0..n {
+            let offset = (t * D * 4) as u64;
+            self.each("copy_f32", D, &[Arg::Ptr(x + offset), Arg::Ptr(self.s.mixed.ptr), Arg::I32(D as i32)])?;
+            self.sequence_mix(mix, il, pos + t)?;
+            self.each("copy_f32", D, &[Arg::Ptr(self.s.block.ptr), Arg::Ptr(out + offset), Arg::I32(D as i32)])?;
+        }
+        Ok(())
     }
 
     /// ADA_L2=MB (default 0 = off): the next layer's first matrices pulled into L2 on a side stream while this layer's

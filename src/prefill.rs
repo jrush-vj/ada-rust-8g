@@ -323,6 +323,9 @@ impl Engine<'_> {
 
     /// b.mixed -> b.block for tokens at positions `pos..pos + n`.
     fn sequence_block(&self, b: &Batch, mix: &Mix, il: usize, pos: usize, n: usize) -> Res<()> {
+        if self.mtp_check && self.window < self.context && matches!(mix, Mix::Attention { .. }) {
+            return self.sparse_check(mix, il, pos, n, b.mixed.ptr, b.block.ptr);
+        }
         let count = Arg::I32(n as i32);
         match mix {
             Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
@@ -342,7 +345,7 @@ impl Engine<'_> {
                 }
                 self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
                 // 4096 state rows, a pair of threads each (ADA_DELTA_WARP=1: 4 to a warp)
-                if std::env::var_os("ADA_DELTA_WARP").is_some() {
+                if !self.mtp_check && std::env::var_os("ADA_DELTA_WARP").is_some() {
                     self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
                 } else {
                     // MTP checks keep the state after each token but the last: slab t, then layer il - il / 4 among the
@@ -738,7 +741,8 @@ impl Engine<'_> {
         // prompt borrows little and so keeps more experts cached.
         // Attention buffers reach the prompt's end (set by the caller in `prompt_end`), not the whole context.
         let end = self.tokens.len() + n;
-        if self.batch.as_ref().is_some_and(|b| b.cap < n || b.ctx < end) {
+        if self.batch.as_ref().is_some_and(|b| b.cap < n || b.ctx < end ||
+            (!self.mtp_check && end > self.window && b.stage.bytes == 0)) {
             self.end_prompt();
         }
         if self.batch.is_none() {
@@ -750,7 +754,7 @@ impl Engine<'_> {
             if self.before_prompt.is_none() && self.prompt_end.saturating_sub(self.tokens.len()) >= REFILL_AFTER {
                 self.before_prompt = Some(self.cache.holding());
             }
-            let stage = if ctx > self.window { ctx } else { 0 };
+            let stage = if ctx > self.window && !self.mtp_check { ctx } else { 0 };
             let base = self.cache.lend(Batch::size(ctx, cap, stage))?;
             self.batch = Some(Batch::carve(ctx, base, cap, stage));
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)

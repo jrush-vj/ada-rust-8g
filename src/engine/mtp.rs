@@ -44,12 +44,14 @@ pub(crate) struct Mtp {
     pub logitsk: Mem,
     /// The DeltaNet states after each of a check's tokens but the last (CHECK - 1 slabs of 30 layers).
     pub states: Mem,
+    // Two 1024-byte FP16 rows per position and attention layer, including blk.40.
+    undo: Option<Mem>,
     pub drafted: u64,
     pub accepted: u64,
 }
 
 impl Mtp {
-    pub fn load(gpu: &Gpu, model: &Model, context: usize, vocab: usize) -> Res<Mtp> {
+    pub fn load(gpu: &Gpu, model: &Model, context: usize, window: usize, vocab: usize) -> Res<Mtp> {
         let n = |m: &str| format!("blk.{LAYERS}.{m}");
         let matrix = |name: &str| -> Res<Matrix> { Matrix::load(gpu, model, model.tensor(name)?) };
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
@@ -62,9 +64,9 @@ impl Mtp {
             q_norm: vector(model, &n("attn_q_norm.weight"))?,
             k_norm: vector(model, &n("attn_k_norm.weight"))?,
             out: matrix(&n("attn_output.weight"))?,
-            keys: zeroed(context * 2 * 256 / 2)?,
-            values: zeroed(context * 2 * 256 / 2)?,
-            host: None,
+            keys: zeroed(window * 256)?,
+            values: zeroed(window * 256)?,
+            host: host_tier(window, context)?,
             qsa: Some(Qsa {
                 q: matrix(&n("indexer.q_proj.weight"))?,
                 k: matrix(&n("indexer.k_proj.weight"))?,
@@ -98,6 +100,7 @@ impl Mtp {
             mixedk: zeroed(CHECK * D)?,
             logitsk: zeroed(CHECK * vocab)?,
             states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
+            undo: if window < context { Some(Mem::new((LAYERS / 4 + 1) * CHECK * 2048)?) } else { None },
             drafted: 0,
             accepted: 0,
         })
@@ -246,6 +249,35 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// Save before drafting. Restore the exact bits of rejected positions,
+    /// never a q8 reconstruction. Host rows and pooled keys above the committed
+    /// prefix cannot be selected before they are rewritten. The far cache only
+    /// holds historical blocks, at least a window behind the new positions.
+    pub fn mtp_ring(&self, start: usize, first: usize, n: usize, restore: bool) -> Res<()> {
+        let m = self.mtp.as_ref().ok_or("MTP is off")?;
+        let Some(undo) = &m.undo else { return Ok(()) };
+        if start + n <= self.window { return Ok(()); }
+        assert!(first <= n && n <= CHECK);
+        let attn = self.layers.iter().map(|l| &l.mix).chain(std::iter::once(&m.mix));
+        let mut layer = 0;
+        for mix in attn {
+            if let Mix::Attention { keys, values, .. } = mix {
+                for t in first..n {
+                    if start + t < self.window { continue; }
+                    let slot = (start + t) % self.window;
+                    for (which, buf) in [keys, values].iter().enumerate() {
+                        let live = buf.ptr + (slot * 1024) as u64;
+                        let saved = undo.ptr + (((layer * CHECK + t) * 2 + which) * 1024) as u64;
+                        let (src, dst) = if restore { (saved, live) } else { (live, saved) };
+                        self.each("copy_f32", 256, &[Arg::Ptr(src), Arg::Ptr(dst), Arg::I32(256)])?;
+                    }
+                }
+                layer += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// After a check of n tokens, keep only the first `kept` (at least 1): the DeltaNet states go back to those after
     /// token kept - 1, and the positions after it are dropped.
     pub fn mtp_back(&mut self, kept: usize, n: usize) -> Res<()> {
@@ -253,6 +285,7 @@ impl Engine<'_> {
             return Ok(());
         }
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
+        self.mtp_ring(self.tokens.len() - n, kept, n, true)?;
         let one = 32 * 128 * 128;
         let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
         let mut k = 0;

@@ -131,6 +131,9 @@ pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, 
 /// As `generate`, for a prompt with pictures (see `chat_tokens`).
 pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], images: Vec<ImageSpan>, o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
     // Reuse the state if the new prompt continues the conversation already in it, pictures included.
+    // The previous check lent a stage-free batch. A follow-up prompt may
+    // need a full staging buffer even when it contains only a few tokens.
+    engine.end_prompt();
     let keep = engine.tokens.len();
     let snapshots = std::env::var_os("ADA_NO_SNAPSHOT").is_none();
     let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
@@ -270,6 +273,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 continue;
             }
             let from_lookup = arm == crate::spec::LOOKUP;
+            let proposed = if from_lookup { candidates.len() } else { arm.min(room) };
+            engine.mtp_ring(pos, 0, proposed + 1, false)?;
             let drafts = if from_lookup { candidates } else { engine.mtp_drafts(next, arm.min(room), greedy)? };
             let t1 = Instant::now();
             let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
