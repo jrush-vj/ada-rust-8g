@@ -190,7 +190,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
     match command {
         "run" => {
             let flag = |name: &str, default: f32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
-            let o = run::Options { max_tokens: flag("-n", 200.0) as usize, temperature: flag("--temp", 0.0), top_p: flag("--top-p", 0.95) };
+            let o = run::Options { max_tokens: flag("-n", 200.0) as usize, temperature: flag("--temp", 0.0), top_p: flag("--top-p", 0.95), mtp: true };
             let pictures: Vec<String> = args.windows(2).filter(|w| w[0] == "--image").map(|w| w[1].clone()).collect();
             run::run_prompt(need()?, args.get(2).ok_or("give a prompt")?, &o, args.iter().any(|a| a == "--raw"), &pictures)
         }

@@ -11,6 +11,9 @@
 
 use super::*;
 
+/// Tokens a check reads at most: the chosen token and up to 3 drafts.
+pub(crate) const CHECK: usize = 4;
+
 pub(crate) struct Mtp {
     pub eh_proj: Matrix,
     pub enorm: Mem,
@@ -26,18 +29,20 @@ pub(crate) struct Mtp {
     pub shared_down: Matrix,
     /// The 256 experts of gate, up and down, each one stacked matrix (Q4_K), read a stretch of rows at a time.
     pub experts: [Matrix; 3],
-    /// h of the last position the main model has finished (hc-wide).
+    /// h of the last position the main model has finished (hc-wide), and the draft layer's own output residual, which
+    /// the next draft of a chain reads as its h.
     pub h_prev: Mem,
-    /// Both positions' h after a check.
-    pub h2: Mem,
+    pub h_chain: Mem,
+    /// Every position's h after a check (up to CHECK).
+    pub hk: Mem,
     /// Decoding: eh_proj inputs (4 x 4096), the experts' outputs (8 x 2048) and weights, head inputs and logits of a
     /// check (2 x D, 2 x vocab).
     pub x: Mem,
     pub outs: Mem,
     pub weights: Mem,
-    pub mixed2: Mem,
-    pub logits2: Mem,
-    /// The DeltaNet states after a check's first token (30 layers).
+    pub mixedk: Mem,
+    pub logitsk: Mem,
+    /// The DeltaNet states after each of a check's tokens but the last (CHECK - 1 slabs of 30 layers).
     pub states: Mem,
     pub drafted: u64,
     pub accepted: u64,
@@ -65,7 +70,7 @@ impl Mtp {
                 k: matrix(&n("indexer.k_proj.weight"))?,
                 q_norm: vector(model, &n("indexer.q_norm.weight"))?,
                 k_norm: vector(model, &n("indexer.k_norm.weight"))?,
-                ring: zeroed(QSA_POOL * 128)?,
+                ring: zeroed(QSA_RING * 128)?,
                 pooled: zeroed(context / QSA_POOL * 128 / 2)?,
             }),
         };
@@ -85,13 +90,14 @@ impl Mtp {
             shared_down: matrix(&n("ffn_down_shexp.weight"))?,
             experts: [matrix(&n("ffn_gate_exps.weight"))?, matrix(&n("ffn_up_exps.weight"))?, matrix(&n("ffn_down_exps.weight"))?],
             h_prev: zeroed(WIDE)?,
-            h2: zeroed(2 * WIDE)?,
+            h_chain: zeroed(WIDE)?,
+            hk: zeroed(CHECK * WIDE)?,
             x: zeroed(4 * 4096)?,
             outs: zeroed(8 * D)?,
             weights: zeroed(8)?,
-            mixed2: zeroed(2 * D)?,
-            logits2: zeroed(2 * vocab)?,
-            states: zeroed(deltas * 32 * 128 * 128)?,
+            mixedk: zeroed(CHECK * D)?,
+            logitsk: zeroed(CHECK * vocab)?,
+            states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
             drafted: 0,
             accepted: 0,
         })
@@ -146,33 +152,47 @@ impl Engine<'_> {
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0), Arg::Ptr(0)])
     }
 
-    /// The draft for the position after `token` (which the main model has not read yet; it goes at position
-    /// tokens.len()). Also fills the draft layer's cache at that position.
-    pub fn mtp_draft(&mut self, token: u32) -> Res<u32> {
+    /// Up to `k` chained drafts after `token` (which the main model has not read yet; it goes at position
+    /// tokens.len()): the first from the main model's h, each next one from the draft layer's own output residual and
+    /// the previous draft. Fills the draft layer's cache at those positions (rewritten from the main model's h for the
+    /// drafts that are kept). Stops early at the end token.
+    pub fn mtp_drafts(&mut self, token: u32, k: usize) -> Res<Vec<u32>> {
         let p = self.tokens.len();
         let pos_next = self.pos_next;
-        self.assign_positions(p, 1)?;
-        let s_big2 = self.s.big2.ptr;
-        self.embedding_to(token, s_big2)?;
-        let m = self.mtp.as_ref().ok_or("MTP is off")?;
-        self.mtp_input(m, m.h_prev.ptr)?;
-        self.mix(&m.attn_mixer)?;
-        self.sequence_mix(&m.mix, LAYERS, p)?;
-        self.combine()?;
-        self.mix(&m.ffn_mixer)?;
-        self.mtp_moe(m)?;
-        self.mix(&m.head)?;
-        self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
+        self.assign_positions(p, k)?;
+        let mut drafts = Vec::with_capacity(k);
         let mut logits = vec![0f32; self.vocab];
-        self.s.logits.read(&mut logits)?;
-        // the main model assigns this position itself when it reads the token
+        let mut tok = token;
+        for i in 0..k {
+            let s_big2 = self.s.big2.ptr;
+            self.embedding_to(tok, s_big2)?;
+            let m = self.mtp.as_ref().ok_or("MTP is off")?;
+            self.mtp_input(m, if i == 0 { m.h_prev.ptr } else { m.h_chain.ptr })?;
+            self.mix(&m.attn_mixer)?;
+            self.sequence_mix(&m.mix, LAYERS, p + i)?;
+            self.combine()?;
+            self.mix(&m.ffn_mixer)?;
+            self.mtp_moe(m)?;
+            if i + 1 < k {
+                self.each("copy_f32", WIDE, &[Arg::Ptr(self.s.res.ptr), Arg::Ptr(m.h_chain.ptr), Arg::I32(WIDE as i32)])?;
+            }
+            self.mix(&m.head)?;
+            self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
+            self.s.logits.read(&mut logits)?;
+            let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0) as u32;
+            drafts.push(best);
+            if best == self.eos {
+                break;
+            }
+            tok = best;
+        }
+        // the main model assigns these positions itself when it reads the tokens
         self.mpos_host.truncate(p);
         self.pos_next = pos_next;
-        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0);
         if let Some(m) = self.mtp.as_mut() {
-            m.drafted += 1;
+            m.drafted += drafts.len() as u64;
         }
-        Ok(best as u32)
+        Ok(drafts)
     }
 
     /// The draft layer's cache at position `pos` (token `token`, already read by the main model) from h at `h`.
@@ -185,45 +205,55 @@ impl Engine<'_> {
         self.sequence_mix(&m.mix, LAYERS, pos)
     }
 
-    /// The main model on [token, draft] in one pass. Returns both positions' next-token scores; keeps both positions'
-    /// h in mtp.h2 and the DeltaNet states after `token` in mtp.states.
-    pub fn mtp_check(&mut self, token: u32, draft: u32, out: &mut [Vec<f32>; 2]) -> Res<()> {
+    /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
+    /// position's next-token scores; keeps every position's h in mtp.hk and the DeltaNet states after each token but
+    /// the last in mtp.states.
+    pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<Vec<f32>>) -> Res<()> {
+        let n = tokens.len();
+        assert!((1..=CHECK).contains(&n));
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
         self.save_states.set(states);
         self.mtp_check = true;
-        let done = self.prefill_block(&[token, draft], None);
+        let done = self.prefill_block(tokens, None);
         self.save_states.set(0);
         self.mtp_check = false;
         done?;
         let m = self.mtp.as_ref().expect("checked above");
-        for t in 0..2 {
-            self.each("copy_f32", WIDE, &[Arg::Ptr(m.h2.ptr + (t * WIDE * 4) as u64), Arg::Ptr(self.s.res.ptr), Arg::I32(WIDE as i32)])?;
+        for t in 0..n {
+            self.each("copy_f32", WIDE, &[Arg::Ptr(m.hk.ptr + (t * WIDE * 4) as u64), Arg::Ptr(self.s.res.ptr), Arg::I32(WIDE as i32)])?;
             self.mix(&self.head)?;
-            self.each("copy_f32", D, &[Arg::Ptr(self.s.mixed.ptr), Arg::Ptr(m.mixed2.ptr + (t * D * 4) as u64), Arg::I32(D as i32)])?;
+            self.each("copy_f32", D, &[Arg::Ptr(self.s.mixed.ptr), Arg::Ptr(m.mixedk.ptr + (t * D * 4) as u64), Arg::I32(D as i32)])?;
         }
-        self.output.mul_many(m.mixed2.ptr, D, m.logits2.ptr, 2)?;
-        for (t, o) in out.iter_mut().enumerate() {
+        self.output.mul_many(m.mixedk.ptr, D, m.logitsk.ptr, n)?;
+        out.resize(n, Vec::new());
+        for (t, o) in out.iter_mut().enumerate().take(n) {
             o.resize(self.vocab, 0.0);
-            m.logits2.read_at(t * self.vocab * 4, o)?;
+            m.logitsk.read_at(t * self.vocab * 4, o)?;
         }
         Ok(())
     }
 
-    /// Back to the state before the last token of a check (its draft was rejected).
-    pub fn mtp_reject(&mut self) -> Res<()> {
+    /// After a check of n tokens, keep only the first `kept` (at least 1): the DeltaNet states go back to those after
+    /// token kept - 1, and the positions after it are dropped.
+    pub fn mtp_back(&mut self, kept: usize, n: usize) -> Res<()> {
+        if kept >= n {
+            return Ok(());
+        }
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
+        let one = 32 * 128 * 128;
+        let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
         let mut k = 0;
         for il in 0..LAYERS {
             if let Mix::Delta { state, .. } = &self.layers[il].mix {
-                let floats = 32 * 128 * 128;
-                self.each("copy_f32", floats, &[Arg::Ptr(states + (k * floats * 4) as u64), Arg::Ptr(state.ptr), Arg::I32(floats as i32)])?;
+                let from = states + (((kept - 1) * slab + k * one) * 4) as u64;
+                self.each("copy_f32", one, &[Arg::Ptr(from), Arg::Ptr(state.ptr), Arg::I32(one as i32)])?;
                 k += 1;
             }
         }
-        let last = self.tokens.len() - 1;
-        self.tokens.truncate(last);
-        self.mpos_host.truncate(last);
-        self.pos_next -= 1;
+        let keep = self.tokens.len() - (n - kept);
+        self.tokens.truncate(keep);
+        self.mpos_host.truncate(keep);
+        self.pos_next -= (n - kept) as i32;
         Ok(())
     }
 }

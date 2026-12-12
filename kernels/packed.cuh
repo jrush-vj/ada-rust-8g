@@ -337,88 +337,97 @@ extern "C" __global__ void sum8(const float * __restrict__ parts, float * __rest
     }
 }
 
-// ------------------------------------------------------------------------------------------------ two tokens (MTP checks)
-// The union of both tokens' experts, each read once: entry e's weight for token t is wt[e * 2 + t] (0: not chosen).
+// ------------------------------------------------------------------------------------------------ a few tokens (MTP checks)
+// The union of up to 4 tokens' experts, each read once: entry e's weight for token t is wt[e * 4 + t] (0: not chosen).
+#define FEW 4
 
 template <class Dec>
-static __device__ __forceinline__ float2 packed_row2(const uint32_t * __restrict__ words, const float * __restrict__ scales,
-                                                     const float * x0, const float * x1, const typename Dec::grid_t * grid,
-                                                     int superblocks, int lane) {
-    const float * a = x0 + 8 * lane, * b = x1 + 8 * lane;
-    float s0 = 0.0f, s1 = 0.0f;
-    #pragma unroll 4
+static __device__ __forceinline__ void packed_row4(const uint32_t * __restrict__ words, const float * __restrict__ scales,
+                                                   const float * x, int xstride, int nt, const typename Dec::grid_t * grid,
+                                                   int superblocks, int lane, float * out) {
+    #pragma unroll
+    for (int t = 0; t < FEW; ++t) out[t] = 0.0f;
+    #pragma unroll 2
     for (int sb = 0; sb < superblocks; ++sb) {
         const uint32_t w = words[32 * sb + lane];
         float v[8];
         Dec::decode(w, grid, v);
-        const float4 a0 = *(const float4 *) (a + 256 * sb), a1 = *(const float4 *) (a + 256 * sb + 4);
-        const float4 b0 = *(const float4 *) (b + 256 * sb), b1 = *(const float4 *) (b + 256 * sb + 4);
         const float sc = scales[sb];
-        s0 += sc * (v[0] * a0.x + v[1] * a0.y + v[2] * a0.z + v[3] * a0.w + v[4] * a1.x + v[5] * a1.y + v[6] * a1.z + v[7] * a1.w);
-        s1 += sc * (v[0] * b0.x + v[1] * b0.y + v[2] * b0.z + v[3] * b0.w + v[4] * b1.x + v[5] * b1.y + v[6] * b1.z + v[7] * b1.w);
-    }
-    return make_float2(s0, s1);
-}
-
-// h[(e * 2 + t) * 512 + r] = silu(gate_e[r] . x_t) * (up_e[r] . x_t) for the n entries and both tokens (x: 2 x 2048).
-template <class Dec>
-static __device__ void packed_gateup2(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
-                                      const float * __restrict__ x, float * __restrict__ h, int n) {
-    __shared__ typename Dec::grid_t grid[Dec::GRID];
-    __shared__ __align__(16) float xs[2 * 2048];
-    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
-    share(xs, x, 2 * 2048);
-    __syncthreads();
-    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
-    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
-        const int e = row / 512, r = row % 512;
-        float2 g = packed_row2<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, xs + 2048, grid, 8, lane);
-        float2 u = packed_row2<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, xs + 2048, grid, 8, lane);
-        g.x = warp_sum(g.x); g.y = warp_sum(g.y); u.x = warp_sum(u.x); u.y = warp_sum(u.y);
-        if (lane == 0) {
-            h[(size_t) (e * 2) * 512 + r] = g.x / (1.0f + expf(-g.x)) * u.x;
-            h[(size_t) (e * 2 + 1) * 512 + r] = g.y / (1.0f + expf(-g.y)) * u.y;
+        #pragma unroll
+        for (int t = 0; t < FEW; ++t) {
+            if (t < nt) {
+                const float * a = x + (size_t) t * xstride + 256 * sb + 8 * lane;
+                const float4 a0 = *(const float4 *) a, a1 = *(const float4 *) (a + 4);
+                out[t] += sc * (v[0] * a0.x + v[1] * a0.y + v[2] * a0.z + v[3] * a0.w + v[4] * a1.x + v[5] * a1.y + v[6] * a1.z + v[7] * a1.w);
+            }
         }
     }
 }
 
-// out[t * 2048 + r] = sum_e wt[e * 2 + t] * dot(W_down[e][r], h[e][t])
+// h[(e * 4 + t) * 512 + r] = silu(gate_e[r] . x_t) * (up_e[r] . x_t) for the n entries and nt tokens (x: nt x 2048).
 template <class Dec>
-static __device__ void packed_down2(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
-                                    const float * __restrict__ wt, float * __restrict__ out, int n) {
+static __device__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
+                                      const float * __restrict__ x, float * __restrict__ h, int n, int nt) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float xs[FEW * 2048];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    share(xs, x, nt * 2048);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
+        const int e = row / 512, r = row % 512;
+        float g[FEW], u[FEW];
+        packed_row4<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, g);
+        packed_row4<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, u);
+        #pragma unroll
+        for (int t = 0; t < FEW; ++t) {
+            if (t < nt) {
+                const float gt = warp_sum(g[t]), ut = warp_sum(u[t]);
+                if (lane == 0) h[(size_t) (e * FEW + t) * 512 + r] = gt / (1.0f + expf(-gt)) * ut;
+            }
+        }
+    }
+}
+
+// out[t * 2048 + r] = sum_e wt[e * 4 + t] * dot(W_down[e][r], h[e][t])
+template <class Dec>
+static __device__ void packed_down4(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
+                                    const float * __restrict__ wt, float * __restrict__ out, int n, int nt) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < 2048; r += stride) {
-        float a0 = 0.0f, a1 = 0.0f;
+        float acc[FEW] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int e = 0; e < n; ++e) {
-            const float2 d = packed_row2<Dec>((const uint32_t *) words[e] + (size_t) r * 2 * 32, (const float *) scales[e] + (size_t) r * 2,
-                                              h + (size_t) (e * 2) * 512, h + (size_t) (e * 2 + 1) * 512, grid, 2, lane);
-            a0 += wt[e * 2] * d.x;
-            a1 += wt[e * 2 + 1] * d.y;
+            float d[FEW];
+            packed_row4<Dec>((const uint32_t *) words[e] + (size_t) r * 2 * 32, (const float *) scales[e] + (size_t) r * 2,
+                             h + (size_t) (e * FEW) * 512, 512, nt, grid, 2, lane, d);
+            #pragma unroll
+            for (int t = 0; t < FEW; ++t) acc[t] += wt[e * FEW + t] * d[t];
         }
-        a0 = warp_sum(a0);
-        a1 = warp_sum(a1);
-        if (lane == 0) {
-            out[r] = a0;
-            out[2048 + r] = a1;
+        #pragma unroll
+        for (int t = 0; t < FEW; ++t) {
+            if (t < nt) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) out[(size_t) t * 2048 + r] = v;
+            }
         }
     }
 }
 
-#define TWO_KERNELS(name, Dec)                                                                                    \
-    extern "C" __global__ void gu2_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
-                                          const uint64_t * us, const float * x, float * h, int n) {               \
-        packed_gateup2<Dec>(gw, gs, uw, us, x, h, n);                                                             \
+#define FEW_KERNELS(name, Dec)                                                                                    \
+    extern "C" __global__ void gu4_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
+                                          const uint64_t * us, const float * x, float * h, int n, int nt) {       \
+        packed_gateup4<Dec>(gw, gs, uw, us, x, h, n, nt);                                                         \
     }                                                                                                             \
-    extern "C" __global__ void down2_##name(const uint64_t * w, const uint64_t * sc, const float * h,            \
-                                            const float * wt, float * out, int n) {                               \
-        packed_down2<Dec>(w, sc, h, wt, out, n);                                                                  \
+    extern "C" __global__ void down4_##name(const uint64_t * w, const uint64_t * sc, const float * h,            \
+                                            const float * wt, float * out, int n, int nt) {                       \
+        packed_down4<Dec>(w, sc, h, wt, out, n, nt);                                                              \
     }
-TWO_KERNELS(ada_iq3_s, Iq3<false>)
-TWO_KERNELS(ada_iq3_xxs, Iq3<true>)
-TWO_KERNELS(ada_iq2_xxs, Iq2<0>)
-TWO_KERNELS(ada_iq2_xs, Iq2<1>)
-TWO_KERNELS(ada_iq2_s, Iq2<2>)
-TWO_KERNELS(ada_iq1_m, Iq1m)
+FEW_KERNELS(ada_iq3_s, Iq3<false>)
+FEW_KERNELS(ada_iq3_xxs, Iq3<true>)
+FEW_KERNELS(ada_iq2_xxs, Iq2<0>)
+FEW_KERNELS(ada_iq2_xs, Iq2<1>)
+FEW_KERNELS(ada_iq2_s, Iq2<2>)
+FEW_KERNELS(ada_iq1_m, Iq1m)

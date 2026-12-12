@@ -9,6 +9,7 @@
 #define QSA_DIM 128
 #define QSA_HEADS 4
 #define QSA_POOL 4
+#define QSA_RING 8      // ring slots for raw keys (position q at q % QSA_RING); see engine.rs
 #define QSA_TOP 512
 
 extern "C" __global__ void f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n) {
@@ -76,7 +77,7 @@ extern "C" __global__ void qsa_pool(const float * __restrict__ raw, const float 
     #pragma unroll
     for (int m = 0; m < QSA_POOL; ++m) {
         const int q = QSA_POOL * j + m;
-        s += q >= start ? raw[(size_t) (q - start) * QSA_DIM + d] : ring[(q % QSA_POOL) * QSA_DIM + d];
+        s += q >= start ? raw[(size_t) (q - start) * QSA_DIM + d] : ring[(q % QSA_RING) * QSA_DIM + d];
     }
     s *= 1.0f / QSA_POOL;
     const float sq = warp_sum(s * s);
@@ -105,7 +106,7 @@ extern "C" __global__ void qsa_ring(const float * __restrict__ raw, float * __re
     const int from = max(start, end - QSA_POOL);
     GRID_1D((end - from) * QSA_DIM) {
         const int q = from + i / QSA_DIM, d = i % QSA_DIM;
-        ring[(q % QSA_POOL) * QSA_DIM + d] = raw[(size_t) (q - start) * QSA_DIM + d];
+        ring[(q % QSA_RING) * QSA_DIM + d] = raw[(size_t) (q - start) * QSA_DIM + d];
     }
 }
 

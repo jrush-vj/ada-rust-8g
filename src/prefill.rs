@@ -3,7 +3,7 @@
 
 use crate::cache::WORDS_BYTES;
 use crate::cuda::{Arg, Event, Mem, Pinned, Res, Stream};
-use crate::engine::{Engine, Layer, Mix, Mixer, D, EPS, HC, LAYERS, QSA_POOL, QSA_TOP, ROPE_BASE, WIDE};
+use crate::engine::{Engine, Layer, Mix, Mixer, CONV_RING, D, EPS, HC, LAYERS, PLE_RING, QSA_POOL, QSA_TOP, ROPE_BASE, WIDE};
 use crate::quant;
 use crate::weights::Matrix;
 
@@ -139,13 +139,14 @@ impl Batch {
             logits: alloc(block * (256) * 4)?,
             g: Mem::view(parts.ptr, block * (8 * 512) * 4),
             u: Mem::view(parts.ptr + half, block * (8 * 512) * 4),
-            h: alloc(block * (8 * 512) * 4)?,
+            // (at least the few-token expert union's 32 entries x 4 tokens)
+            h: alloc((block * (8 * 512)).max(32 * 4 * 512) * 4)?,
             moe: alloc(block * (D) * 4)?,
             sg: alloc(block * (512) * 4)?,
             su: alloc(block * (512) * 4)?,
             sd: alloc(block * (D) * 4)?,
             pick: alloc(block * (1) * 4)?,
-            scores: alloc(block * (8) * 4)?,
+            scores: alloc((block * 8).max(32 * 4) * 4)?,
             // job tables (at most 256 jobs), starts, and a pair per token and slot
             tables: alloc(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
             // grouping on the GPU: ids, the layer's expert slots, job tables, starts and pairs (see `Jobs`)
@@ -159,6 +160,10 @@ impl Batch {
         })
     }
 }
+
+/// Expert lookups of small blocks (MTP checks) that missed / hit the cache.
+pub static SMALL_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SMALL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// CPU time in the expert hand-off of prompt blocks (ns): router wait, routing, cache lookups, prefetch, tables.
 pub static CPU_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -326,13 +331,13 @@ impl Engine<'_> {
                 self.each("delta_gates_b", n * 32, &[Arg::Ptr(b.four.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
                 // The convolution reads the 3 inputs before the block, then the block's own.
                 for k in 0..3 {
-                    let slot = (pos + 1 + k) % 4;
+                    let slot = (pos + CONV_RING - 3 + k) % CONV_RING;
                     self.each("copy_f32", 8192, &[Arg::Ptr(at(history, slot * 8192)), Arg::Ptr(at(&b.history, k * 8192)), Arg::I32(8192)])?;
                 }
                 self.each("copy_rows", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::I32(12288), Arg::Ptr(at(&b.history, 3 * 8192)), Arg::I32(8192), count])?;
                 self.each("conv_b", n * 8192, &[Arg::Ptr(b.history.ptr), Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), count])?;
                 for t in n.saturating_sub(4)..n {
-                    let slot = (pos + t) % 4;
+                    let slot = (pos + t) % CONV_RING;
                     self.each("copy_f32", 8192, &[Arg::Ptr(at(&b.history, (3 + t) * 8192)), Arg::Ptr(at(history, slot * 8192)), Arg::I32(8192)])?;
                 }
                 self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
@@ -340,12 +345,16 @@ impl Engine<'_> {
                 if std::env::var_os("ADA_DELTA_WARP").is_some() {
                     self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
                 } else {
-                    // MTP checks keep the state after their first token (index il - il / 4 among the DeltaNet layers)
+                    // MTP checks keep the state after each token but the last: slab t, then layer il - il / 4 among the
+                    // DeltaNet layers
+                    let one = 32 * 128 * 128;
+                    let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
                     let save = match self.save_states.get() {
                         0 => 0,
-                        base => base + ((il - il / 4) * 32 * 128 * 128 * 4) as u64,
+                        base => base + ((il - il / 4) * one * 4) as u64,
                     };
-                    self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(0)])?;
+                    let keep = if save == 0 { 0 } else { n as i32 - 1 };
+                    self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
                 }
                 self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
@@ -614,7 +623,9 @@ impl Engine<'_> {
         self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
         self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
+        let mut clock = std::time::Instant::now();
         self.landed.synchronize()?;
+        lap(0, &mut clock);
         let logits: Vec<f32> = self.pinned.floats(n * 256).to_vec();
         let mut scores = vec![0f32; n * 8];
         let mut routes = Vec::with_capacity(n);
@@ -623,20 +634,25 @@ impl Engine<'_> {
             scores[t * 8..][..8].copy_from_slice(&s);
             routes.push(ids);
         }
+        lap(1, &mut clock);
         self.cache.begin();
         let l = &self.layers[il];
+        let (h0, m0) = (self.cache.hits, self.cache.misses);
         let slots = self.cache.get_block(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &routes)?;
-        let two = self.layers[il].expert_two.is_some() && n == 2 && std::env::var_os("ADA_TWO_OFF").is_none();
-        if two {
-            // the union of both tokens' experts, each read once
-            let mut entries: Vec<([u64; 3], [f32; 2])> = Vec::with_capacity(16);
-            for t in 0..2 {
+        lap(2, &mut clock);
+        SMALL_MISSES.fetch_add(self.cache.misses - m0, std::sync::atomic::Ordering::Relaxed);
+        SMALL_HITS.fetch_add(self.cache.hits - h0, std::sync::atomic::Ordering::Relaxed);
+        let few = self.layers[il].expert_two.is_some() && (2..=4).contains(&n) && std::env::var_os("ADA_TWO_OFF").is_none();
+        if few {
+            // the union of the tokens' experts, each read once (at most 32 entries)
+            let mut entries: Vec<([u64; 3], [f32; 4])> = Vec::with_capacity(32);
+            for t in 0..n {
                 for k in 0..8 {
                     let slot = [slots[t][0][k], slots[t][1][k], slots[t][2][k]];
                     match entries.iter_mut().find(|e| e.0 == slot) {
                         Some(e) => e.1[t] = scores[t * 8 + k],
                         None => {
-                            let mut w = [0f32; 2];
+                            let mut w = [0f32; 4];
                             w[t] = scores[t * 8 + k];
                             entries.push((slot, w));
                         }
@@ -644,28 +660,28 @@ impl Engine<'_> {
                 }
             }
             let e = entries.len();
-            let mut tables = vec![0u64; 6 * 16];
-            let mut weights = vec![0f32; 32];
+            let mut tables = vec![0u64; 6 * 32];
+            let mut weights = vec![0f32; 32 * 4];
             for (i, (slot, w)) in entries.iter().enumerate() {
                 for m in 0..3 {
-                    tables[2 * m * 16 + i] = slot[m];
-                    tables[(2 * m + 1) * 16 + i] = slot[m] + WORDS_BYTES as u64;
+                    tables[2 * m * 32 + i] = slot[m];
+                    tables[(2 * m + 1) * 32 + i] = slot[m] + WORDS_BYTES as u64;
                 }
-                weights[2 * i] = w[0];
-                weights[2 * i + 1] = w[1];
+                weights[4 * i..4 * i + 4].copy_from_slice(w);
             }
             let (tab, wt) = (b.tables.ptr, b.scores.ptr);
             self.ring.send(self.gpu, tab, &tables)?;
             self.ring.send(self.gpu, wt, &weights)?;
-            let table = |i: usize| Arg::Ptr(tab + (i * 16 * 8) as u64);
+            let table = |i: usize| Arg::Ptr(tab + (i * 32 * 8) as u64);
             let (gu, down) = self.layers[il].expert_two.as_ref().expect("checked");
-            gu.launch(((e * 512) as u32).div_ceil(8).min(512), 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.h.ptr), Arg::I32(e as i32)])?;
-            down.launch(256, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(wt), Arg::Ptr(b.moe.ptr), Arg::I32(e as i32)])?;
+            gu.launch(((e * 512) as u32).div_ceil(8).min(512), 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.h.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            down.launch(256, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(wt), Arg::Ptr(b.moe.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
         } else {
             for (t, sl) in slots.iter().enumerate() {
                 self.experts_one(il, at(&b.mixed, t * D), at(&b.moe, t * D), sl, &scores[t * 8..t * 8 + 8], t % 2)?;
             }
         }
+        lap(3, &mut clock);
         self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])
     }
 
@@ -729,7 +745,7 @@ impl Engine<'_> {
         });
         // MTP: a check keeps both tokens' hidden states; a prompt block fills the draft layer's cache
         let done = done.and_then(|()| match &self.mtp {
-            Some(m) if self.mtp_check => self.each("copy_f32", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.h2.ptr), Arg::I32((n * WIDE) as i32)]),
+            Some(m) if self.mtp_check => self.each("copy_f32", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.hk.ptr), Arg::I32((n * WIDE) as i32)]),
             Some(_) => self.mtp_fill_block(&b, pos, n),
             None => Ok(()),
         });
@@ -872,13 +888,13 @@ impl Engine<'_> {
         self.run("ple_gate_b", n * HC, 256, &[Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(b.block.ptr), Arg::Ptr(b.big.ptr), Arg::I32(D as i32)])?;
         // history: the 9 positions before the block from the ring (position q lives in slot q % 10), then the block
         for k in 0..9 {
-            let slot = (pos + 10 - 9 + k) % 10;
+            let slot = (pos + PLE_RING - 9 + k) % PLE_RING;
             self.each("copy_f32", WIDE, &[Arg::Ptr(at(&p.history, slot * WIDE)), Arg::Ptr(at(&b.history, k * WIDE)), Arg::I32(WIDE as i32)])?;
         }
         self.norm(b.big.ptr, p.norm_conv.ptr, at(&b.history, 9 * WIDE), n * WIDE, D, WIDE)?;
         self.each("conv_dil_b", n * WIDE, &[Arg::Ptr(b.history.ptr), Arg::Ptr(p.conv.ptr), Arg::Ptr(b.wide.ptr), Arg::I32(WIDE as i32), Arg::I32(n as i32)])?;
         for t in n.saturating_sub(10)..n {
-            let slot = (pos + t) % 10;
+            let slot = (pos + t) % PLE_RING;
             self.each("copy_f32", WIDE, &[Arg::Ptr(at(&b.history, (9 + t) * WIDE)), Arg::Ptr(at(&p.history, slot * WIDE)), Arg::I32(WIDE as i32)])?;
         }
         self.each("add2", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.big.ptr), Arg::Ptr(b.wide.ptr), Arg::I32((n * WIDE) as i32)])

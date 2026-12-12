@@ -81,7 +81,9 @@ fn messages(v: &Value) -> Res<Vec<(String, Vec<Part>)>> {
                         _ => Ok(Part::Text(clean(p["text"].as_str().unwrap_or("")))),
                     })
                     .collect::<Res<Vec<_>>>()?,
-                _ => return Err("a message has no content".into()),
+                // null or missing content (Open WebUI sends some messages that way, e.g. after tool calls): empty text
+                Value::Null => vec![Part::Text(String::new())],
+                other => vec![Part::Text(clean(&other.to_string()))],
             };
             Ok((role.to_string(), parts))
         })
@@ -105,6 +107,8 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         max_tokens: v["max_tokens"].as_u64().or(v["max_completion_tokens"].as_u64()).unwrap_or(1024) as usize,
         temperature: v["temperature"].as_f64().unwrap_or(0.7) as f32,
         top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
+        // "qwen4-ada-mtp": the same model, drafting with its MTP layer
+        mtp: v["model"].as_str().is_some_and(|m| m.ends_with("-mtp")),
     };
     let usage = |s: &Stats| json!({"prompt_tokens": ids.len(), "completion_tokens": s.generated, "total_tokens": ids.len() + s.generated});
     if v["stream"].as_bool() != Some(true) {
@@ -143,7 +147,13 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
     let r = read_request(&stream)?;
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok", "service": "ada", "model": "qwen4-ada", "max_context": engine.context})),
-        ("GET", "/v1/models") => reply(&mut stream, "200 OK", &json!({"object": "list", "data": [{"id": "qwen4-ada", "object": "model"}]})),
+        ("GET", "/v1/models") => {
+            let mut data = vec![json!({"id": "qwen4-ada", "object": "model"})];
+            if engine.mtp.is_some() {
+                data.push(json!({"id": "qwen4-ada-mtp", "object": "model"}));
+            }
+            reply(&mut stream, "200 OK", &json!({"object": "list", "data": data}))
+        }
         // the prompt's length in tokens, as Anthropic's endpoint answers it
         ("POST", "/v1/messages/count_tokens") => match serde_json::from_slice::<Value>(&r.body).map_err(Into::into).and_then(|v| messages(&v)).and_then(|m| chat_tokens(engine, None, tokenizer, &m)) {
             Ok((ids, _)) => reply(&mut stream, "200 OK", &json!({"input_tokens": ids.len()})),

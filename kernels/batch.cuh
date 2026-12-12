@@ -123,11 +123,11 @@ __device__ __forceinline__ void cp_async4(void * smem, const void * gmem) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
-// With `save` set, the state after token `save_at` is also written there (MTP: what to go back to if the next token
-// was a rejected draft).
+// With `save` set, the state after each token t < save_n is also written to save + t * save_stride (MTP: what to go
+// back to when the drafts after token t are rejected).
 extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restrict__ state, const float * __restrict__ qkv,
                                                               const float * __restrict__ gates, float * __restrict__ out, int count,
-                                                              float * __restrict__ save, int save_at) {
+                                                              float * __restrict__ save, int save_n, long long save_stride) {
     // per token: k (32 float4), q (32), this block's 64 values (16), beta and g
     __shared__ __align__(16) float4 buf[DELTA_AHEAD][81];
     const int tid = threadIdx.x, gt = blockIdx.x * blockDim.x + tid;
@@ -178,8 +178,8 @@ extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restric
         float o = (o0 + o1) + (o2 + o3);
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         if (half == 0) out[(size_t) t * 4096 + row] = o * inv;
-        if (save && t == save_at) {
-            float * sv = save + (size_t) row * 128 + half * 64;
+        if (save && t < save_n) {
+            float * sv = save + t * save_stride + (size_t) row * 128 + half * 64;
             #pragma unroll
             for (int i = 0; i < 16; ++i) ((float4 *) sv)[i] = s[i];
         }

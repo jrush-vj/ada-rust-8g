@@ -21,6 +21,8 @@ pub struct Options {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    /// Draft with MTP (when the engine loaded it).
+    pub mtp: bool,
 }
 
 /// Greedy at temperature 0, else nucleus sampling.
@@ -207,62 +209,84 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         true
     };
-    if engine.mtp.is_some() {
-        // MTP: draft the token after `next`, check both in one pass of the main model, keep the draft when the main
-        // model picks it (see engine/mtp.rs)
-        let mut two = [Vec::new(), Vec::new()];
+    let use_mtp = engine.mtp.is_some() && o.mtp;
+    if use_mtp {
+        // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
+        // main model, keep the drafts the main model itself picks, and carry on from its own choice after the last kept
+        // one (see engine/mtp.rs). The text is what plain decoding gives.
+        // ADA_MTP_DRAFTS fixes how many; by default it follows how often drafts have been kept lately (1 to 3)
+        let fixed: Option<usize> = std::env::var("ADA_MTP_DRAFTS").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
+        let k_max = fixed.unwrap_or(3);
+        let mut rate = 0.7f64;
+        let mut scores: Vec<Vec<f32>> = Vec::new();
         let mut times = [0f64; 3];
-        let (mut steps, loop_start) = (0usize, Instant::now());
+        let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
-        'gen: while stats.generated < o.max_tokens {
+        'gen: loop {
             stats.generated += 1;
             if next == engine.eos() {
                 engine.step(next, None)?;
                 break;
             }
-            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + 3 >= engine.context {
+            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + k_max + 2 >= engine.context {
                 break;
             }
+            let want = fixed.unwrap_or(if rate > 0.85 { 3 } else if rate > 0.7 { 2 } else { 1 });
+            let k = want.min(o.max_tokens - stats.generated);
             let t0 = Instant::now();
-            let draft = engine.mtp_draft(next)?;
+            let drafts = engine.mtp_drafts(next, k)?;
             let t1 = Instant::now();
-            engine.mtp_check(next, draft, &mut two)?;
+            let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
+            engine.mtp_check(&tokens, &mut scores)?;
             let t2 = Instant::now();
             times[0] += (t1 - t0).as_secs_f64();
-            steps += 1;
             times[1] += (t2 - t1).as_secs_f64();
-            let pos = engine.tokens.len() - 2;
-            let h2 = engine.mtp.as_ref().expect("on").h2.ptr;
-            let x = sampler.pick(&two[0], o);
-            if x == draft && draft != engine.eos() {
-                // the draft stands: its h fills the draft layer's cache at its position, and the next token comes from
-                // the second position's scores
-                if let Some(m) = engine.mtp.as_mut() {
-                    m.accepted += 1;
-                }
-                engine.mtp_fill(draft, h2, pos + 1)?;
-                engine.mtp_set_h(h2 + (8192 * 4) as u64)?;
-                stats.generated += 1;
-                if !say(draft, &mut pending) || stats.generated >= o.max_tokens {
-                    break 'gen;
-                }
-                next = sampler.pick(&two[1], o);
-            } else {
-                engine.mtp_reject()?;
-                engine.mtp_set_h(h2)?;
-                next = x;
+            steps += 1;
+            let p = engine.tokens.len() - tokens.len();
+            let hk = engine.mtp.as_ref().expect("on").hk.ptr;
+            // drafts kept while the main model picks them; then its own choice
+            let mut a = 0;
+            let mut choice = sampler.pick(&scores[0], o);
+            while a < drafts.len() && choice == drafts[a] && drafts[a] != engine.eos() {
+                a += 1;
+                choice = sampler.pick(&scores[a], o);
+            }
+            engine.mtp_back(a + 1, tokens.len())?;
+            // the draft layer's cache at the kept drafts' positions, from the main model's h before each
+            for i in 0..a {
+                engine.mtp_fill(drafts[i], hk + (i * 8192 * 4) as u64, p + 1 + i)?;
+            }
+            engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
+            kept_total += a;
+            // a kept draft counts 1, the first rejected one 0
+            for i in 0..drafts.len().min(a + 1) {
+                rate = 0.9 * rate + 0.1 * if i < a { 1.0 } else { 0.0 };
+            }
+            if let Some(m) = engine.mtp.as_mut() {
+                m.accepted += a as u64;
             }
             times[2] += t2.elapsed().as_secs_f64();
+            for &d in &drafts[..a] {
+                stats.generated += 1;
+                if !say(d, &mut pending) || stats.generated >= o.max_tokens {
+                    break 'gen;
+                }
+            }
+            next = choice;
         }
-        if let Some(m) = engine.mtp.as_ref() {
-            if std::env::var_os("ADA_MTP_STATS").is_some() {
-                eprintln!("MTP: {} drafts, {} kept ({:.0}%)", m.drafted, m.accepted, 100.0 * m.accepted as f64 / m.drafted.max(1) as f64);
-                let k = steps.max(1) as f64;
-                eprintln!("MTP per step (ms, {steps} steps, {:.2} in all): draft {:.2}, check {:.2}, keep or go back {:.2}", loop_start.elapsed().as_secs_f64() * 1e3 / k, times[0] * 1e3 / k, times[1] * 1e3 / k, times[2] * 1e3 / k);
+        if std::env::var_os("ADA_MTP_STATS").is_some() {
+            if let Some(m) = engine.mtp.as_ref() {
+                let n = steps.max(1) as f64;
+                eprintln!("MTP: {} drafts, {} kept ({:.0}%); this reply {steps} steps, {:.2} tokens a step", m.drafted, m.accepted, 100.0 * m.accepted as f64 / m.drafted.max(1) as f64, 1.0 + kept_total as f64 / n);
+                eprintln!("MTP per step (ms): {:.2} in all, drafts {:.2}, check {:.2}, keep and refill {:.2}", loop_start.elapsed().as_secs_f64() * 1e3 / n, times[0] * 1e3 / n, times[1] * 1e3 / n, times[2] * 1e3 / n);
+                use std::sync::atomic::Ordering::Relaxed;
+                let laps: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.2}", c.swap(0, Relaxed) as f64 / 1e6 / n)).collect();
+                let (mi, hi) = (crate::prefill::SMALL_MISSES.swap(0, Relaxed), crate::prefill::SMALL_HITS.swap(0, Relaxed));
+                eprintln!("  check CPU per step (ms): wait for router, route, cache lookups (incl. sending misses), launch: {}; expert matrices missed {:.1} of {:.1} per step", laps[..4].join(" / "), mi as f64 / n, (mi + hi) as f64 / n);
             }
         }
     }
-    while engine.mtp.is_none() && stats.generated < o.max_tokens {
+    while !use_mtp && stats.generated < o.max_tokens {
         let t = sampler.pick(&logits, o);
         stats.generated += 1;
         if t == engine.eos() {
@@ -488,7 +512,7 @@ pub fn pass_cost(path: &str) -> Res<()> {
     feed(&mut engine, &ids, &mut logits)?;
     // generate a little so the cache reflects decoding
     let mut sampler = Sampler::new();
-    let o = Options { max_tokens: 1, temperature: 0.0, top_p: 1.0 };
+    let o = Options { max_tokens: 1, temperature: 0.0, top_p: 1.0, mtp: false };
     let mut next = sampler.pick(&logits, &o);
     for _ in 0..64 {
         engine.step(next, Some(&mut logits))?;

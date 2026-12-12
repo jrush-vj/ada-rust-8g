@@ -86,6 +86,13 @@ pub(crate) fn qsa_off() -> bool {
 pub(crate) const QSA_TOP: usize = 512;
 pub(crate) const QSA_POOL: usize = 4;
 
+/// Ring sizes for state kept by position: QSA's raw indexer keys (an unfinished block needs 3), DeltaNet's convolution
+/// inputs (3 earlier ones) and the per-layer embeddings' (9). Twice what is needed, so that an MTP check can write up
+/// to 4 positions and go back without losing any position still needed.
+pub(crate) const QSA_RING: usize = 8;
+pub(crate) const CONV_RING: usize = 8;
+pub(crate) const PLE_RING: usize = 16;
+
 pub(crate) struct Ple {
     pub key: Matrix,
     pub value: Matrix,
@@ -122,7 +129,7 @@ pub(crate) struct Layer {
     /// Pipelined prompt kernels (kernels/expert.cu, tc2): gate and up together when they share a type, and down; with
     /// the shared memory each needs.
     pub expert_tc2: Option<Tc2>,
-    /// Two tokens' experts at once, each expert read once (MTP checks): gate/up and down.
+    /// Up to 4 tokens' experts at once, each expert read once (MTP checks): gate/up and down.
     pub expert_two: Option<(Kernel, Kernel)>,
 }
 
@@ -453,7 +460,7 @@ impl<'g> Engine<'g> {
                             k: matrix(&n("indexer.k_proj.weight"))?,
                             q_norm: vector(model, &n("indexer.q_norm.weight"))?,
                             k_norm: vector(model, &n("indexer.k_norm.weight"))?,
-                            ring: zeroed(QSA_POOL * 128)?,
+                            ring: zeroed(QSA_RING * 128)?,
                             // FP16: half the floats' room
                             pooled: zeroed(context / QSA_POOL * 128 / 2)?,
                         })
@@ -470,7 +477,7 @@ impl<'g> Engine<'g> {
                     conv: vector(model, &n("ssm_conv1d.weight"))?,
                     norm: vector(model, &n("ssm_norm.weight"))?,
                     out: matrix(&n("ssm_out.weight"))?,
-                    history: zeroed(4 * 8192)?,
+                    history: zeroed(CONV_RING * 8192)?,
                     state: zeroed(32 * 128 * 128)?,
                 }
             };
@@ -482,7 +489,7 @@ impl<'g> Engine<'g> {
                     norm_query: vector(model, &n("ple_norm_query.weight"))?,
                     norm_conv: vector(model, &n("ple_norm_conv.weight"))?,
                     conv: vector(model, &n("ple_conv1d.weight"))?,
-                    history: zeroed(10 * WIDE)?,
+                    history: zeroed(PLE_RING * WIDE)?,
                 })
             } else {
                 None
@@ -521,7 +528,7 @@ impl<'g> Engine<'g> {
                 ),
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_two: if experts[0].kind == experts[1].kind {
-                    Some((gpu.kernel(&format!("gu2_ada_{}", suffix(experts[0].kind)?))?, gpu.kernel(&format!("down2_ada_{}", suffix(experts[2].kind)?))?))
+                    Some((gpu.kernel(&format!("gu4_ada_{}", suffix(experts[0].kind)?))?, gpu.kernel(&format!("down4_ada_{}", suffix(experts[2].kind)?))?))
                 } else {
                     None
                 },
@@ -920,7 +927,7 @@ impl<'g> Engine<'g> {
         self.norm(s.res.ptr, p.norm_query.ptr, s.gate.ptr, WIDE, D, WIDE)?;
         self.run("ple_gate", HC, 256, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(s.gate.ptr), Arg::Ptr(s.b.ptr), Arg::Ptr(s.big.ptr), Arg::I32(D as i32)])?;
         let pos = self.tokens.len() - 1;
-        let slot = |back: usize| p.history.ptr + (((pos + 10 - back) % 10) * WIDE * 4) as u64;
+        let slot = |back: usize| p.history.ptr + (((pos + PLE_RING - back) % PLE_RING) * WIDE * 4) as u64;
         self.norm(s.big.ptr, p.norm_conv.ptr, slot(0), WIDE, D, WIDE)?;
         self.each("conv4", WIDE, &[Arg::Ptr(slot(9)), Arg::Ptr(slot(6)), Arg::Ptr(slot(3)), Arg::Ptr(slot(0)), Arg::Ptr(p.conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(WIDE as i32)])?;
         self.each("add2", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.big.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(WIDE as i32)])
@@ -935,7 +942,7 @@ impl<'g> Engine<'g> {
             Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
                 qkvz.mul(s.mixed.ptr, s.big.ptr)?;
                 beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
-                let slot = |back: usize| at(history, ((pos + 4 - back) % 4) * 8192);
+                let slot = |back: usize| at(history, ((pos + CONV_RING - back) % CONV_RING) * 8192);
                 self.each("conv4_in", 8192, &[Arg::Ptr(slot(3)), Arg::Ptr(slot(2)), Arg::Ptr(slot(1)), Arg::Ptr(s.big.ptr), Arg::Ptr(slot(0)), Arg::Ptr(conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(8192)])?;
                 // gates, q/k normalisation and the delta rule in one step
                 self.run("delta_fused", 512, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(s.big2.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(s.xn.ptr), Arg::F32(EPS)])?;
