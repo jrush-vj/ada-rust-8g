@@ -484,6 +484,27 @@ decode: misses are not most of decode's waiting.
 The expert profile used to warm the cache is now merged with the saved one (less an eighth) instead of overwritten, so
 a short session no longer leaves the next start with a thin warm-up.
 
+## Decode: where the 19 ms go, and what did not help (2026-12-12, night)
+
+Kernel time per token (300-token story, `ADA_KPROF=1`): 16.8 of 19.7 ms. Measured bandwidth of the dense products:
+output head 2.10 ms (199 GB/s, at the limit); the DeltaNet input matrices (12288 x 2048) 2.68 ms (155 to 187 GB/s);
+output projections (2048 x 4096) 1.42 ms (136 to 154); mixers 2.63 ms (131 / 162); shared expert down (Q8 2048 x 512)
+0.51 ms (92); router (FP32) 0.51 ms (165); DeltaNet gates (BF16 64 x 2048) 0.16 ms (49). Everything at 200 GB/s would
+save about 2 ms (11%).
+
+| Tried | Result |
+|---|---|
+| 16-byte weight loads in the one-token kernels (`ADA_MV_V=1`) | 52.7 -> 45 tok/s: each lane then reads 32 consecutive inputs, so one input load touches 32 cache lines instead of 8 |
+| The next layer's first matrices pulled into L2 on a side stream while the CPU picks this layer's experts (`ADA_L2=MB`, hints or loads) | -2 to -5%: the extra reads slow the expert kernels more than they save |
+| Skipping uncached experts entirely (test only) | +2 to 6%: misses are not most of the waiting |
+
+`ada mv-bench` shows why the products sit below the memory limit: a matrix that fits in L2 still only reaches about
+208 GB/s, so decoding the weights (int-to-float conversions, codebook lookups) is close to the arithmetic limit too, and
+a 2-token product costs 1.3 to 1.8x a single one. That is also what keeps MTP from paying: its check of 2 tokens has to
+cost about 1.2 single tokens. The way there is llama.cpp's: the input quantised to 8 bits per 32 values and the weights
+multiplied with `dp4a` (4 products per instruction), which cuts the arithmetic per weight several times, for one token
+and more so for several.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing

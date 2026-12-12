@@ -177,6 +177,8 @@ pub struct Engine<'g> {
     pinned_x: Pinned,
     cpu_pool: Option<rayon::ThreadPool>,
     copier: crate::cuda::Stream,
+    /// Where `prefetch_next` pulls weights into L2.
+    l2_stream: crate::cuda::Stream,
     routed: crate::cuda::Event,
     landed: crate::cuda::Event,
     k: HashMap<&'static str, Kernel>,
@@ -383,9 +385,9 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 80] = [
+const KERNELS: [&str; 81] = [
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -617,7 +619,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
     }
 
     pub fn eos(&self) -> u32 {
@@ -961,6 +963,37 @@ impl<'g> Engine<'g> {
         }
     }
 
+    /// ADA_L2=MB (default 0 = off): the next layer's first matrices pulled into L2 on a side stream while this layer's
+    /// experts are chosen (ADA_L2_MODE=1: loads instead of prefetch hints).
+    fn prefetch_next(&self, il: usize) -> Res<()> {
+        static BUDGET: std::sync::OnceLock<(usize, i32)> = std::sync::OnceLock::new();
+        let (budget, mode) = *BUDGET.get_or_init(|| {
+            (std::env::var("ADA_L2").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20, std::env::var("ADA_L2_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+        });
+        if budget == 0 || il + 1 >= LAYERS {
+            return Ok(());
+        }
+        let l = &self.layers[il + 1];
+        let mut list: Vec<&Matrix> = vec![&l.attn_mixer.down, &l.attn_mixer.up];
+        match &l.mix {
+            Mix::Delta { qkvz, beta_alpha, out, .. } => list.extend([qkvz, beta_alpha, out]),
+            Mix::Attention { q, k, v, out, .. } => list.extend([q, k, v, out]),
+        }
+        list.extend([&l.ffn_mixer.down, &l.ffn_mixer.up, &l.router]);
+        let mut left = budget;
+        for m in list {
+            for (ptr, bytes) in m.ranges() {
+                let n = bytes.min(left);
+                if n < 128 {
+                    return Ok(());
+                }
+                self.k["l2_prefetch"].launch_on(&self.l2_stream, 48, 1, 256, &[Arg::Ptr(ptr), Arg::Size(n), Arg::I32(mode), Arg::Ptr(0)])?;
+                left -= n;
+            }
+        }
+        Ok(())
+    }
+
     /// The mixture of experts: mixed -> block. Waits for the router, because the CPU chooses the experts.
     fn experts(&mut self, il: usize) -> Res<()> {
         if self.gpu_route {
@@ -979,6 +1012,7 @@ impl<'g> Engine<'g> {
         // the GPU has work while the CPU picks the experts.
         self.routed.record(&crate::cuda::Stream::main())?;
         self.routed.wait_in(&self.copier)?;
+        self.prefetch_next(il)?;
         s.logits8.read_async(&mut self.pinned, 512 * 4, &self.copier)?;
         if self.cpu_pool.is_some() {
             s.mixed.read_async(&mut self.pinned_x, D * 4, &self.copier)?;

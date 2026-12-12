@@ -795,3 +795,119 @@ extern "C" __global__ void dequant_six_h(const unsigned * __restrict__ q, const 
 extern "C" __global__ void dequant_bf16_h(const unsigned short * __restrict__ w, __half * __restrict__ out, int n) {
     GRID_1D(n) out[i] = __float2half(bf(w[i]));
 }
+
+// ---------------------------------------------------------------------------------------- one token, 16-byte loads
+// The mv kernels above with each lane reading 4 words (16 bytes) at a time: twice to four times the bytes in flight per
+// load instruction, the same sums per row (in a different order).
+
+template <bool IQ4>
+static __device__ void mv_nib_v_impl(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const float * __restrict__ scales,
+                                     const float * __restrict__ offsets, const float * xs, const float * levels, float * __restrict__ out,
+                                     int cols, int rows) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), vec = cols / 32;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const uint4 * row = (const uint4 *) (q + (size_t) r * (cols / 8));
+        const unsigned * high = hi ? (const unsigned *) (hi + (size_t) r * (cols / 8)) : nullptr;
+        const float * s = scales + (size_t) r * vec;
+        const float * o = offsets ? offsets + (size_t) r * vec : nullptr;
+        float sum = 0.0f;
+        #pragma unroll 2
+        for (int i = lane; i < vec; i += 32) {
+            const uint4 w = row[i];
+            const unsigned h = high ? high[i] : 0u;
+            const float4 * xv = (const float4 *) xs + 8 * i;
+            const unsigned ws[4] = {w.x, w.y, w.z, w.w};
+            float d = 0.0f, t = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float4 a = xv[2 * k], b = xv[2 * k + 1];
+                d += nib_dot<IQ4>(ws[k], (h >> (8 * k)) & 255u, levels, a, b);
+                if (o) t += a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
+            }
+            sum += s[i] * d + (o ? o[i] * t : 0.0f);
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_nib_v(const unsigned * q, const unsigned char * hi, const float * scales, const float * offsets,
+                                    const float * x, float * out, int cols, int rows, int iq4) {
+    __shared__ float levels[16];
+    if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
+    __syncthreads();
+    if (iq4) mv_nib_v_impl<true>(q, hi, scales, offsets, x, levels, out, cols, rows);
+    else mv_nib_v_impl<false>(q, hi, scales, offsets, x, levels, out, cols, rows);
+}
+
+extern "C" __global__ void mv_six_v(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                    const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), vec = cols / 32;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const uint4 * row = (const uint4 *) (q + (size_t) r * (cols / 8));
+        const uint2 * high = (const uint2 *) (hi + (size_t) r * (cols / 8));
+        const float2 * sc = (const float2 *) (scales + (size_t) r * (cols / 16));
+        float sum = 0.0f;
+        #pragma unroll 2
+        for (int i = lane; i < vec; i += 32) {
+            const uint4 w = row[i];
+            const uint2 h = high[i];
+            const float2 s = sc[i];
+            const float4 * xv = (const float4 *) x + 8 * i;
+            const unsigned ws[4] = {w.x, w.y, w.z, w.w}, hs[4] = {h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v[8];
+                six_values(ws[k], hs[k], k < 2 ? s.x : s.y, v);
+                const float4 a = xv[2 * k], b = xv[2 * k + 1];
+                sum += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+            }
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_q_v(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
+                                  const float * __restrict__ x, float * __restrict__ out, int cols, int rows, int bs) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3, vec = cols / 16;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const int4 * row = (const int4 *) (q + (size_t) r * (cols / 4));
+        const float * s = scales + (size_t) r * per_row;
+        const float * o = offsets ? offsets + (size_t) r * per_row : nullptr;
+        float sum = 0.0f;
+        #pragma unroll 2
+        for (int i = lane; i < vec; i += 32) {
+            const int4 w = row[i];
+            const int ws[4] = {w.x, w.y, w.z, w.w};
+            const float4 * xv = (const float4 *) x + 4 * i;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int a = ws[k], j = 4 * i + k;
+                const float4 b = xv[k];
+                sum += s[j >> shift] * ((float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y + (float) (int8_t) (a >> 16) * b.z + (float) (a >> 24) * b.w);
+                if (o) sum += o[j >> shift] * (b.x + b.y + b.z + b.w);
+            }
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+// Pulls `bytes` of weights into L2 ahead of use (decoding: the next layer's first matrices, while the GPU would
+// otherwise wait for the CPU to choose this layer's experts). mode 0: prefetch hints; 1: loads that wait for the data.
+extern "C" __global__ void l2_prefetch(const char * __restrict__ p, unsigned long long bytes, int mode, int * __restrict__ sink) {
+    const unsigned long long lines = bytes / 128, stride = (unsigned long long) gridDim.x * blockDim.x;
+    unsigned acc = 0;
+    for (unsigned long long i = (unsigned long long) blockIdx.x * blockDim.x + threadIdx.x; i < lines; i += stride) {
+        const char * a = p + i * 128;
+        if (mode == 0) {
+            asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(a));
+        } else {
+            unsigned v;
+            asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(a));
+            acc ^= v;
+        }
+    }
+    if (acc == 0x9e3779b9u && sink) *sink = (int) acc;
+}
