@@ -17,6 +17,7 @@ mod quant;
 mod run;
 mod server;
 mod tokenizer;
+mod vision;
 mod weights;
 
 fn main() -> cuda::Res<()> {

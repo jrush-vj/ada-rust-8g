@@ -1,7 +1,7 @@
 //! Generating text, and checking the whole model against llama.cpp layer by layer.
 
 use crate::cuda::{Gpu, Res};
-use crate::engine::Engine;
+use crate::engine::{Engine, ImageSpan};
 use crate::gguf::Model;
 use crate::tokenizer::Tokenizer;
 use std::io::Write;
@@ -72,11 +72,77 @@ pub struct Stats {
 }
 
 /// Runs `prompt` (already templated) and streams the reply's bytes to `emit` until the end token or the limit.
-pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
-    // Reuse the state if the new prompt continues the conversation already in it.
+/// A message's content: text and pictures (file bytes), in order.
+pub enum Part {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The chat prompt as tokens, with each picture encoded and standing in its place as image tokens between
+/// <|vision_start|> and <|vision_end|> (as llama.cpp's mtmd lays out Qwen3-VL pictures). Text only gives exactly
+/// `tokenizer.encode(&chat_prompt(..))`.
+pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, tokenizer: &Tokenizer, messages: &[(String, Vec<Part>)]) -> Res<(Vec<u32>, Vec<ImageSpan>)> {
+    let image_id = engine.model.int("qwen4exp.ple.image_token_id")? as u32;
+    let (mut ids, mut spans) = (Vec::new(), Vec::new());
+    let mut text = String::from(EFFORT_OFF);
+    for (role, parts) in messages {
+        let (head, tail) = turn(role);
+        text += &head;
+        let last_text = parts.iter().rposition(|p| matches!(p, Part::Text(_)));
+        for (i, part) in parts.iter().enumerate() {
+            match part {
+                Part::Text(t) => {
+                    // a reply's text is trimmed at its ends, as the template does
+                    let t = if role == "assistant" {
+                        let t = if i == 0 { t.trim_start() } else { t.as_str() };
+                        if Some(i) == last_text { t.trim_end() } else { t }
+                    } else {
+                        t.as_str()
+                    };
+                    text += t
+                }
+                Part::Image(bytes) => {
+                    let v = vision.ok_or("this server reads text only: start it with ADA_MMPROJ set to the mmproj file")?;
+                    text += "<|vision_start|>";
+                    ids.extend(tokenizer.encode(&text)?);
+                    text.clear();
+                    let (rgb, w, h) = v.prepare(bytes)?;
+                    let pic = engine.encode_image(v, &rgb, w, h)?;
+                    let start = ids.len();
+                    ids.extend(std::iter::repeat_n(image_id, pic.nx * pic.ny));
+                    spans.push(ImageSpan { start, nx: pic.nx, ny: pic.ny, hash: hash(bytes), embd: pic.embd, pos0: 0 });
+                    text += "<|vision_end|>";
+                }
+            }
+        }
+        text += tail;
+    }
+    text += REPLY;
+    ids.extend(tokenizer.encode(&text)?);
+    Ok((ids, spans))
+}
+
+/// As `generate`, for a prompt with pictures (see `chat_tokens`).
+pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], images: Vec<ImageSpan>, o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
+    // Reuse the state if the new prompt continues the conversation already in it, pictures included.
     let keep = engine.tokens.len();
     let snapshots = std::env::var_os("ADA_NO_SNAPSHOT").is_none();
-    if !(keep < prompt.len() && prompt.starts_with(&engine.tokens)) {
+    let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
+    let same_pictures = fed(&engine.images) == fed(&images);
+    let mut images = images;
+    if keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
+        // the pictures already fed keep their positions
+        for s in images.iter_mut() {
+            if let Some(old) = engine.images.iter().find(|o| o.start == s.start && o.hash == s.hash) {
+                s.pos0 = old.pos0;
+            }
+        }
+        engine.images = images;
+    } else {
         // a new conversation: from the saved state after its system prompt if it is the same one, else from nothing
         match engine.saved.take() {
             Some(s) if snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens) => {
@@ -88,21 +154,17 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
                 engine.reset()?;
             }
         }
+        engine.images = images;
     }
     let from = engine.tokens.len();
     let mut logits = vec![0f32; engine.vocab];
     let mut sampler = Sampler::new();
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
-    // The end of the first message (the system prompt): the state there is saved for the next conversation.
-    // Only for a system message: after a lone user message only the reply's header would follow, and reading that apart
-    // costs more than it saves.
-    let system = tokenizer.encode("<|im_start|>system")?;
-    let boundary = if prompt.starts_with(&system) {
-        tokenizer.special_id("<|im_end|>").and_then(|end| prompt.iter().position(|&t| t == end)).map(|i| i + 1)
-    } else {
-        None
-    };
+    // The start of the first user turn: the state there (the system prompts) is saved for the next conversation. Only
+    // worth it for a real system prompt (b >= 64 below): the template's own effort line is about 10 tokens.
+    let user = tokenizer.encode("<|im_start|>user")?;
+    let boundary = if engine.images.is_empty() { prompt.windows(user.len()).position(|w| w == &user[..]) } else { None };
     match boundary {
         Some(b) if snapshots && b > from && b >= 64 && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
             feed(engine, &prompt[from..b], &mut logits)?;
@@ -176,24 +238,52 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
 
 /// Qwen's chat format with thinking switched off.
 pub fn chat_prompt(messages: &[(String, String)]) -> String {
-    let mut p = String::new();
+    let mut p = String::from(EFFORT_OFF);
     for (role, content) in messages {
-        let think = if role == "assistant" { "<think>\n\n</think>\n\n" } else { "" };
-        p += &format!("<|im_start|>{role}\n{think}{content}<|im_end|>\n");
+        let (head, tail) = turn(role);
+        p += &head;
+        p += if role == "assistant" { content.trim() } else { content };
+        p += tail;
     }
-    p + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    p + REPLY
 }
 
-pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool) -> Res<()> {
+/// The model's own template (tokenizer.chat_template) with thinking off begins with this system line ...
+const EFFORT_OFF: &str = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+/// ... and ends with the reply's header, its think block already closed.
+const REPLY: &str = "<|im_start|>assistant\n<think></think>";
+
+/// The text before and after a message's content in that template.
+fn turn(role: &str) -> (String, &'static str) {
+    match role {
+        "assistant" => ("<|im_start|>assistant\n<think></think>".to_string(), "<|im_end|>\n"),
+        "tool" => ("<|im_start|>tool\n".to_string(), "\n<|im_end|>\n"),
+        "developer" => ("<|im_start|>system\n".to_string(), "<|im_end|>\n"),
+        r => (format!("<|im_start|>{r}\n"), "<|im_end|>\n"),
+    }
+}
+
+pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[String]) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
     let start = Instant::now();
     let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     eprintln!("model loaded in {:.1} s; expert cache {} slots", start.elapsed().as_secs_f64(), engine.cache.slots());
-    let text = if raw { prompt.to_string() } else { chat_prompt(&[("user".into(), prompt.into())]) };
-    let ids = tokenizer.encode(&text)?;
-    let stats = generate(&mut engine, &tokenizer, &ids, o, &mut |t| {
+    let (ids, spans) = if pictures.is_empty() {
+        let text = if raw { prompt.to_string() } else { chat_prompt(&[("user".into(), prompt.into())]) };
+        (tokenizer.encode(&text)?, Vec::new())
+    } else {
+        let path = crate::vision::Vision::path().ok_or("set ADA_MMPROJ to the mmproj file to read pictures")?;
+        let vision = crate::vision::Vision::open(&path)?;
+        let mut parts: Vec<Part> = pictures.iter().map(|p| std::fs::read(p).map(Part::Image)).collect::<std::io::Result<_>>()?;
+        parts.push(Part::Text(prompt.to_string()));
+        let started = Instant::now();
+        let built = chat_tokens(&mut engine, Some(&vision), &tokenizer, &[("user".into(), parts)])?;
+        eprintln!("{} picture(s), {} image tokens, encoded in {:.2} s", built.1.len(), built.1.iter().map(ImageSpan::len).sum::<usize>(), started.elapsed().as_secs_f64());
+        built
+    };
+    let stats = generate_with(&mut engine, &tokenizer, &ids, spans, o, &mut |t| {
         print!("{t}");
         std::io::stdout().flush().is_ok()
     })?;
@@ -221,8 +311,11 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     let mut blocks = prompt.chunks(crate::prefill::block_size()).peekable();
     while let Some(block) = blocks.next() {
         let last = blocks.peek().is_none();
-        // A handful of tokens are quicker one at a time: a block fetches nearly every expert of every layer.
-        if block.len() < step_below() {
+        // A handful of tokens are quicker one at a time: a block fetches nearly every expert of every layer. Pictures
+        // always go through blocks (their positions are 3-D).
+        let at = engine.tokens.len();
+        let picture = (at..at + block.len()).any(|k| engine.image_at(k).is_some());
+        if block.len() < step_below() && !picture {
             for (i, &t) in block.iter().enumerate() {
                 engine.step(t, (last && i + 1 == block.len()).then_some(&mut logits[..]))?;
             }

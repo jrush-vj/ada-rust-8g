@@ -3,13 +3,15 @@
 
 use crate::cuda::Res;
 use crate::engine::Engine;
-use crate::run::{chat_prompt, generate, Options, Stats};
+use crate::run::{chat_tokens, generate_with, Options, Part, Stats};
+use crate::vision::Vision;
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-const MAX_BODY: usize = 4 << 20;
+/// Pictures arrive base64-encoded inside the JSON.
+const MAX_BODY: usize = 32 << 20;
 
 struct Request {
     method: String,
@@ -49,23 +51,39 @@ fn reply(stream: &mut TcpStream, status: &str, body: &Value) -> Res<()> {
     Ok(())
 }
 
-/// (role, text) of each message; content may be a string or OpenAI's list of parts (text only).
-fn messages(v: &Value) -> Res<Vec<(String, String)>> {
+/// A picture's bytes from an OpenAI image part ({"image_url": {"url": "data:...;base64,..."}}) or an Anthropic one
+/// ({"source": {"type": "base64", "data": ...}}).
+fn picture(p: &Value) -> Res<Vec<u8>> {
+    use base64::Engine as _;
+    let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str());
+    let data = match (url, p["source"]["data"].as_str()) {
+        (Some(u), _) => u.split_once(";base64,").map(|(_, d)| d).ok_or("only data: URLs with base64 pictures are read")?,
+        (None, Some(d)) => d,
+        _ => return Err("a picture part has no data".into()),
+    };
+    Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?)
+}
+
+/// (role, parts) of each message; content may be a string or a list of text and picture parts.
+fn messages(v: &Value) -> Res<Vec<(String, Vec<Part>)>> {
+    // Text must not be able to forge the markers that separate turns.
+    let clean = |t: &str| t.replace("<|im_", "<| im_").replace("<|vision_", "<| vision_");
     let list = v["messages"].as_array().filter(|l| !l.is_empty()).ok_or("messages is required")?;
     list.iter()
         .map(|m| {
             let role = m["role"].as_str().ok_or("a message has no role")?;
-            let content = match &m["content"] {
-                Value::String(s) => s.clone(),
+            let parts = match &m["content"] {
+                Value::String(s) => vec![Part::Text(clean(s))],
                 Value::Array(parts) => parts
                     .iter()
-                    .map(|p| p["text"].as_str().ok_or("this engine reads text only"))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(""),
+                    .map(|p| match p["type"].as_str() {
+                        Some("image_url") | Some("image") => picture(p).map(Part::Image),
+                        _ => Ok(Part::Text(clean(p["text"].as_str().unwrap_or("")))),
+                    })
+                    .collect::<Res<Vec<_>>>()?,
                 _ => return Err("a message has no content".into()),
             };
-            // Text must not be able to forge the markers that separate turns.
-            Ok((role.to_string(), content.replace("<|im_", "<| im_")))
+            Ok((role.to_string(), parts))
         })
         .collect()
 }
@@ -77,9 +95,9 @@ fn timings(s: &Stats) -> Value {
     })
 }
 
-fn chat(engine: &mut Engine, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
+fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
     let v: Value = serde_json::from_slice(body)?;
-    let ids = tokenizer.encode(&chat_prompt(&messages(&v)?))?;
+    let (ids, spans) = chat_tokens(engine, vision, tokenizer, &messages(&v)?)?;
     if ids.len() + 1 >= engine.context {
         return Err(format!("the prompt is {} tokens; the context holds {}", ids.len(), engine.context).into());
     }
@@ -91,7 +109,7 @@ fn chat(engine: &mut Engine, tokenizer: &Tokenizer, stream: &mut TcpStream, body
     let usage = |s: &Stats| json!({"prompt_tokens": ids.len(), "completion_tokens": s.generated, "total_tokens": ids.len() + s.generated});
     if v["stream"].as_bool() != Some(true) {
         let mut text = String::new();
-        let stats = generate(engine, tokenizer, &ids, &o, &mut |t| {
+        let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| {
             text.push_str(t);
             true
         })?;
@@ -105,7 +123,7 @@ fn chat(engine: &mut Engine, tokenizer: &Tokenizer, stream: &mut TcpStream, body
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
     let chunk = |delta: Value, finish: Value| json!({"object": "chat.completion.chunk", "model": "qwen4-ada", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let mut gone = false;
-    let stats = generate(engine, tokenizer, &ids, &o, &mut |t| {
+    let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| {
         // A client that hangs up ends the generation.
         gone = write!(stream, "data: {}\n\n", chunk(json!({"content": t}), Value::Null)).and_then(|_| stream.flush()).is_err();
         !gone
@@ -119,14 +137,14 @@ fn chat(engine: &mut Engine, tokenizer: &Tokenizer, stream: &mut TcpStream, body
     Ok(())
 }
 
-fn handle(engine: &mut Engine, tokenizer: &Tokenizer, mut stream: TcpStream) -> Res<()> {
+fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, mut stream: TcpStream) -> Res<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     let r = read_request(&stream)?;
     match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok"})),
+        ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok", "service": "ada", "model": "qwen4-ada", "max_context": engine.context})),
         ("GET", "/v1/models") => reply(&mut stream, "200 OK", &json!({"object": "list", "data": [{"id": "qwen4-ada", "object": "model"}]})),
-        ("POST", "/v1/chat/completions") => chat(engine, tokenizer, &mut stream, &r.body).or_else(|e| {
+        ("POST", "/v1/chat/completions") => chat(engine, vision, tokenizer, &mut stream, &r.body).or_else(|e| {
             // The state may be half-fed: drop it rather than continue from it.
             engine.reset()?;
             reply(&mut stream, "400 Bad Request", &json!({"error": {"message": e.to_string()}}))
@@ -135,11 +153,11 @@ fn handle(engine: &mut Engine, tokenizer: &Tokenizer, mut stream: TcpStream) -> 
     }
 }
 
-pub fn serve(engine: &mut Engine, tokenizer: &Tokenizer, address: &str) -> Res<()> {
+pub fn serve(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, address: &str) -> Res<()> {
     let listener = TcpListener::bind(address)?;
     eprintln!("listening on http://{address}");
     for stream in listener.incoming() {
-        if let Err(e) = stream.map_err(Into::into).and_then(|s| handle(engine, tokenizer, s)) {
+        if let Err(e) = stream.map_err(Into::into).and_then(|s| handle(engine, vision, tokenizer, s)) {
             eprintln!("request failed: {e}");
         }
     }

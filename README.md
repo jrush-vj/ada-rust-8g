@@ -31,7 +31,7 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
 1024), `ADA_TF32=1` tensor cores for prompt matrices (6% faster, less exact), `ADA_PROFILE=1` prints time per part.
 
-Limits: text only; context 32768 by default (`ADA_CONTEXT`, tested to 64k);
+Limits: pictures but not video or audio; context 32768 by default (`ADA_CONTEXT`, tested to 64k); thinking is always off;
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
 
 ## Verified
@@ -373,6 +373,45 @@ per request (1.1k-token prompts 833 to 960 tok/s once fixed).
 
 Cost: the 32k cache leaves about 950 fewer expert matrices cached; decode 48 to 55 tok/s against 50 to 55.6.
 `ADA_CONTEXT=8192` gives most of that back for short chats.
+
+## Pictures, the model's own chat template, and a place on the homelab (2026-12-13)
+
+**Pictures** (`src/vision.rs`, `kernels/vision.cuh`), with the mmproj file named by `ADA_MMPROJ`
+(`/srv/models/qwen4-35b-a3b/mmproj-F16.gguf`, projector `qwen3vl_merger`), as llama.cpp's mtmd runs it:
+
+- the image is resized (bicubic) to multiples of 32 pixels, between 8 and `ADA_IMAGE_TOKENS` (default 1024) tokens;
+  16 x 16 patches in 2 x 2 groups; the patch embedding (two temporal kernels, added for a still image) plus a learned
+  48 x 48 position table resized bilinearly; 27 ViT layers of width 1152 (LayerNorm, attention with 2-D rotary
+  positions on rows and columns, GELU feed-forward); a final LayerNorm; each 2 x 2 group becomes one 2048-wide token
+  (GELU(mm.0), mm.2).
+- The weights (0.8 GB FP16) stay mapped in host memory and each layer's are copied to the GPU as it runs, so pictures
+  take no VRAM from the expert cache except while one is encoded (its buffers are lent by the cache).
+- In the language model, picture tokens sit between `<|vision_start|>` and `<|vision_end|>`, carry the image token id
+  for the per-layer embeddings, and have M-RoPE positions (t = start, h = start + row, w = start + column, Qwen4's
+  interleaved sections 11/11/10); text after a picture continues at start + max(rows, columns). The prompt path rotates
+  every token to its own (t, h, w) (`rope_mb`), and QSA's block keys to their first member's.
+- The server reads OpenAI `image_url` parts (base64 data URLs) and Anthropic `image` parts; `ada run ... --image FILE`.
+
+llama.cpp's test picture (`tools/mtmd/test-1.jpeg`, 640 x 488 -> 300 tokens, encoded in 0.65 s): ada and
+llama-server (same model and mmproj, greedy, thinking off) both read the New York Times of Monday, July 21, 1969,
+"Men Walk on Moon", an astronaut on the lunar surface, rocks collected and a flag planted; the wording parts after the
+first sentence. Both prompts are 332 tokens.
+
+**Chat template.** ada used Qwen3's (`<think>
+
+</think>
+
+` after the reply header). The model's own
+(`tokenizer.chat_template`) with thinking off opens with a system line, "Reasoning effort is set to off.", and closes
+the think block with no newlines: `<|im_start|>assistant
+<think></think>`. ada now writes that, so its prompts are
+token for token what llama.cpp's jinja template gives. The system-prompt snapshot is taken at the first user turn.
+
+**On the homelab** (private repo `inference-monitor-homelab`): `ada.service` serves on 127.0.0.1:8095 with
+`ADA_MMPROJ` set; `homelab-engine ada` stops llama.cpp and Vibed Strata and starts ada behind the same gate (:8096)
+and Open WebUI (:8092); the model popup has "Qwen4 GSQ-RCO IQ3_XXS · ada". Switching takes about 11 s. ada's
+`/health` answers `"service": "ada"`; the dashboard does not read ada's speeds yet (that needs an adapter in the
+public inference-monitor).
 
 ## A GPU crash worth knowing about
 

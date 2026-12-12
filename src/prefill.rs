@@ -302,8 +302,10 @@ impl Engine<'_> {
                 self.mm(b, k, b.mixed.ptr, D, b.keys.ptr, n)?;
                 self.norm(b.keys.ptr, k_norm.ptr, b.sg.ptr, n * 512, 256, 256)?;
                 self.mm(b, v, b.mixed.ptr, D, b.su.ptr, n)?;
-                self.each("rope_b", n * 16 * 32, &[Arg::Ptr(b.wide.ptr), Arg::I32(16 * n as i32), Arg::I32(512), Arg::I32(16), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                self.each("rope_b", n * 2 * 32, &[Arg::Ptr(b.sg.ptr), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+                // each token rotated to its M-RoPE position (t, h, w)
+                let pos3 = Arg::Ptr(self.mpos.ptr + (pos * 12) as u64);
+                self.each("rope_mb", n * 16 * 32, &[Arg::Ptr(b.wide.ptr), Arg::I32(16 * n as i32), Arg::I32(512), Arg::I32(16), pos3, Arg::F32(ROPE_BASE)])?;
+                self.each("rope_mb", n * 2 * 32, &[Arg::Ptr(b.sg.ptr), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), pos3, Arg::F32(ROPE_BASE)])?;
                 // the block's keys and values into the FP16 cache, then the cache so far as f32 for the products below
                 let (kn, end) = ((n * 512) as i32, pos + n);
                 self.each("f32_to_f16", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(keys.ptr + (pos * 512 * 2) as u64), Arg::I32(kn)])?;
@@ -322,14 +324,14 @@ impl Engine<'_> {
                     self.mm(b, &x.k, b.mixed.ptr, D, raw, n)?;
                     let new_blocks = end / QSA_POOL - pos / QSA_POOL;
                     if new_blocks > 0 {
-                        self.run("qsa_pool", new_blocks, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE)])?;
+                        self.run("qsa_pool", new_blocks, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE), Arg::Ptr(self.mpos.ptr)])?;
                     }
                     self.each("qsa_ring", QSA_POOL * 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32)])?;
                     if selecting {
                         let qi = b.qsa.ptr + qs.qi as u64;
                         self.mm(b, &x.q, b.mixed.ptr, D, qi, n)?;
                         self.norm(qi, x.q_norm.ptr, qi, n * 512, 128, 128)?;
-                        self.each("rope_b", n * 4 * 32, &[Arg::Ptr(qi), Arg::I32(4 * n as i32), Arg::I32(128), Arg::I32(4), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+                        self.each("rope_mb", n * 4 * 32, &[Arg::Ptr(qi), Arg::I32(4 * n as i32), Arg::I32(128), Arg::I32(4), pos3, Arg::F32(ROPE_BASE)])?;
                         let (dots, scores) = (b.qsa.ptr + qs.dots as u64, b.qsa.ptr + qs.scores as u64);
                         for c0 in (0..n).step_by(QSA_CHUNK) {
                             let cn = QSA_CHUNK.min(n - c0);
@@ -600,15 +602,21 @@ impl Engine<'_> {
         let row = D / table.kind.block().0 * table.kind.block().1;
         let mut wide = vec![0f32; n * WIDE];
         for (t, &token) in tokens.iter().enumerate() {
-            let start = token as usize * row;
-            let bytes = self.model.data(table).get(start..start + row).ok_or("token out of range")?;
-            quant::decode(table.kind, bytes, &mut wide[t * WIDE..][..D]);
+            // a picture's token takes its encoder output in place of a token embedding
+            if let Some(s) = self.image_at(pos + t) {
+                wide[t * WIDE..][..D].copy_from_slice(&s.embd[(pos + t - s.start) * D..][..D]);
+            } else {
+                let start = token as usize * row;
+                let bytes = self.model.data(table).get(start..start + row).ok_or("token out of range")?;
+                quant::decode(table.kind, bytes, &mut wide[t * WIDE..][..D]);
+            }
             for s in 1..HC {
                 wide.copy_within(t * WIDE..t * WIDE + D, t * WIDE + s * D);
             }
         }
         b.res.write(0, &wide)?;
         self.tokens.extend_from_slice(tokens);
+        self.assign_positions(pos, n)?;
         // the first layer's experts start coming in while the layers before them compute
         if group_on_gpu(n) {
             let all: Vec<usize> = (0..256).collect();

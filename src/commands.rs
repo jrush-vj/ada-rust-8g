@@ -191,14 +191,20 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "run" => {
             let flag = |name: &str, default: f32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
             let o = run::Options { max_tokens: flag("-n", 200.0) as usize, temperature: flag("--temp", 0.0), top_p: flag("--top-p", 0.95) };
-            run::run_prompt(need()?, args.get(2).ok_or("give a prompt")?, &o, args.iter().any(|a| a == "--raw"))
+            let pictures: Vec<String> = args.windows(2).filter(|w| w[0] == "--image").map(|w| w[1].clone()).collect();
+            run::run_prompt(need()?, args.get(2).ok_or("give a prompt")?, &o, args.iter().any(|a| a == "--raw"), &pictures)
         }
         "serve" => {
             let gpu = Gpu::new()?;
             let model = Model::open(need()?)?;
             let tokenizer = Tokenizer::load(&model)?;
             let mut engine = crate::engine::Engine::load(&gpu, &model, run::context(), run::cache_bytes())?;
-            crate::server::serve(&mut engine, &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
+            // pictures when ADA_MMPROJ names the mmproj file
+            let vision = match crate::vision::Vision::path() {
+                Some(p) => Some(crate::vision::Vision::open(&p)?),
+                None => None,
+            };
+            crate::server::serve(&mut engine, vision.as_ref(), &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
         }
         "mv-bench" => run::mv_bench(need()?),
         "check-llama" => run::check_llama(need()?, args.get(2).ok_or("give the capture directory")?),

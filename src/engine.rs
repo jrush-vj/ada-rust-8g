@@ -168,6 +168,31 @@ pub struct Engine<'g> {
     pub saved: Option<Snapshot>,
     /// Where the prompt being fed ends, so prompt buffers need not reach the whole context.
     pub(crate) prompt_end: usize,
+    /// Each token's M-RoPE position (t, h, w) on the host and the GPU; text has t = h = w. `pos_next` is the next text
+    /// position: after a picture it jumps by the larger side of its grid, not by its token count.
+    pub(crate) mpos_host: Vec<[i32; 3]>,
+    pub(crate) mpos: Mem,
+    pub(crate) pos_next: i32,
+    /// The pictures of the conversation: where their tokens start, and their embeddings.
+    pub images: Vec<ImageSpan>,
+}
+
+/// A picture's place in the token sequence (its tokens are the image token id, for the per-layer embeddings) and its
+/// encoder output, a row of 2048 values per token.
+pub struct ImageSpan {
+    pub start: usize,
+    pub nx: usize,
+    pub ny: usize,
+    pub hash: u64,
+    pub embd: Vec<f32>,
+    /// The text position of its first token, once fed.
+    pub pos0: i32,
+}
+
+impl ImageSpan {
+    pub fn len(&self) -> usize {
+        self.nx * self.ny
+    }
 }
 
 /// Everything a prompt leaves on the GPU, copied to host memory: DeltaNet states and convolution histories, the
@@ -175,6 +200,8 @@ pub struct Engine<'g> {
 pub struct Snapshot {
     pub tokens: Vec<u32>,
     parts: Vec<Vec<u8>>,
+    mpos: Vec<[i32; 3]>,
+    pos_next: i32,
 }
 
 struct PleHash {
@@ -287,7 +314,8 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 61] = [
+const KERNELS: [&str; 67] = [
+    "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask",
     "route_topk_b", "group_b",
     "sum_splits",
@@ -496,7 +524,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0 })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
     }
 
     pub fn eos(&self) -> u32 {
@@ -525,6 +553,9 @@ impl<'g> Engine<'g> {
             }
         }
         self.tokens.clear();
+        self.mpos_host.clear();
+        self.pos_next = 0;
+        self.images.clear();
         Ok(())
     }
 
@@ -557,7 +588,7 @@ impl<'g> Engine<'g> {
                 parts.push(read(&p.history, p.history.bytes)?);
             }
         }
-        Ok(Snapshot { tokens: self.tokens.clone(), parts })
+        Ok(Snapshot { tokens: self.tokens.clone(), parts, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
     }
 
     /// Puts back the state of a `snapshot`.
@@ -585,7 +616,11 @@ impl<'g> Engine<'g> {
             }
         }
         self.tokens = s.tokens.clone();
-        Ok(())
+        self.images.clear();
+        self.mpos_host = s.mpos.clone();
+        self.pos_next = s.pos_next;
+        let flat: Vec<i32> = self.mpos_host.iter().flatten().copied().collect();
+        self.mpos.write(0, &flat)
     }
 
     pub(crate) fn mark(&self, section: &'static str) -> Res<()> {
@@ -629,6 +664,38 @@ impl<'g> Engine<'g> {
         self.each("hc_combine", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(s.inject.ptr), Arg::I32(D as i32), Arg::I32(HC as i32)])
     }
 
+    /// The picture whose tokens include token index k, if any.
+    pub(crate) fn image_at(&self, k: usize) -> Option<&ImageSpan> {
+        self.images.iter().find(|s| k >= s.start && k < s.start + s.len())
+    }
+
+    /// Gives tokens from..from+n (already in `tokens`) their M-RoPE positions, on the host and the GPU.
+    pub(crate) fn assign_positions(&mut self, from: usize, n: usize) -> Res<()> {
+        self.mpos_host.truncate(from);
+        for k in from..from + n {
+            let pos = match self.images.iter_mut().find(|s| k >= s.start && k < s.start + s.nx * s.ny) {
+                Some(s) => {
+                    let off = k - s.start;
+                    if off == 0 {
+                        s.pos0 = self.pos_next;
+                    }
+                    let (row, col) = ((off / s.nx) as i32, (off % s.nx) as i32);
+                    if off + 1 == s.nx * s.ny {
+                        self.pos_next = s.pos0 + s.nx.max(s.ny) as i32;
+                    }
+                    [s.pos0, s.pos0 + row, s.pos0 + col]
+                }
+                None => {
+                    self.pos_next += 1;
+                    [self.pos_next - 1; 3]
+                }
+            };
+            self.mpos_host.push(pos);
+        }
+        let flat: Vec<i32> = self.mpos_host[from..from + n].iter().flatten().copied().collect();
+        self.mpos.write(from * 12, &flat)
+    }
+
     /// Starts a token: the residual becomes four copies of its embedding.
     pub fn embed(&mut self, token: u32) -> Res<()> {
         if self.gpu_route {
@@ -645,6 +712,15 @@ impl<'g> Engine<'g> {
             self.s.res.write(stream * D * 4, &e)?;
         }
         self.tokens.push(token);
+        let k = self.tokens.len() - 1;
+        self.assign_positions(k, 1)?;
+        if let Some(s) = self.image_at(k) {
+            // a picture's token fed alone (normally pictures go through prompt blocks)
+            let row = s.embd[(k - s.start) * D..][..D].to_vec();
+            for stream in 0..HC {
+                self.s.res.write(stream * D * 4, &row)?;
+            }
+        }
         if self.layers.iter().any(|l| l.ple.is_some()) {
             let rows = self.ple_hash.rows(&self.tokens);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -735,8 +811,10 @@ impl<'g> Engine<'g> {
                 k.mul(s.mixed.ptr, s.a.ptr)?;
                 self.norm(s.a.ptr, k_norm.ptr, s.b.ptr, 512, 256, 256)?;
                 v.mul(s.mixed.ptr, s.c.ptr)?;
-                self.each("rope", 16 * 32, &[Arg::Ptr(s.xn.ptr), Arg::I32(16), Arg::I32(512), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                self.each("rope", 2 * 32, &[Arg::Ptr(s.b.ptr), Arg::I32(2), Arg::I32(256), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+                // rotated to the token's M-RoPE position (one token at a time is text: t = h = w)
+                let rp = self.mpos_host.get(pos).map_or(pos as i32, |p| p[0]);
+                self.each("rope", 16 * 32, &[Arg::Ptr(s.xn.ptr), Arg::I32(16), Arg::I32(512), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
+                self.each("rope", 2 * 32, &[Arg::Ptr(s.b.ptr), Arg::I32(2), Arg::I32(256), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
                 // this token's key and value into the FP16 cache
                 self.each("f32_to_f16", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(keys.ptr + (pos * 512 * 2) as u64), Arg::I32(512)])?;
                 self.each("f32_to_f16", 512, &[Arg::Ptr(s.c.ptr), Arg::Ptr(values.ptr + (pos * 512 * 2) as u64), Arg::I32(512)])?;
@@ -907,7 +985,7 @@ impl<'g> Engine<'g> {
         let cells = (flags + (self.context / QSA_POOL) as u64).next_multiple_of(64);
         x.k.mul(self.s.mixed.ptr, raw)?;
         if (pos + 1) % QSA_POOL == 0 {
-            self.run("qsa_pool", 1, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(pos as i32 + 1), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE)])?;
+            self.run("qsa_pool", 1, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(pos as i32 + 1), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE), Arg::Ptr(self.mpos.ptr)])?;
         }
         self.run("qsa_ring", 1, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(pos as i32 + 1)])?;
         let nv = (pos + 1) / QSA_POOL;
@@ -916,7 +994,8 @@ impl<'g> Engine<'g> {
         }
         x.q.mul(self.s.mixed.ptr, qi)?;
         self.norm(qi, x.q_norm.ptr, qi, 512, 128, 128)?;
-        self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+        let rp = self.mpos_host.get(pos).map_or(pos as i32, |p| p[0]);
+        self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
         self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
         self.run("qsa_select", 1, 256, &[Arg::Ptr(scores), Arg::Ptr(flags), Arg::I32(nv as i32), Arg::I32(pos as i32)])?;
         self.run("qsa_cells", 1, 256, &[Arg::Ptr(flags), Arg::I32(pos as i32), Arg::Ptr(cells)])?;

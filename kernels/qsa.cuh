@@ -63,7 +63,8 @@ extern "C" __global__ void attn_apply_h(const float * __restrict__ p, const __ha
 // q in that range; earlier members come from the ring (position q at q % 4). One block of 128 threads per new block:
 // mean of the 4 members, RMS norm times w, rotation of the first 64 dimensions to the first member's position.
 extern "C" __global__ void qsa_pool(const float * __restrict__ raw, const float * __restrict__ ring, int start, int end,
-                                    const float * __restrict__ w, float * __restrict__ pooled, float eps, float base) {
+                                    const float * __restrict__ w, float * __restrict__ pooled, float eps, float base,
+                                    const int * __restrict__ pos3) {
     __shared__ float v[QSA_DIM];
     __shared__ float partial[QSA_DIM / 32];
     // blocks j with 4j + 3 in [start, end): j from start / 4 to end / 4 - 1, one CUDA block each
@@ -88,8 +89,9 @@ extern "C" __global__ void qsa_pool(const float * __restrict__ raw, const float 
     __syncthreads();
     float o = v[d];
     if (d < 64) {
-        const int p = d % 32;
-        const float theta = (float) (QSA_POOL * j) * powf(base, -2.0f * p / 64);
+        // the M-RoPE position (t, h, w) of the block's first member, sections as rope_mb
+        const int p = d % 32, which = (p % 3 == 1) ? 1 : (p % 3 == 2 && p < 30) ? 2 : 0;
+        const float theta = (float) pos3[3 * QSA_POOL * j + which] * powf(base, -2.0f * p / 64);
         float sn, cs;
         sincosf(theta, &sn, &cs);
         const float a = v[p], b = v[p + 32];
