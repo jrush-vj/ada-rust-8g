@@ -14,8 +14,9 @@ The host is Rust; GPU kernels are CUDA.
 | Prompt, 1.1k tokens | 942 to 960 tok/s | 770 to 1360 tok/s |
 | Prompt, 3.2k tokens | 1036 to 1046 tok/s | |
 | Prompt, 130 tokens | 247 to 251 tok/s | |
-| Prompt 19k tokens, then decode | 564 tok/s, 45.9 tok/s | |
-| Prompt 35k tokens (`ADA_CONTEXT=65536`), then decode | 264 tok/s, 37.7 tok/s | |
+| Prompt 19k tokens (needle test), then decode | 1,387 tok/s, 46.1 tok/s (5/5 needles) | |
+| Prompt 129k tokens (`ADA_CONTEXT=131072`), then decode | 1,404 tok/s, 48.9 tok/s (4/5 needles) | 1,176 tok/s, 61.8 tok/s (4/5) |
+| Prompt 248k tokens (`ADA_CONTEXT=262144`), then decode | 1,310 tok/s, 45.3 tok/s (5/5 needles) | 1,091 tok/s, 56.4 tok/s (5/5) |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -31,7 +32,7 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
 1024), `ADA_TF32=1` tensor cores for prompt matrices (6% faster, less exact), `ADA_PROFILE=1` prints time per part.
 
-Limits: pictures but not video or audio; context 32768 by default (`ADA_CONTEXT`, tested to 64k); thinking is always off;
+Limits: pictures but not video or audio; context 32768 by default (`ADA_CONTEXT`, tested to 256k); thinking is always off;
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
 
 ## Verified
@@ -412,6 +413,51 @@ token for token what llama.cpp's jinja template gives. The system-prompt snapsho
 and Open WebUI (:8092); the model popup has "Qwen4 GSQ-RCO IQ3_XXS · ada". Switching takes about 11 s. ada's
 `/health` answers `"service": "ada"`; the dashboard does not read ada's speeds yet (that needs an adapter in the
 public inference-monitor).
+
+## 128k and 256k contexts, and prompts past 1,400 tok/s (2026-12-12)
+
+`bench/ctx_bench.py` sends the same needle-in-a-haystack request that Vibed Strata was measured with on this laptop
+(five locker codes at 5/25/50/75/95% depth of `~/bench/obl/corpus`, greedy, streamed); `/v1/messages/count_tokens`
+sizes the prompt. `bench/quick.sh` (two ~16k prompts and a 300-token story) and `bench/kprof.sh` (kernel times of a
+prompt, `ADA_KPROF_PROMPT=1`, with the CPU's waits) are the short loop used below.
+
+| Step | Prompt tok/s | Where |
+|---|---|---|
+| Start: 64k prompt | 140.6 | dense cuBLAS attention over the whole cache, masked to QSA's picks |
+| QSA prompt attention on the tensor cores (`kernels/qsa_attn.cuh`) | 994.9 at 64k | one warp per (query, key head): S^T = K Q^T with the 8 heads of a group as the mma's n; P^T to the B layout with `movmatrix`; only the query's 2051 cells are read, straight from the FP16 cache |
+| Weights decoded straight to FP16 for cuBLAS | 994 -> 1,022 (16k) | no f32 copy and no conversion pass |
+| DeltaNet: a state row per pair of threads, next 8 tokens' inputs copied ahead (`cp.async`) | 1,022 -> 1,080 | the step was bound by DRAM latency, not arithmetic: 100 -> 35 us per token |
+| Pipelined expert kernels (`tc2_*`): gate and up in one kernel, FP16 inputs converted once per layer, next slice copied while this one is decoded and multiplied, silu(g) * u handed over in FP16 | 1,080 -> 1,200 | expert kernels 290 -> 196 us per token |
+| Mixers: the norm writes the FP16 inputs of the down product and its scales; inputs of q/k/v/indexer converted once | 1,200 -> 1,235 | |
+| Per-layer embeddings read from the file a block ahead, sent from page-locked memory | 1,235 -> 1,300 | the synchronous copy drained the GPU's queue every block |
+| Embeddings and positions sent asynchronously, no wait between blocks | 1,300 -> 1,310 | |
+| 4096-token blocks whenever the expert cache can lend their buffers (it keeps 2048 slots, two layers' worth, instead of half) | 1,310 -> **1,407 to 1,420** | each expert's weights are decoded for twice the tokens |
+
+Long contexts: 129k-token prompt **1,404 tok/s** (was 974 with 2048 blocks, 140-ish before QSA attention), 248k
+**1,310 tok/s** (was 908).
+
+**The cache in two tiers** (`kernels/kv.cuh`). Past `ADA_WINDOW` (default 32768) the GPU keeps only the last 32k
+positions in FP16 (a ring, the same 655 MB as before); every position also goes to page-locked RAM in 8 bits (q8_0
+rows, 1.4 GB at 128k, 2.9 GB at 256k). Decoding gathers the 2051 cells a token attends to: recent ones from the ring,
+old ones from a direct-mapped GPU cache of old blocks (2048 per layer, 160 MB, `ADA_FAR`; consecutive tokens keep many
+of the same blocks) or over PCIe. A prompt block stages each layer's history in FP16 before its attention. Without the
+tiers a 128k cache took 2.6 GB of VRAM and halved the expert cache (decode 34 tok/s). Checked against llama.cpp with
+the window forced down to 2560 so that the 2940-token capture reads 8-bit history: KL 0.074 / 0.064 against 0.076 /
+0.062 without.
+
+**Decoding at long contexts**: one split-K attention kernel (`attn_decode`, 1.0 -> 0.3 ms per token), FP16 indexer
+keys, the block selection in 3 radix passes with loads issued ahead and warp-wide ranks (1.3 -> 0.4 ms), and the
+expert cache refilled after a long prompt with what it held before (5,868 matrices in 186 ms): 128k decode
+34 -> 48.9 tok/s.
+
+**Measured, not kept**: the CPU computing uncached experts at 128k (decode 47.4 -> 40.1); FP16 sums in cuBLAS
+(`ADA_HGEMM16=1`, +3%, KL moved both ways); a smaller GPU window (8k: +1% decode); weights loaded before the mixers'
+norm (slower, registers).
+
+**Decode is where it was (48 to 56 tok/s).** Its kernels read about 2.3 GB of weights per token, about 11 ms at the
+216 GB/s this GPU reaches; a token takes 18 to 20 ms (17 ms in kernels, the rest waiting for the router and for
+experts over PCIe). 100 tok/s needs more than one token per pass: MTP drafts plus a multi-token pass that costs about
+1.2 single tokens (today's estimate is 1.5).
 
 ## A GPU crash worth knowing about
 
