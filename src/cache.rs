@@ -73,6 +73,10 @@ pub struct Cache {
     /// What one past use is worth, in lookups-groups of recency.
     bonus: u64,
     clock: u64,
+    pub evictions: u64,
+    pub transfer_bytes: u64,
+    pub union_experts: u64,
+    pub unions: u64,
     pub hits: u64,
     pub misses: u64,
     /// Slots at the end of the pool lent out as other buffers.
@@ -119,6 +123,10 @@ impl Cache {
             rng: 0x9E37_79B9_7F4A_7C15,
             bonus: std::env::var("ADA_BONUS").ok().and_then(|v| v.parse().ok()).unwrap_or(640),
             clock: 0,
+            evictions: 0,
+            transfer_bytes: 0,
+            union_experts: 0,
+            unions: 0,
             hits: 0,
             misses: 0,
             lent: 0,
@@ -278,6 +286,7 @@ impl Cache {
     /// Empties `slot`.
     fn detach(&mut self, slot: usize) {
         if let Some(old) = self.owner[slot].take() {
+            self.evictions += 1;
             self.held.remove(&old);
             self.table[((old.0 * 3 + old.1) * 256 + old.2) as usize] = 0;
             self.dirty = true;
@@ -585,6 +594,7 @@ impl Cache {
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
     fn transfer(&mut self, gpu: &Gpu, which: u8, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
+        self.transfer_bytes += misses.iter().map(|m| m.2 as u64).sum::<u64>();
         let lane = match which {
             MAIN => &mut self.main,
             AHEAD => &mut self.ahead,

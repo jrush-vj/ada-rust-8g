@@ -209,6 +209,12 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         true
     };
+    let trace = std::env::var_os("ADA_MTP_STATS").is_some();
+    let counters = |e: &Engine| {
+        let c = &e.cache;
+        [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions]
+    };
+    let initial = counters(engine);
     let use_mtp = engine.mtp.is_some() && o.mtp;
     if use_mtp {
         // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
@@ -220,6 +226,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut rate = 0.7f64;
         let mut scores: Vec<Vec<f32>> = Vec::new();
         let mut times = [0f64; 3];
+        let mut positions = [[0usize; 2]; 3];
+        let mut depths = [0usize; 4];
+        let mut rollback_ms = 0.0;
+        let mut refill_ms = 0.0;
+        let mut drafted = 0usize;
         let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
         'gen: loop {
@@ -253,12 +264,24 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 a += 1;
                 choice = sampler.pick(&scores[a], o);
             }
+            drafted += drafts.len();
+            depths[drafts.len()] += 1;
+            for (i, p) in positions.iter_mut().enumerate().take(drafts.len()) {
+                p[0] += 1;
+                p[1] += usize::from(a > i);
+            }
+            let rollback = Instant::now();
             engine.mtp_back(a + 1, tokens.len())?;
+            if trace { engine.gpu.sync()?; }
+            rollback_ms += rollback.elapsed().as_secs_f64() * 1000.0;
+            let refill = Instant::now();
             // the draft layer's cache at the kept drafts' positions, from the main model's h before each
             for i in 0..a {
                 engine.mtp_fill(drafts[i], hk + (i * 8192 * 4) as u64, p + 1 + i)?;
             }
             engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
+            if trace { engine.gpu.sync()?; }
+            refill_ms += refill.elapsed().as_secs_f64() * 1000.0;
             kept_total += a;
             // a kept draft counts 1, the first rejected one 0
             for i in 0..usable.min(a + 1) {
@@ -276,10 +299,16 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             }
             next = choice;
         }
-        if std::env::var_os("ADA_MTP_STATS").is_some() {
-            if let Some(m) = engine.mtp.as_ref() {
+        if trace {
+            eprintln!("ADA_STEP {}", serde_json::json!({
+                "prefix_attempted_kept":positions, "depths":depths, "steps":steps,
+                "accepted":kept_total, "drafts":drafted, "draft_ms":times[0]*1000.,
+                "verify_ms":times[1]*1000., "rollback_ms":rollback_ms, "refill_ms":refill_ms,
+                "elapsed_ms":loop_start.elapsed().as_secs_f64()*1000., "generated":stats.generated
+            }));
+            {
                 let n = steps.max(1) as f64;
-                eprintln!("MTP: {} drafts, {} kept ({:.0}%); this reply {steps} steps, {:.2} tokens a step", m.drafted, m.accepted, 100.0 * m.accepted as f64 / m.drafted.max(1) as f64, 1.0 + kept_total as f64 / n);
+                eprintln!("MTP: {} drafts, {} kept ({:.0}%); this reply {steps} steps, {:.2} tokens a step", drafted, kept_total, 100.0 * kept_total as f64 / drafted.max(1) as f64, 1.0 + kept_total as f64 / n);
                 eprintln!("MTP per step (ms): {:.2} in all, drafts {:.2}, check {:.2}, keep and refill {:.2}", loop_start.elapsed().as_secs_f64() * 1e3 / n, times[0] * 1e3 / n, times[1] * 1e3 / n, times[2] * 1e3 / n);
                 use std::sync::atomic::Ordering::Relaxed;
                 let laps: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.2}", c.swap(0, Relaxed) as f64 / 1e6 / n)).collect();
@@ -316,6 +345,14 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    if trace {
+        let mut delta = counters(engine);
+        for (d, before) in delta.iter_mut().zip(initial) { *d -= before; }
+        eprintln!("ADA_CACHE {}", serde_json::json!({
+            "hits":delta[0], "misses":delta[1], "evictions":delta[2],
+            "expert_h2d_bytes":delta[3], "union_experts":delta[4], "unions":delta[5]
+        }));
+    }
     if timing {
         crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
         let (times, busy) = crate::cuda::kernel_times()?;

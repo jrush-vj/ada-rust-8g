@@ -682,6 +682,8 @@ impl Engine<'_> {
                 }
             }
             let e = entries.len();
+            self.cache.union_experts += e as u64;
+            self.cache.unions += 1;
             let mut tables = vec![0u64; 6 * 32];
             let mut weights = vec![0f32; 32 * 4];
             for (i, (slot, w)) in entries.iter().enumerate() {
