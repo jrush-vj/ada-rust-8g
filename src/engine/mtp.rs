@@ -136,8 +136,10 @@ impl Engine<'_> {
         s.logits8.read(&mut logits)?;
         let (ids, scores) = crate::moe::route(&logits);
         // shared expert: c = down(silu(gate x) * up x), d = pick . x
-        m.shared_gate.mul(s.mixed.ptr, s.b.ptr)?;
-        m.shared_up.mul(s.mixed.ptr, s.c.ptr)?;
+        if !m.shared_gate.integer_pair(&m.shared_up, s.mixed.ptr, s.b.ptr, s.c.ptr, 1)? {
+            m.shared_gate.mul(s.mixed.ptr, s.b.ptr)?;
+            m.shared_up.mul(s.mixed.ptr, s.c.ptr)?;
+        }
         self.each("silu_mul", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.b.ptr), Arg::I32(512)])?;
         m.shared_down.mul(s.b.ptr, s.c.ptr)?;
         m.shared_pick.mul(s.mixed.ptr, s.d.ptr)?;
@@ -217,7 +219,7 @@ impl Engine<'_> {
     /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
     /// position's next-token scores; keeps every position's h in mtp.hk and the DeltaNet states after each token but
     /// the last in mtp.states.
-    pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<Vec<f32>>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
+    pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<f32>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
@@ -240,13 +242,8 @@ impl Engine<'_> {
         if let Some(ids) = ids {
             return self.argmax(m.logitsk.ptr, &mut ids[..n]);
         }
-        out.truncate(n);
-        out.resize(n, Vec::new());
-        for (t, o) in out.iter_mut().enumerate().take(n) {
-            o.resize(self.vocab, 0.0);
-            m.logitsk.read_at(t * self.vocab * 4, o)?;
-        }
-        Ok(())
+        out.resize(n * self.vocab, 0.0);
+        m.logitsk.read(out)
     }
 
     /// Save before drafting. Restore the exact bits of rejected positions,

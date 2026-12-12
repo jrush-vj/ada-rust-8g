@@ -322,6 +322,24 @@ impl Matrix {
     // Only full matrix products use the experimental path. Stacked draft
     // expert slices keep the reference kernel and its row offsets.
     fn integer_mul(&self, dp: &Integer, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        let cols = self.cols as i32;
+        dp.quant.launch((n * self.cols / 256) as u32, 256, &[
+            Arg::Ptr(x), Arg::Ptr(dp.scratch.ptr), Arg::I32(cols), Arg::I32(stride as i32), Arg::I32(n as i32),
+        ])?;
+        self.integer_dot(dp, dp.scratch.ptr, out, n)
+    }
+
+    // Quantization is valid only for this pair of launches on the main stream.
+    // Pointer identity is insufficient to cache it across layers.
+    pub fn integer_pair(&self, other: &Self, x: u64, y: u64, z: u64, n: usize) -> Res<bool> {
+        let (Some(a), Some(b)) = (&self.integer, &other.integer) else { return Ok(false) };
+        if n > 4 || self.cols != other.cols { return Ok(false); }
+        self.integer_mul(a, x, self.cols, y, n)?;
+        other.integer_dot(b, a.scratch.ptr, z, n)?;
+        Ok(true)
+    }
+
+    fn integer_dot(&self, dp: &Integer, packed: u64, out: u64, n: usize) -> Res<()> {
         let (q, hi, scales, offsets) = match &self.data {
             Data::Six { q, hi, scales } => (q.ptr, hi.ptr, scales.ptr, 0),
             Data::Quant { q, scales, .. } => (q.ptr, 0, scales.ptr, 0),
@@ -330,11 +348,8 @@ impl Matrix {
             _ => unreachable!(),
         };
         let cols = self.cols as i32;
-        dp.quant.launch((n * self.cols / 256) as u32, 256, &[
-            Arg::Ptr(x), Arg::Ptr(dp.scratch.ptr), Arg::I32(cols), Arg::I32(stride as i32), Arg::I32(n as i32),
-        ])?;
         dp.run[n-1].launch(self.rows.div_ceil(8).min(mv_blocks()) as u32, 256, &[
-            Arg::Ptr(q), Arg::Ptr(hi), Arg::Ptr(scales), Arg::Ptr(offsets), Arg::Ptr(dp.scratch.ptr),
+            Arg::Ptr(q), Arg::Ptr(hi), Arg::Ptr(scales), Arg::Ptr(offsets), Arg::Ptr(packed),
             Arg::Ptr(out), Arg::I32(cols), Arg::I32(self.rows as i32),
         ])
     }
@@ -406,7 +421,13 @@ impl Matrix {
                 Data::Half(_) => "bf16",
                 Data::Full(_) => "f32",
             };
-            let tag: &'static str = Box::leak(format!("{kind} {}x{}", self.rows, self.cols).into_boxed_str());
+            // Intern only the finite set of shapes, not a string per launch.
+            thread_local! {
+                static LABELS: std::cell::RefCell<std::collections::HashMap<(&'static str,usize,usize), &'static str>>
+                    = std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            let tag = LABELS.with(|labels| *labels.borrow_mut().entry((kind, self.rows, self.cols))
+                .or_insert_with(|| Box::leak(format!("{kind} {}x{}", self.rows, self.cols).into_boxed_str())));
             crate::cuda::TAG.with(|t| t.set(Some(tag)));
         }
         self.mul_part(x, out, 0, self.rows)

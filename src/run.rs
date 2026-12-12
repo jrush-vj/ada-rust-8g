@@ -232,7 +232,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut controller = crate::spec::Controller::default();
         let mut index = crate::spec::Lookup::default();
         let mut rate = 0.7f64;
-        let mut scores: Vec<Vec<f32>> = Vec::new();
+        let mut scores = Vec::new();
         let mut times = [0f64; 3];
         let mut positions = [[0usize; 2]; 3];
         let mut depths = [0usize; 4];
@@ -288,7 +288,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let hk = engine.mtp.as_ref().expect("on").hk.ptr;
             // drafts kept while the main model picks them; then its own choice
             let mut a = 0;
-            let mut pick = |i: usize| if greedy { ids[i] } else { sampler.pick(&scores[i], o) };
+            let mut pick = |i: usize| if greedy { ids[i] } else { sampler.pick(&scores[i*engine.vocab..(i+1)*engine.vocab], o) };
             let mut choice = pick(0);
             // (a check may have dropped trailing drafts: only those with scores can be kept)
             let usable = drafts.len().min(engine.check_rows.clamp(1, tokens.len()) - 1);

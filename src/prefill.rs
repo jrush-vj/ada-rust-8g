@@ -622,15 +622,17 @@ impl Engine<'_> {
         b.logits.read_async(&mut self.pinned, n * 256 * 4, &self.copier)?;
         self.landed.record(&self.copier)?;
         let l = &self.layers[il];
-        self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
-        self.mm(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n)?;
+        if !l.shared_gate.integer_pair(&l.shared_up, b.mixed.ptr, b.sg.ptr, b.su.ptr, n)? {
+            self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
+            self.mm(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n)?;
+        }
         self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
         self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
         let mut clock = std::time::Instant::now();
         self.landed.synchronize()?;
         lap(0, &mut clock);
-        let logits: Vec<f32> = self.pinned.floats(n * 256).to_vec();
+        let logits = self.pinned.floats(n * 256);
         let mut scores = vec![0f32; n * 8];
         let mut routes = Vec::with_capacity(n);
         for (t, row) in logits.chunks_exact(256).enumerate() {
@@ -687,8 +689,8 @@ impl Engine<'_> {
             let e = entries.len();
             self.cache.union_experts += e as u64;
             self.cache.unions += 1;
-            let mut tables = vec![0u64; 6 * 32];
-            let mut weights = vec![0f32; 32 * 4];
+            let mut tables = [0u64; 6 * 32];
+            let mut weights = [0f32; 32 * 4];
             for (i, (slot, w)) in entries.iter().enumerate() {
                 for m in 0..3 {
                     tables[2 * m * 32 + i] = slot[m];
