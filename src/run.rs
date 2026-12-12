@@ -215,6 +215,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions]
     };
     let initial = counters(engine);
+    let greedy = o.temperature <= 0.0 && std::env::var("ADA_GPU_GREEDY").as_deref() == Ok("1");
     let use_mtp = engine.mtp.is_some() && o.mtp;
     if use_mtp {
         // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
@@ -245,10 +246,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let want = fixed.unwrap_or(if rate > 0.85 { 3 } else if rate > 0.7 { 2 } else { 1 });
             let k = want.min(o.max_tokens - stats.generated);
             let t0 = Instant::now();
-            let drafts = engine.mtp_drafts(next, k)?;
+            let drafts = engine.mtp_drafts(next, k, greedy)?;
             let t1 = Instant::now();
             let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
-            engine.mtp_check(&tokens, &mut scores)?;
+            let mut ids = [0u32; 4];
+            engine.mtp_check(&tokens, &mut scores, greedy.then_some(&mut ids))?;
             let t2 = Instant::now();
             times[0] += (t1 - t0).as_secs_f64();
             times[1] += (t2 - t1).as_secs_f64();
@@ -257,12 +259,13 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let hk = engine.mtp.as_ref().expect("on").hk.ptr;
             // drafts kept while the main model picks them; then its own choice
             let mut a = 0;
-            let mut choice = sampler.pick(&scores[0], o);
+            let mut pick = |i: usize| if greedy { ids[i] } else { sampler.pick(&scores[i], o) };
+            let mut choice = pick(0);
             // (a check may have dropped trailing drafts: only those with scores can be kept)
-            let usable = drafts.len().min(scores.len() - 1);
+            let usable = drafts.len().min(engine.check_rows.clamp(1, tokens.len()) - 1);
             while a < usable && choice == drafts[a] && drafts[a] != engine.eos() {
                 a += 1;
-                choice = sampler.pick(&scores[a], o);
+                choice = pick(a);
             }
             drafted += drafts.len();
             depths[drafts.len()] += 1;
@@ -317,8 +320,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             }
         }
     }
+    let mut selected = None;
     while !use_mtp && stats.generated < o.max_tokens {
-        let t = sampler.pick(&logits, o);
+        let t = selected.take().unwrap_or_else(|| sampler.pick(&logits, o));
         stats.generated += 1;
         if t == engine.eos() {
             engine.step(t, None)?;
@@ -339,7 +343,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             }
         }
         if stats.generated < o.max_tokens && engine.tokens.len() + 1 < engine.context {
-            engine.step(t, Some(&mut logits))?;
+            if greedy {
+                selected = Some(engine.greedy_step(t)?);
+            } else {
+                engine.step(t, Some(&mut logits))?;
+            }
         } else {
             break;
         }

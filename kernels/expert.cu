@@ -100,6 +100,7 @@ extern "C" __global__ void silu_mul(const float * g, const float * u, float * h,
 #include "dense.cuh"
 #include "ops.cuh"
 #include "dp4a.cuh"
+#include "select.cuh"
 #include "repack.cuh"
 #include "batch.cuh"
 #include "qsa.cuh"

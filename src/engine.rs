@@ -171,6 +171,8 @@ struct Scratch {
     qsa: Mem,
     attn: Mem,
     logits: Mem,
+    winners: Mem,
+    selected: Mem,
 }
 
 pub struct Engine<'g> {
@@ -405,7 +407,8 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 85] = [
+const KERNELS: [&str; 87] = [
+    "select_tiles", "select_ids",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
@@ -615,6 +618,8 @@ impl<'g> Engine<'g> {
             // scores of the one-token kernels, or the parts of attn_decode (at most 64 chunks)
             attn: f((16 * context).max(64 * 16 * 264))?,
             logits: f(vocab)?,
+            winners: Mem::new(4 * 256 * 8)?,
+            selected: Mem::new(4 * 4)?,
         };
         let mut k = HashMap::new();
         for name in KERNELS.into_iter().chain(["silu_mul"]) {
@@ -1385,6 +1390,27 @@ impl<'g> Engine<'g> {
         self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
         self.s.logits.read(out)?;
         self.mark("output head")
+    }
+
+    pub(crate) fn argmax(&self, ptr: u64, ids: &mut [u32]) -> Res<()> {
+        assert!((1..=4).contains(&ids.len()));
+        let n = ids.len() as u32;
+        self.k["select_tiles"].launch_2d(256, n, 256, &[
+            Arg::Ptr(ptr), Arg::Ptr(self.s.winners.ptr), Arg::I32(self.vocab as i32)])?;
+        self.k["select_ids"].launch_2d(1, n, 256, &[
+            Arg::Ptr(self.s.winners.ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(256)])?;
+        self.s.selected.read(ids)
+    }
+
+    pub fn greedy_step(&mut self, token: u32) -> Res<u32> {
+        self.embed(token)?;
+        for il in 0..LAYERS { self.layer(il, true)?; }
+        self.mix(&self.head)?;
+        self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
+        let mut id = [0];
+        self.argmax(self.s.logits.ptr, &mut id)?;
+        self.after_token()?;
+        Ok(id[0])
     }
 
     /// The single-token residual buffer.

@@ -156,12 +156,12 @@ impl Engine<'_> {
     /// tokens.len()): the first from the main model's h, each next one from the draft layer's own output residual and
     /// the previous draft. Fills the draft layer's cache at those positions (rewritten from the main model's h for the
     /// drafts that are kept). Stops early at the end token.
-    pub fn mtp_drafts(&mut self, token: u32, k: usize) -> Res<Vec<u32>> {
+    pub fn mtp_drafts(&mut self, token: u32, k: usize, greedy: bool) -> Res<Vec<u32>> {
         let p = self.tokens.len();
         let pos_next = self.pos_next;
         self.assign_positions(p, k)?;
         let mut drafts = Vec::with_capacity(k);
-        let mut logits = vec![0f32; self.vocab];
+        let mut logits = if greedy { Vec::new() } else { vec![0f32; self.vocab] };
         let mut tok = token;
         for i in 0..k {
             let s_big2 = self.s.big2.ptr;
@@ -178,8 +178,14 @@ impl Engine<'_> {
             }
             self.mix(&m.head)?;
             self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
-            self.s.logits.read(&mut logits)?;
-            let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0) as u32;
+            let best = if greedy {
+                let mut id = [0];
+                self.argmax(self.s.logits.ptr, &mut id)?;
+                id[0]
+            } else {
+                self.s.logits.read(&mut logits)?;
+                (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0) as u32
+            };
             drafts.push(best);
             if best == self.eos {
                 break;
@@ -208,7 +214,7 @@ impl Engine<'_> {
     /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
     /// position's next-token scores; keeps every position's h in mtp.hk and the DeltaNet states after each token but
     /// the last in mtp.states.
-    pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<Vec<f32>>) -> Res<()> {
+    pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<Vec<f32>>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
@@ -228,6 +234,9 @@ impl Engine<'_> {
             self.each("copy_f32", D, &[Arg::Ptr(self.s.mixed.ptr), Arg::Ptr(m.mixedk.ptr + (t * D * 4) as u64), Arg::I32(D as i32)])?;
         }
         self.output.mul_many(m.mixedk.ptr, D, m.logitsk.ptr, n)?;
+        if let Some(ids) = ids {
+            return self.argmax(m.logitsk.ptr, &mut ids[..n]);
+        }
         out.truncate(n);
         out.resize(n, Vec::new());
         for (t, o) in out.iter_mut().enumerate().take(n) {
