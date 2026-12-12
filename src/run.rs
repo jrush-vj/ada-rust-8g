@@ -134,12 +134,13 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     // The previous check lent a stage-free batch. A follow-up prompt may
     // need a full staging buffer even when it contains only a few tokens.
     engine.end_prompt();
+    let draft_valid = engine.mtp.as_ref().is_none_or(|m| m.valid);
     let keep = engine.tokens.len();
     let snapshots = std::env::var_os("ADA_NO_SNAPSHOT").is_none();
     let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
     let same_pictures = fed(&engine.images) == fed(&images);
     let mut images = images;
-    if keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
+    if draft_valid && keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
         // the pictures already fed keep their positions
         for s in images.iter_mut() {
             if let Some(old) = engine.images.iter().find(|o| o.start == s.start && o.hash == s.hash) {
@@ -181,6 +182,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         _ => feed(engine, &prompt[from..], &mut logits)?,
     }
+    if let Some(m) = &mut engine.mtp { m.valid = o.mtp; }
     stats.prompt_seconds = start.elapsed().as_secs_f64();
     if prompt_timing {
         crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -244,6 +246,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         'gen: while stats.generated < o.max_tokens {
             stats.generated += 1;
             if next == engine.eos() {
+                // This EOS is fed without the draft layer or final expert.
+                if let Some(m) = &mut engine.mtp { m.valid = false; }
                 engine.step(next, None)?;
                 break;
             }

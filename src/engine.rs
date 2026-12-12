@@ -705,7 +705,8 @@ impl<'g> Engine<'g> {
                 p.history.clear()?;
             }
         }
-        if let Some(m) = &self.mtp {
+        if let Some(m) = &mut self.mtp {
+            m.valid = true;
             m.h_prev.clear()?;
             if let Mix::Attention { host: Some(h), .. } = &m.mix {
                 h.tags.clear()?;

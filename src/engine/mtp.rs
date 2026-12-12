@@ -46,6 +46,9 @@ pub(crate) struct Mtp {
     pub states: Mem,
     // Two 1024-byte FP16 rows per position and attention layer, including blk.40.
     undo: Option<Mem>,
+    // False after plain decoding with the layer loaded. Before the next
+    // speculative request, restore a complete snapshot or replay its prompt.
+    pub valid: bool,
     pub drafted: u64,
     pub accepted: u64,
 }
@@ -101,6 +104,7 @@ impl Mtp {
             logitsk: zeroed(CHECK * vocab)?,
             states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
             undo: if window < context { Some(Mem::new((LAYERS / 4 + 1) * CHECK * 2048)?) } else { None },
+            valid: true,
             drafted: 0,
             accepted: 0,
         })
