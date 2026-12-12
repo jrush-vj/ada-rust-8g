@@ -3,13 +3,18 @@
 
 use crate::cache::WORDS_BYTES;
 use crate::cuda::{Arg, Event, Mem, Pinned, Res, Stream};
-use crate::engine::{Engine, Layer, Mix, Mixer, D, EPS, HC, LAYERS, ROPE_BASE, WIDE};
+use crate::engine::{Engine, Layer, Mix, Mixer, D, EPS, HC, LAYERS, QSA_POOL, QSA_TOP, ROPE_BASE, WIDE};
 use crate::blas::Operand;
 use crate::quant;
 use crate::weights::Matrix;
 
-/// Tokens per block. Bigger blocks share each fetched expert among more tokens; ADA_BLOCK overrides.
-const ATTN_SLICE: usize = 128;
+/// Queries whose attention scores are held at once: as many as fit in 64 MB at this context (16 to 128).
+fn attn_slice(context: usize) -> usize {
+    ((64usize << 20) / (16 * context * 4)).clamp(16, 128) / 16 * 16
+}
+
+/// Queries whose QSA block scores are formed at once.
+const QSA_CHUNK: usize = 256;
 
 /// Experts of a prompt on the tensor cores (FP16 inputs and weights, FP32 sums), unless ADA_TC=0.
 fn tensor_cores() -> bool {
@@ -63,8 +68,15 @@ pub struct Batch {
     jobs: Mem,
     /// Each token's 8 expert outputs before they are added up.
     parts: Mem,
+    /// The cache's keys and values up to the block's end, as f32 for the matrix products.
+    kv32: Mem,
+    /// QSA: raw indexer keys (block x 128), indexer queries (block x 512), per-head dots and scores for a chunk of
+    /// queries, and each query's kept blocks (block x context / 4 bytes).
+    qsa: Mem,
     /// Tokens the buffers hold.
     cap: usize,
+    /// Positions the attention buffers reach (the prompt's end, rounded up), at most the context.
+    ctx: usize,
 }
 
 impl Batch {
@@ -110,7 +122,7 @@ impl Batch {
             gates: alloc(block * (64) * 4)?,
             keys: alloc(block * (512) * 4)?,
             // scores for one slice of queries at a time
-            attn: alloc(ATTN_SLICE * 16 * context * 4)?,
+            attn: alloc(attn_slice(context) * 16 * context * 4)?,
             logits: alloc(block * (256) * 4)?,
             g: alloc(block * (8 * 512) * 4)?,
             u: alloc(block * (8 * 512) * 4)?,
@@ -126,7 +138,10 @@ impl Batch {
             // grouping on the GPU: ids, the layer's expert slots, job tables, starts and pairs (see `Jobs`)
             jobs: alloc(Jobs::new(block).bytes)?,
             parts: alloc(block * (8 * 2048) * 4)?,
+            kv32: alloc(context * 512 * 4 * 2)?,
+            qsa: alloc(Qsa::new(block, context).bytes)?,
             cap: block,
+            ctx: context,
         })
     }
 }
@@ -174,6 +189,29 @@ fn group_on_gpu(n: usize) -> bool {
 thread_local! {
     /// Page-locked copies of each layer's expert slot table, and per layer the end of its expert kernels.
     static GROUPING: std::cell::RefCell<Option<(Pinned, Vec<Event>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where QSA's working arrays live inside `Batch::qsa`.
+struct Qsa {
+    raw: usize,
+    qi: usize,
+    dots: usize,
+    scores: usize,
+    flags: usize,
+    bytes: usize,
+}
+
+impl Qsa {
+    fn new(block: usize, context: usize) -> Qsa {
+        let nb = context / QSA_POOL;
+        let raw = 0;
+        let qi = raw + block * 128 * 4;
+        let dots = qi + block * 512 * 4;
+        let scores = dots + QSA_CHUNK * 4 * nb * 4;
+        let flags = scores + QSA_CHUNK * nb * 4;
+        let bytes = flags + block * nb;
+        Qsa { raw, qi, dots, scores, flags, bytes }
+    }
 }
 
 fn at(m: &Mem, floats: usize) -> u64 {
@@ -254,7 +292,7 @@ impl Engine<'_> {
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
                 self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n)
             }
-            Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values } => {
+            Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values, qsa } => {
                 if pos + n > self.context {
                     return Err("the context is full".into());
                 }
@@ -262,24 +300,68 @@ impl Engine<'_> {
                 self.each("split_gate", n * 4096, &[Arg::Ptr(b.big.ptr), Arg::Ptr(b.four.ptr), Arg::I32(16 * n as i32), Arg::I32(256)])?;
                 self.norm(b.big.ptr, q_norm.ptr, b.wide.ptr, n * 8192, 256, 256)?;
                 self.mm(b, k, b.mixed.ptr, D, b.keys.ptr, n)?;
-                self.norm(b.keys.ptr, k_norm.ptr, at(keys, pos * 512), n * 512, 256, 256)?;
-                self.mm(b, v, b.mixed.ptr, D, at(values, pos * 512), n)?;
+                self.norm(b.keys.ptr, k_norm.ptr, b.sg.ptr, n * 512, 256, 256)?;
+                self.mm(b, v, b.mixed.ptr, D, b.su.ptr, n)?;
                 self.each("rope_b", n * 16 * 32, &[Arg::Ptr(b.wide.ptr), Arg::I32(16 * n as i32), Arg::I32(512), Arg::I32(16), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                self.each("rope_b", n * 2 * 32, &[Arg::Ptr(at(keys, pos * 512)), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                let cap = Arg::I32(self.context as i32);
+                self.each("rope_b", n * 2 * 32, &[Arg::Ptr(b.sg.ptr), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+                // the block's keys and values into the FP16 cache, then the cache so far as f32 for the products below
+                let (kn, end) = ((n * 512) as i32, pos + n);
+                self.each("f32_to_f16", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(keys.ptr + (pos * 512 * 2) as u64), Arg::I32(kn)])?;
+                self.each("f32_to_f16", n * 512, &[Arg::Ptr(b.su.ptr), Arg::Ptr(values.ptr + (pos * 512 * 2) as u64), Arg::I32(kn)])?;
+                let (keys32, values32) = (b.kv32.ptr, b.kv32.ptr + (b.ctx * 512 * 4) as u64);
+                self.each("f16_to_f32", end * 512, &[Arg::Ptr(keys.ptr), Arg::Ptr(keys32), Arg::I32((end * 512) as i32)])?;
+                self.each("f16_to_f32", end * 512, &[Arg::Ptr(values.ptr), Arg::Ptr(values32), Arg::I32((end * 512) as i32)])?;
+                // QSA: blocks completed in this block of tokens get their indexer keys; queries that see more than
+                // QSA_TOP blocks pick theirs, and the scores below are masked to those.
+                let nb = end / QSA_POOL;
+                let qs = Qsa::new(b.cap, b.ctx);
+                let flags = b.qsa.ptr + qs.flags as u64;
+                let selecting = qsa.is_some() && nb > QSA_TOP && !crate::engine::qsa_off();
+                if let Some(x) = qsa {
+                    let raw = b.qsa.ptr + qs.raw as u64;
+                    self.mm(b, &x.k, b.mixed.ptr, D, raw, n)?;
+                    let new_blocks = end / QSA_POOL - pos / QSA_POOL;
+                    if new_blocks > 0 {
+                        self.run("qsa_pool", new_blocks, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE)])?;
+                    }
+                    self.each("qsa_ring", QSA_POOL * 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32)])?;
+                    if selecting {
+                        let qi = b.qsa.ptr + qs.qi as u64;
+                        self.mm(b, &x.q, b.mixed.ptr, D, qi, n)?;
+                        self.norm(qi, x.q_norm.ptr, qi, n * 512, 128, 128)?;
+                        self.each("rope_b", n * 4 * 32, &[Arg::Ptr(qi), Arg::I32(4 * n as i32), Arg::I32(128), Arg::I32(4), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+                        let (dots, scores) = (b.qsa.ptr + qs.dots as u64, b.qsa.ptr + qs.scores as u64);
+                        for c0 in (0..n).step_by(QSA_CHUNK) {
+                            let cn = QSA_CHUNK.min(n - c0);
+                            // dots[(t * 4 + h) * nb + j] = q[t][h] . pooled[j]
+                            self.blas.mul(x.pooled.ptr, nb, 128, qi + (c0 * 512 * 4) as u64, 128, dots, cn * 4)?;
+                            self.each("qsa_relu_sum", cn * nb, &[Arg::Ptr(dots), Arg::I32(nb as i32), Arg::Ptr(scores), Arg::I32(cn as i32), Arg::I32((pos + c0) as i32), Arg::I32(nb as i32)])?;
+                            self.run("qsa_select", cn, 256, &[Arg::Ptr(scores), Arg::Ptr(flags + (c0 * nb) as u64), Arg::I32(nb as i32), Arg::I32((pos + c0) as i32)])?;
+                        }
+                    }
+                }
+                let cap = Arg::I32(b.ctx as i32);
+                let slice = attn_slice(b.ctx);
                 // The queries in slices, so the score buffer does not grow with the block.
-                for from in (0..n).step_by(ATTN_SLICE) {
-                    let m = ATTN_SLICE.min(n - from);
+                for from in (0..n).step_by(slice) {
+                    let m = slice.min(n - from);
                     let p = Arg::I32((pos + from) as i32);
                     let seen = pos + from + m;
                     let q0 = at(&b.wide, from * 8192);
+                    let mask = |e: &Self| -> Res<()> {
+                        if selecting {
+                            e.each("qsa_mask", m * 16 * seen, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(flags), Arg::I32(nb as i32), Arg::I32(from as i32), Arg::I32(pos as i32), cap, Arg::I32(m as i32), Arg::I32(seen as i32)])?;
+                        }
+                        Ok(())
+                    };
                     // ADA_OLD_ATTN=1: the per-warp kernels, which add in the same order as the one-token path and so match it
                     // exactly; the matrix products below are 5x faster and differ only by rounding.
                     if std::env::var_os("ADA_OLD_ATTN").is_some() {
                         let c = Arg::I32(m as i32);
-                        self.run("attn_scores_old", (m * 16 * seen).div_ceil(8).min(768), 256, &[Arg::Ptr(q0), Arg::Ptr(keys.ptr), Arg::Ptr(b.attn.ptr), p, cap, c])?;
+                        self.run("attn_scores_old", (m * 16 * seen).div_ceil(8).min(768), 256, &[Arg::Ptr(q0), Arg::Ptr(keys32), Arg::Ptr(b.attn.ptr), p, cap, c])?;
+                        mask(self)?;
                         self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap, Arg::I32(seen as i32)])?;
-                        self.run("attn_apply_old", (m * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(at(&b.norm, from * 4096)), p, cap, c])?;
+                        self.run("attn_apply_old", (m * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values32), Arg::Ptr(at(&b.norm, from * 4096)), p, cap, c])?;
                         continue;
                     }
                     // scores[t][h][c] = q[t][h] . k[c][h / 8] / 16, as matrix products, one per key head (8 query heads each)
@@ -287,20 +369,21 @@ impl Engine<'_> {
                         let op = |ptr, transpose, ld, stride| Operand { ptr, transpose, ld, stride };
                         self.blas.batched(
                             seen, m, 256, 0.0625,
-                            &op(keys.ptr + (g * 256 * 4) as u64, true, 512, 0),
+                            &op(keys32 + (g * 256 * 4) as u64, true, 512, 0),
                             &op(q0 + (g * 8 * 512 * 4) as u64, false, 8192, 512),
-                            &op(b.attn.ptr + (g * 8 * self.context * 4) as u64, false, 16 * self.context, self.context),
+                            &op(b.attn.ptr + (g * 8 * b.ctx * 4) as u64, false, 16 * b.ctx, b.ctx),
                             8,
                         )?;
                     }
+                    mask(self)?;
                     self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap, Arg::I32(seen as i32)])?;
                     // out[t][h] = sum_c p[t][h][c] v[c][h / 8]
                     for g in 0..2 {
                         let op = |ptr, transpose, ld, stride| Operand { ptr, transpose, ld, stride };
                         self.blas.batched(
                             256, m, seen, 1.0,
-                            &op(values.ptr + (g * 256 * 4) as u64, false, 512, 0),
-                            &op(b.attn.ptr + (g * 8 * self.context * 4) as u64, false, 16 * self.context, self.context),
+                            &op(values32 + (g * 256 * 4) as u64, false, 512, 0),
+                            &op(b.attn.ptr + (g * 8 * b.ctx * 4) as u64, false, 16 * b.ctx, b.ctx),
                             &op(at(&b.norm, from * 4096) + (g * 8 * 256 * 4) as u64, false, 4096, 256),
                             8,
                         )?;
@@ -484,13 +567,16 @@ impl Engine<'_> {
         assert!((1..=block_size()).contains(&n));
         // The buffers borrow expert-cache slots while a prompt is read (see `end_prompt`), sized to the block: a short
         // prompt borrows little and so keeps more experts cached.
-        if self.batch.as_ref().is_some_and(|b| b.cap < n) {
+        // Attention buffers reach the prompt's end (set by the caller in `prompt_end`), not the whole context.
+        let end = self.tokens.len() + n;
+        if self.batch.as_ref().is_some_and(|b| b.cap < n || b.ctx < end) {
             self.end_prompt();
         }
         if self.batch.is_none() {
             let cap = if std::env::var_os("ADA_FULL_BUFFERS").is_some() { block_size() } else { n.next_multiple_of(256).min(block_size()) };
-            let base = self.cache.lend(Batch::size(self.context, cap))?;
-            self.batch = Some(Batch::carve(self.context, base, cap));
+            let ctx = self.prompt_end.max(end).next_multiple_of(256).min(self.context);
+            let base = self.cache.lend(Batch::size(ctx, cap))?;
+            self.batch = Some(Batch::carve(ctx, base, cap));
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
             self.cache.protect_for_prompt(3 * 768);
         }

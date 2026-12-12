@@ -7,7 +7,11 @@ use crate::tokenizer::Tokenizer;
 use std::io::Write;
 use std::time::Instant;
 
-pub const CONTEXT: usize = 4096;
+/// Tokens of context (ADA_CONTEXT, default 32768). The key/value cache takes 20 KB per token in FP16.
+pub fn context() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ADA_CONTEXT").ok().and_then(|v| v.parse().ok()).map_or(32768, |v: usize| v.clamp(256, 262144).next_multiple_of(4)))
+}
 
 pub fn cache_bytes() -> usize {
     std::env::var("ADA_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) << 20
@@ -91,7 +95,14 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
     // The end of the first message (the system prompt): the state there is saved for the next conversation.
-    let boundary = tokenizer.special_id("<|im_end|>").and_then(|end| prompt.iter().position(|&t| t == end)).map(|i| i + 1);
+    // Only for a system message: after a lone user message only the reply's header would follow, and reading that apart
+    // costs more than it saves.
+    let system = tokenizer.encode("<|im_start|>system")?;
+    let boundary = if prompt.starts_with(&system) {
+        tokenizer.special_id("<|im_end|>").and_then(|end| prompt.iter().position(|&t| t == end)).map(|i| i + 1)
+    } else {
+        None
+    };
     match boundary {
         Some(b) if snapshots && b > from && b >= 64 && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
             feed(engine, &prompt[from..b], &mut logits)?;
@@ -178,7 +189,7 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool) -> Res<()> {
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
     let start = Instant::now();
-    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     eprintln!("model loaded in {:.1} s; expert cache {} slots", start.elapsed().as_secs_f64(), engine.cache.slots());
     let text = if raw { prompt.to_string() } else { chat_prompt(&[("user".into(), prompt.into())]) };
     let ids = tokenizer.encode(&text)?;
@@ -206,6 +217,7 @@ fn step_below() -> usize {
 
 /// Feeds a prompt, in blocks where there is enough of it, and leaves the scores after its last token in `logits`.
 fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
+    engine.prompt_end = engine.tokens.len() + prompt.len();
     let mut blocks = prompt.chunks(crate::prefill::block_size()).peekable();
     while let Some(block) = blocks.next() {
         let last = blocks.peek().is_none();
@@ -227,7 +239,7 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
-    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     let ids = tokenizer.encode(&chat_prompt(&[("user".into(), text.into())]))?;
     let (mut one, mut block) = (vec![0f32; engine.vocab], vec![0f32; engine.vocab]);
     let start = Instant::now();
@@ -285,7 +297,7 @@ pub fn pass_cost(path: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
-    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     let ids = tokenizer.encode(&chat_prompt(&[("user".into(), "Write a detailed story about a lighthouse keeper.".into())]))?;
     let mut logits = vec![0f32; engine.vocab];
     feed(&mut engine, &ids, &mut logits)?;
@@ -365,7 +377,7 @@ pub fn mv_bench(path: &str) -> Res<()> {
 pub fn check_llama(path: &str, dir: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
-    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|f| f.to_bits()).collect();
     let theirs = floats(&format!("{dir}/39-result_output.bin"))?;
     let theirs = &theirs[theirs.len() - engine.vocab..];
@@ -413,7 +425,7 @@ pub fn verify(path: &str, dir: &str) -> Res<()> {
     const WIDE: usize = 8192;
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
-    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     // the comparison filters on the experts each token chose, which only the CPU-routed path reports
     engine.gpu_route = false;
     let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|f| f.to_bits()).collect();

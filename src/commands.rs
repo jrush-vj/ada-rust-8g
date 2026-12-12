@@ -197,7 +197,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let gpu = Gpu::new()?;
             let model = Model::open(need()?)?;
             let tokenizer = Tokenizer::load(&model)?;
-            let mut engine = crate::engine::Engine::load(&gpu, &model, run::CONTEXT, run::cache_bytes())?;
+            let mut engine = crate::engine::Engine::load(&gpu, &model, run::context(), run::cache_bytes())?;
             crate::server::serve(&mut engine, &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
         }
         "mv-bench" => run::mv_bench(need()?),

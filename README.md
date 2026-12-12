@@ -10,10 +10,12 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 50 to 56 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 964 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 1055 to 1061 tok/s | |
-| Prompt, 130 tokens | 244 to 248 tok/s | |
+| Decode | 48 to 55 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 942 to 960 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 1036 to 1046 tok/s | |
+| Prompt, 130 tokens | 247 to 251 tok/s | |
+| Prompt 19k tokens, then decode | 564 tok/s, 45.9 tok/s | |
+| Prompt 35k tokens (`ADA_CONTEXT=65536`), then decode | 264 tok/s, 37.7 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -29,7 +31,7 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
 1024), `ADA_TF32=1` tensor cores for prompt matrices (6% faster, less exact), `ADA_PROFILE=1` prints time per part.
 
-Limits: text only; context 4096; beyond 2048 positions attention reads every token where llama.cpp selects blocks;
+Limits: text only; context 32768 by default (`ADA_CONTEXT`, tested to 64k);
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
 
 ## Verified
@@ -340,6 +342,37 @@ MHz, core -1000 to +1000). Measured with greedy decoding (text identical at ever
 At most 2.7%, and nothing once nvidia-powerd is running: decode is not bound by memory bandwidth alone here. The
 offset was set back to 0. Replacing the kernel driver would cost VRAM (fewer cached experts) for launch latency
 worth about 1%, so it was not installed.
+
+## Long contexts: FP16 cache and Qwen4's block selection (QSA) (2026-12-13)
+
+The context was 4096 tokens with an FP32 key/value cache (40 KB per token). Now:
+
+- **The cache is FP16** (20 KB per token) and sized by `ADA_CONTEXT` (default 32768: 655 MB). Prompt blocks expand
+  the cache up to their end to f32 for the matrix products; decoding reads FP16 directly (`attn_scores_h`,
+  `attn_apply_h`). Prompt buffers reach only to the prompt's end, not the whole context.
+- **QSA** (`kernels/qsa.cuh`), as llama.cpp's qwen4exp runs it: every 4 tokens form a block whose indexer key is the
+  mean of their raw keys (`indexer.k_proj`), RMS-normed and rotated to the block's first position. A query scores
+  the blocks it can see with a 4-head indexer (sum of relu(q_h . k) / sqrt(128)), keeps the best 512 (2048 tokens)
+  plus its own unfinished block, and attends to those only. Up to 2051 tokens that is every token, as before.
+  Decoding gathers the kept cells (`qsa_select` is a radix select, ties to the lower block; `qsa_cells` lists them);
+  prompt blocks score every block with one matrix product per 256 queries and mask the attention scores
+  (`qsa_mask`). `ADA_NO_QSA=1` attends to every token.
+
+Checked against llama.cpp on a 2940-token prompt (`tools/refdump.cpp` with `REF_ONLY_OUTPUT=1 REF_QSA=1`, CPU), at
+the last token of all 10 attention layers: block scores correlate 0.975 to 0.9997 with llama.cpp's, and 489 to 509
+of the 512 kept blocks are the same (509 in layer 3; the rest are near-ties that grow with depth, as every layer's
+small differences do). KL of the next-token distribution 0.07, top token the same.
+
+Exactness between the one-token and block paths is now about 1e-2 instead of 3e-6: a key computed slightly
+differently by the two paths can round to a different FP16 value, and decoding adds its cached and uncached
+experts in two sums (which experts miss depends on the cache). Both are below the tensor-core rounding.
+
+Snapshots after a system prompt include the FP16 keys and values and the QSA state. They are now taken only when
+the first message is a system message: after a lone user message, the reply header read apart cost about 0.15 s
+per request (1.1k-token prompts 833 to 960 tok/s once fixed).
+
+Cost: the 32k cache leaves about 950 fewer expert matrices cached; decode 48 to 55 tok/s against 50 to 55.6.
+`ADA_CONTEXT=8192` gives most of that back for short chats.
 
 ## A GPU crash worth knowing about
 

@@ -28,8 +28,30 @@ pub(crate) enum Mix {
     /// Gated DeltaNet with its convolution history and state.
     Delta { qkvz: Matrix, beta_alpha: Matrix, dt: Mem, a: Mem, conv: Mem, norm: Mem, out: Matrix, history: Mem, state: Mem },
     /// Full attention with its key/value cache.
-    Attention { q: Matrix, k: Matrix, v: Matrix, q_norm: Mem, k_norm: Mem, out: Matrix, keys: Mem, values: Mem },
+    /// Keys and values in FP16; `qsa` when the layer selects blocks of earlier tokens (see kernels/qsa.cuh).
+    Attention { q: Matrix, k: Matrix, v: Matrix, q_norm: Mem, k_norm: Mem, out: Matrix, keys: Mem, values: Mem, qsa: Option<Qsa> },
 }
+
+/// Qwen4's block selection for a full-attention layer: the indexer's projections and norms, the raw keys of the
+/// unfinished block (4 x 128) and one pooled key per complete block (context / 4 x 128).
+pub(crate) struct Qsa {
+    pub q: Matrix,
+    pub k: Matrix,
+    pub q_norm: Mem,
+    pub k_norm: Mem,
+    pub ring: Mem,
+    pub pooled: Mem,
+}
+
+/// ADA_NO_QSA=1: every earlier token, as before QSA was implemented (for comparison).
+pub(crate) fn qsa_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("ADA_NO_QSA").is_some())
+}
+
+/// Blocks a query attends to at most (2048 tokens), and tokens per block.
+pub(crate) const QSA_TOP: usize = 512;
+pub(crate) const QSA_POOL: usize = 4;
 
 pub(crate) struct Ple {
     pub key: Matrix,
@@ -100,6 +122,8 @@ struct Scratch {
     took: Mem,
     targets: Mem,
     missing: Mem,
+    /// QSA in decoding: raw indexer key (128), indexer query (512), block scores and flags (context / 4 each), cells.
+    qsa: Mem,
     attn: Mem,
     logits: Mem,
 }
@@ -142,6 +166,8 @@ pub struct Engine<'g> {
     ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     /// The state after a system prompt, kept to start later conversations that begin with it.
     pub saved: Option<Snapshot>,
+    /// Where the prompt being fed ends, so prompt buffers need not reach the whole context.
+    pub(crate) prompt_end: usize,
 }
 
 /// Everything a prompt leaves on the GPU, copied to host memory: DeltaNet states and convolution histories, the
@@ -261,7 +287,8 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 50] = [
+const KERNELS: [&str; 61] = [
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -298,8 +325,21 @@ impl<'g> Engine<'g> {
                     q_norm: vector(model, &n("attn_q_norm.weight"))?,
                     k_norm: vector(model, &n("attn_k_norm.weight"))?,
                     out: matrix(&n("attn_output.weight"))?,
-                    keys: zeroed(context * 2 * 256)?,
-                    values: zeroed(context * 2 * 256)?,
+                    // FP16: half the floats' room
+                    keys: zeroed(context * 2 * 256 / 2)?,
+                    values: zeroed(context * 2 * 256 / 2)?,
+                    qsa: if model.tensors.contains_key(&n("indexer.q_proj.weight")) {
+                        Some(Qsa {
+                            q: matrix(&n("indexer.q_proj.weight"))?,
+                            k: matrix(&n("indexer.k_proj.weight"))?,
+                            q_norm: vector(model, &n("indexer.q_norm.weight"))?,
+                            k_norm: vector(model, &n("indexer.k_norm.weight"))?,
+                            ring: zeroed(QSA_POOL * 128)?,
+                            pooled: zeroed(context / QSA_POOL * 128)?,
+                        })
+                    } else {
+                        None
+                    },
                 }
             } else {
                 Mix::Delta {
@@ -405,6 +445,7 @@ impl<'g> Engine<'g> {
             took: Mem::new((320 + 40) * 4)?,
             targets: Mem::new(24 * 8)?,
             missing: Mem::new(24 * 4)?,
+            qsa: Mem::new((128 + 512) * 4 + context / QSA_POOL * 4 + context / QSA_POOL + 64 + (QSA_TOP * QSA_POOL + QSA_POOL) * 4)?,
             attn: f(16 * context)?,
             logits: f(vocab)?,
         };
@@ -455,7 +496,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0 })
     }
 
     pub fn eos(&self) -> u32 {
@@ -503,9 +544,13 @@ impl<'g> Engine<'g> {
                     parts.push(read(history, history.bytes)?);
                     parts.push(read(state, state.bytes)?);
                 }
-                Mix::Attention { keys, values, .. } => {
-                    parts.push(read(keys, pos * 512 * 4)?);
-                    parts.push(read(values, pos * 512 * 4)?);
+                Mix::Attention { keys, values, qsa, .. } => {
+                    parts.push(read(keys, pos * 512 * 2)?);
+                    parts.push(read(values, pos * 512 * 2)?);
+                    if let Some(x) = qsa {
+                        parts.push(read(&x.ring, x.ring.bytes)?);
+                        parts.push(read(&x.pooled, pos / QSA_POOL * 128 * 4)?);
+                    }
                 }
             }
             if let Some(p) = &l.ple {
@@ -526,9 +571,13 @@ impl<'g> Engine<'g> {
                     history.write(0, next()?)?;
                     state.write(0, next()?)?;
                 }
-                Mix::Attention { keys, values, .. } => {
+                Mix::Attention { keys, values, qsa, .. } => {
                     keys.write(0, next()?)?;
                     values.write(0, next()?)?;
+                    if let Some(x) = qsa {
+                        x.ring.write(0, next()?)?;
+                        x.pooled.write(0, next()?)?;
+                    }
                 }
             }
             if let Some(p) = &l.ple {
@@ -661,7 +710,7 @@ impl<'g> Engine<'g> {
     }
 
     /// The layer's DeltaNet or attention: mixed -> block.
-    fn sequence_mix(&self, l: &Layer) -> Res<()> {
+    fn sequence_mix(&self, l: &Layer, il: usize) -> Res<()> {
         let s = &self.s;
         let pos = self.tokens.len() - 1;
         let at = |m: &Mem, floats: usize| m.ptr + (floats * 4) as u64;
@@ -676,7 +725,7 @@ impl<'g> Engine<'g> {
                 self.run("rms_gate", 32, 128, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::Ptr(s.gate.ptr), Arg::I32(128), Arg::I32(128), Arg::F32(EPS)])?;
                 out.mul(s.gate.ptr, s.block.ptr)
             }
-            Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values } => {
+            Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values, qsa } => {
                 if pos >= self.context {
                     return Err("the context is full".into());
                 }
@@ -684,26 +733,30 @@ impl<'g> Engine<'g> {
                 self.each("split_gate", 4096, &[Arg::Ptr(s.big.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(16), Arg::I32(256)])?;
                 self.norm(s.big.ptr, q_norm.ptr, s.xn.ptr, 8192, 256, 256)?;
                 k.mul(s.mixed.ptr, s.a.ptr)?;
-                let key_at = at(keys, pos * 512);
                 self.norm(s.a.ptr, k_norm.ptr, s.b.ptr, 512, 256, 256)?;
-                v.mul(s.mixed.ptr, at(values, pos * 512))?;
+                v.mul(s.mixed.ptr, s.c.ptr)?;
                 self.each("rope", 16 * 32, &[Arg::Ptr(s.xn.ptr), Arg::I32(16), Arg::I32(512), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
                 self.each("rope", 2 * 32, &[Arg::Ptr(s.b.ptr), Arg::I32(2), Arg::I32(256), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                self.each("copy_f32", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(key_at), Arg::I32(512)])?;
-                let n = pos + 1;
+                // this token's key and value into the FP16 cache
+                self.each("f32_to_f16", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(keys.ptr + (pos * 512 * 2) as u64), Arg::I32(512)])?;
+                self.each("f32_to_f16", 512, &[Arg::Ptr(s.c.ptr), Arg::Ptr(values.ptr + (pos * 512 * 2) as u64), Arg::I32(512)])?;
+                let (cells, n) = match qsa {
+                    Some(x) => self.qsa_step(x, pos, il)?,
+                    None => (0, pos + 1),
+                };
                 let cap = self.context as i32;
                 self.run(
-                    "attn_scores",
+                    "attn_scores_h",
                     (16 * n).div_ceil(8).min(192),
                     256,
-                    &[Arg::Ptr(s.xn.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(s.attn.ptr), Arg::I32(16), Arg::I32(8), Arg::I32(256), Arg::I32(512), Arg::I32(n as i32), Arg::I32(cap)],
+                    &[Arg::Ptr(s.xn.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(cells), Arg::Ptr(s.attn.ptr), Arg::I32(16), Arg::I32(8), Arg::I32(256), Arg::I32(512), Arg::I32(n as i32), Arg::I32(cap)],
                 )?;
                 self.run("attn_softmax", 16, 256, &[Arg::Ptr(s.attn.ptr), Arg::I32(n as i32), Arg::I32(cap)])?;
                 self.run(
-                    "attn_apply",
+                    "attn_apply_h",
                     (16 * 64usize).div_ceil(8),
                     256,
-                    &[Arg::Ptr(s.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(s.gate.ptr), Arg::I32(16), Arg::I32(8), Arg::I32(256), Arg::I32(n as i32), Arg::I32(cap)],
+                    &[Arg::Ptr(s.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(cells), Arg::Ptr(s.gate.ptr), Arg::I32(16), Arg::I32(8), Arg::I32(256), Arg::I32(n as i32), Arg::I32(cap)],
                 )?;
                 self.each("gate_mul", 4096, &[Arg::Ptr(s.gate.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(4096)])?;
                 out.mul(s.gate.ptr, s.block.ptr)
@@ -844,6 +897,41 @@ impl<'g> Engine<'g> {
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second), Arg::Ptr(third)])
     }
 
+    /// The block selection for the token at `pos`: its indexer key joins the blocks, and once it can see more than
+    /// QSA_TOP blocks it keeps the best. Returns the cell list to attend to (0 for every cell up to pos) and its length.
+    fn qsa_step(&self, x: &Qsa, pos: usize, il: usize) -> Res<(u64, usize)> {
+        let base = self.s.qsa.ptr;
+        let (raw, qi) = (base, base + 128 * 4);
+        let scores = qi + 512 * 4;
+        let flags = scores + (self.context / QSA_POOL * 4) as u64;
+        let cells = (flags + (self.context / QSA_POOL) as u64).next_multiple_of(64);
+        x.k.mul(self.s.mixed.ptr, raw)?;
+        if (pos + 1) % QSA_POOL == 0 {
+            self.run("qsa_pool", 1, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(pos as i32 + 1), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE)])?;
+        }
+        self.run("qsa_ring", 1, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(pos as i32 + 1)])?;
+        let nv = (pos + 1) / QSA_POOL;
+        if nv <= QSA_TOP || qsa_off() {
+            return Ok((0, pos + 1));
+        }
+        x.q.mul(self.s.mixed.ptr, qi)?;
+        self.norm(qi, x.q_norm.ptr, qi, 512, 128, 128)?;
+        self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
+        self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
+        self.run("qsa_select", 1, 256, &[Arg::Ptr(scores), Arg::Ptr(flags), Arg::I32(nv as i32), Arg::I32(pos as i32)])?;
+        self.run("qsa_cells", 1, 256, &[Arg::Ptr(flags), Arg::I32(pos as i32), Arg::Ptr(cells)])?;
+        // ADA_QSA_DUMP=dir: this layer's block scores and picks, overwritten each token (the last one stays)
+        if let Some(dir) = std::env::var_os("ADA_QSA_DUMP") {
+            let (mut sc, mut fl) = (vec![0f32; nv], vec![0u8; nv]);
+            Mem::view(scores, nv * 4).read(&mut sc)?;
+            Mem::view(flags, nv).read(&mut fl)?;
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join(format!("ada-{il}-score.bin")), sc.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            std::fs::write(dir.join(format!("ada-{il}-flags.bin")), &fl)?;
+        }
+        Ok((cells, QSA_TOP * QSA_POOL + (pos + 1) % QSA_POOL))
+    }
+
     /// The routed expert(s) in `which` computed on the CPU from the page-locked copy, weighted, sent to `a3`.
     fn cpu_expert(&mut self, il: usize, ids: &[usize; 8], scores: &[f32; 8], which: u8) -> Res<()> {
         let started = std::time::Instant::now();
@@ -877,7 +965,7 @@ impl<'g> Engine<'g> {
         }
         self.mix(&l.attn_mixer)?;
         self.mark("mixers")?;
-        self.sequence_mix(l)?;
+        self.sequence_mix(l, il)?;
         self.mark(if il % 4 == 3 { "attention" } else { "deltanet" })?;
         self.combine()
     }
