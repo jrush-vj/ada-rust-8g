@@ -239,6 +239,86 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     Ok(())
 }
 
+/// Cost of one pass over n tokens through the block path, against single tokens, after a warm prompt.
+pub fn pass_cost(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let tokenizer = Tokenizer::load(&model)?;
+    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let ids = tokenizer.encode(&chat_prompt(&[("user".into(), "Write a detailed story about a lighthouse keeper.".into())]))?;
+    let mut logits = vec![0f32; engine.vocab];
+    feed(&mut engine, &ids, &mut logits)?;
+    // generate a little so the cache reflects decoding
+    let mut sampler = Sampler::new();
+    let o = Options { max_tokens: 1, temperature: 0.0, top_p: 1.0 };
+    let mut next = sampler.pick(&logits, &o);
+    for _ in 0..64 {
+        engine.step(next, Some(&mut logits))?;
+        next = sampler.pick(&logits, &o);
+    }
+    let reps = 24;
+    let start = Instant::now();
+    for _ in 0..reps {
+        engine.step(next, Some(&mut logits))?;
+        next = sampler.pick(&logits, &o);
+    }
+    let single = start.elapsed().as_secs_f64() / reps as f64;
+    println!("single token: {:.2} ms", single * 1e3);
+    let timing = std::env::var_os("ADA_KPROF").is_some();
+    for n in 2..=4 {
+        crate::cuda::KERNEL_TIMING.store(timing && n == 2, std::sync::atomic::Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..reps / 2 {
+            let block: Vec<u32> = (0..n).map(|_| next).collect();
+            engine.prefill_block(&block, Some(&mut logits))?;
+            next = sampler.pick(&logits, &o);
+        }
+        engine.end_prompt();
+        let t = start.elapsed().as_secs_f64() / (reps / 2) as f64;
+        println!("pass over {n} tokens: {:.2} ms = {:.2} single tokens", t * 1e3, t / single);
+        if timing && n == 2 {
+            crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
+            let (times, busy) = crate::cuda::kernel_times()?;
+            let passes = (reps / 2) as f64;
+            println!("  GPU kernels {:.2} ms per pass", busy / passes);
+            for (name, count, ms) in times.iter().take(22) {
+                println!("  {name:24} {:6.1} launches {:6.3} ms per pass", *count as f64 / passes, ms / passes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One matrix of each format, timed single-token and for n tokens.
+pub fn mv_bench(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let names = ["blk.0.attn_qkv_gate.weight", "blk.2.attn_qkv_gate.weight", "blk.1.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_shexp.weight", "output.weight"];
+    let x = crate::cuda::Mem::new(8 * 12288 * 4)?;
+    x.write(0, &vec![0.01f32; 8 * 12288])?;
+    let out = crate::cuda::Mem::new(8 * 248320 * 4)?;
+    for name in names {
+        let t = model.tensor(name)?;
+        let m = crate::weights::Matrix::load(&gpu, &model, t)?;
+        let time = |f: &dyn Fn() -> Res<()>| -> Res<f64> {
+            for _ in 0..5 {
+                f()?;
+            }
+            gpu.sync()?;
+            let start = Instant::now();
+            for _ in 0..50 {
+                f()?;
+            }
+            gpu.sync()?;
+            Ok(start.elapsed().as_secs_f64() / 50.0 * 1e6)
+        };
+        let single = time(&|| m.mul(x.ptr, out.ptr))?;
+        let many: Vec<f64> = [1, 2, 4].iter().map(|&n| time(&|| m.mul_many(x.ptr, m.cols, out.ptr, n))).collect::<Res<_>>()?;
+        println!("{name:36} {:?} {}x{}: single {single:7.1} us, n=1 {:7.1}, n=2 {:7.1}, n=4 {:7.1}", t.kind, m.rows, m.cols, many[0], many[1], many[2]);
+    }
+    Ok(())
+}
+
 fn floats(path: &str) -> Res<Vec<f32>> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())

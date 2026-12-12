@@ -161,6 +161,21 @@ Its lead comes from MTP drafting, so MTP is the step that can close the gap. It 
 Q4_K, which the expert kernels do not read yet), a cheap pass over 2 to 4 tokens, and rolling back the recurrent
 state when a draft is rejected.
 
+## MTP: measured, not built (2026-12-12, night)
+
+`ada pass-cost` times one pass over n tokens through the block path, and `ada mv-bench` one matrix of each format.
+
+The multi-token matrix kernels were rewritten (inputs staged in shared memory, each weight decoded once, one kernel per
+token count, up to 4 tokens a launch). A 2-token product now costs 1.1 to 1.4x a single one on most formats (output
+matrix 1.14x), 1.9x on Q4_K, where nibble decoding is the limit. Before, the multi-token kernel was 2.7x slower than
+the single one even for one token.
+
+A whole 2-token pass is still 2.1 single tokens: the expert maths (about 10 ms of 30 ms of kernels for 2 tokens) and
+the per-token mixers are paid per token, and the block path adds about 12 ms of synchronous copies and CPU work.
+Even a dedicated multi-token path built from today's kernels would cost about 1.5 single tokens for 2. With Vibed's
+acceptance (about 55% of drafts), one draft plus a 2-token check would then cost the same per token as plain
+decoding, so MTP gains nothing until a 2-token pass costs about 1.1 to 1.2 single tokens.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing

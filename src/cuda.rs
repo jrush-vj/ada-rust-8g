@@ -36,6 +36,7 @@ extern "C" {
     fn cuEventElapsedTime(ms: *mut f32, start: Handle, end: Handle) -> c_int;
     fn cuEventDestroy_v2(event: Handle) -> c_int;
     fn cuEventSynchronize(event: Handle) -> c_int;
+    fn cuFuncSetAttribute(f: Handle, attribute: c_int, value: c_int) -> c_int;
     fn cuGetErrorString(code: c_int, s: *mut *const c_char) -> c_int;
 }
 
@@ -409,6 +410,16 @@ impl Kernel {
     /// A grid of `x` by `y` blocks.
     pub fn launch_2d(&self, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         self.launch_on(&Stream::main(), x, y, threads, args)
+    }
+
+    /// Lets launches use up to `bytes` of dynamic shared memory (above 48 KB needs asking).
+    pub fn allow_shared(&self, bytes: u32) -> Res<()> {
+        // Kernels also have a little static shared memory, so ask a little before the 48 KB default runs out.
+        if bytes <= 40 << 10 {
+            return Ok(());
+        }
+        // SAFETY: a valid function; 8 is CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES.
+        check(unsafe { cuFuncSetAttribute(self.0, 8, (bytes + 1024) as c_int) }, "cuFuncSetAttribute")
     }
 
     /// With `shared` bytes of dynamic shared memory.

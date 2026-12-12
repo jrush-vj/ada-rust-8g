@@ -151,13 +151,17 @@ fn mv_blocks() -> usize {
     *N.get_or_init(|| std::env::var("ADA_MV_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(384))
 }
 
+fn many(gpu: &Gpu, base: &str) -> Res<[Kernel; 4]> {
+    Ok([gpu.kernel(&format!("{base}1"))?, gpu.kernel(&format!("{base}2"))?, gpu.kernel(&format!("{base}3"))?, gpu.kernel(&format!("{base}4"))?])
+}
+
 pub struct Matrix {
     data: Data,
     pub cols: usize,
     pub rows: usize,
     run: Kernel,
-    /// The same for up to 8 inputs at once.
-    run_many: Kernel,
+    /// The same for 1 to 4 inputs at once (index n - 1).
+    run_many: [Kernel; 4],
     expand: Kernel,
 }
 
@@ -173,7 +177,7 @@ impl Matrix {
                 // Values were stored as v - 32; back to 0..63.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | ((((v as i32 + 32) as u32) & 15) << (4 * j)))).collect();
                 let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
-                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel("mv_six")?, run_many: gpu.kernel("mv_six_n")?, expand: gpu.kernel("dequant_six")? }
+                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel("mv_six")?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")? }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
                 // Eight weights to a word.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
@@ -187,20 +191,20 @@ impl Matrix {
                     cols,
                     rows,
                     run: gpu.kernel("mv_nib")?,
-                    run_many: gpu.kernel("mv_nib_n")?,
+                    run_many: many(gpu, "mv_nib_n")?,
                     expand: gpu.kernel("dequant_nib")?,
                 }
             } else {
-                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: gpu.kernel("mv_q_n")?, expand: gpu.kernel("dequant")? }
+                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")? }
             }
         } else if t.kind == Kind::Bf16 && cols % 4 == 0 && std::env::var_os("ADA_BF16_AS_F32").is_none() {
             let w = Mem::new(data.len())?;
             w.write(0, data)?;
-            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: gpu.kernel("mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")? }
+            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")? }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: gpu.kernel("mv_f32_n")?, expand: gpu.kernel("copy_f32")? }
+            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")? }
         })
     }
 
@@ -250,20 +254,37 @@ impl Matrix {
         }
     }
 
-    /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once.
+    /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once per launch of up to 4.
     pub fn mul_many(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
         assert!((1..=8).contains(&n));
-        let blocks = self.rows.div_ceil(8).min(192) as u32;
-        let (cols, rows, s, count) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32), Arg::I32(stride as i32), Arg::I32(n as i32));
+        // Up to 4 inputs a launch, as many as fit in 64 KB of shared memory.
+        let per = (4).min((64 << 10) / (self.cols * 4)).max(1);
+        let mut done = 0;
+        while done < n {
+            let k = per.min(n - done);
+            self.mul_chunk(x + (done * stride * 4) as u64, stride, out + (done * self.rows * 4) as u64, k)?;
+            done += k;
+        }
+        Ok(())
+    }
+
+    fn mul_chunk(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
+        let shared = (n * self.cols * 4) as u32;
+        let run = &self.run_many[n - 1];
+        run.allow_shared(shared)?;
+        let (cols, rows, s) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32), Arg::I32(stride as i32));
         match &self.data {
-            Data::Quant { q, scales, offsets, bs } => self.run_many.launch(
+            Data::Quant { q, scales, offsets, bs } => run.launch_shared(
                 blocks,
                 256,
-                &[Arg::Ptr(q.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, Arg::I32(*bs as i32), count],
+                shared,
+                &[Arg::Ptr(q.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, Arg::I32(*bs as i32)],
             ),
-            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.run_many.launch(
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => run.launch_shared(
                 blocks,
                 256,
+                shared,
                 &[
                     Arg::Ptr(q.ptr),
                     Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
@@ -275,11 +296,10 @@ impl Matrix {
                     cols,
                     rows,
                     Arg::I32(i32::from(*iq4)),
-                    count,
                 ],
             ),
-            Data::Six { q, hi, scales } => self.run_many.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
-            Data::Half(w) | Data::Full(w) => self.run_many.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
+            Data::Six { q, hi, scales } => run.launch_shared(blocks, 256, shared, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows]),
+            Data::Half(w) | Data::Full(w) => run.launch_shared(blocks, 256, shared, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows]),
         }
     }
 
