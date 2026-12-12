@@ -4,7 +4,13 @@ Target: Qwen4-35B-A3B (GSQ IQ3_XXS) on an i7-13650HX + RTX 4060 Laptop 8 GB + 24
 and decode speed than Vibed Strata.
 
 **Status: it runs Qwen4 and serves an OpenAI-style API, but it is not yet faster than Vibed Strata.**
-The host is Rust; GPU kernels are CUDA.
+The host is Rust and the GPU kernels are CUDA.
+
+The [December 13 measurements](docs/performance-analysis.md) cover CPU token selection, output-head sensitivity
+and CUDA compiler resources. GPU throughput on this branch is unmeasured. See the
+[experiment status and validation order](docs/optimization-roadmap.md) before enabling experimental paths.
+
+![CPU selector measurements](docs/ada-selector.svg)
 
 ## Speed against Vibed Strata (same laptop, same model file, 2026-12-11)
 
@@ -19,7 +25,7 @@ The host is Rust; GPU kernels are CUDA.
 | Prompt 248k tokens (`ADA_CONTEXT=262144`), then decode | 1,423 tok/s, 43.9 tok/s (5/5 needles) | 1,091 tok/s, 56.4 tok/s (5/5) |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
-decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
+decoding and 4096-token prompt blocks in this comparison. Random-word prompts make the expert cache hit less often (about 83%)
 than ordinary text (about 93%), which is most of the difference between the two decode figures.
 
 ## Use
@@ -30,7 +36,10 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 ```
 
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
-1024), `ADA_TF32=1` tensor cores for prompt matrices (6% faster, less exact), `ADA_PROFILE=1` prints time per part.
+8192, reduced to fit the VRAM budget), `ADA_DENSE32=1` selects the FP32 dense prompt path, `ADA_PROFILE=1` prints time per part.
+Use `ADA_MTP=1` and request `qwen4-ada-mtp` to enable chained drafting. `ADA_MTP_DRAFTS=1`, `2` or `3`
+fixes the depth. Omitting it uses the acceptance-based policy. With a smaller GPU window than the context,
+MTP remains off unless the experimental tiered path is enabled.
 
 Limits: pictures but not video or audio; context 32768 by default (`ADA_CONTEXT`, tested to 256k); thinking is always off;
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
@@ -523,10 +532,7 @@ token's experts on decoding's kernels, the two tokens' experts as a union with e
 the shared expert computes, and prompt buffers for 4 tokens lent once per reply. Result: 34 -> 39 to 50 tok/s, against
 49 to 56 plain; a check of 2 tokens costs about 29 ms (1.65 single tokens), the draft 3.5 ms.
 
-What would make it pay: Qwen's update mainly raised the acceptance of a 2nd and 3rd chained draft (unsloth: 0.49 ->
-0.68 and 0.16 -> 0.54, mean accepted length 3.07 with 3 drafts), so chaining 3 drafts and checking 4 tokens at once
-gives about 3 tokens per step; that needs the 4-token expert union, DeltaNet states saved after each token, and a check
-of 4 tokens near 2 single ones.
+The next iteration tested whether accepting longer chains could amortize verification.
 
 ### Chained drafts (later the same night)
 
@@ -550,16 +556,15 @@ On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token pro
 115 W, and needed a reboot. The same prompts then ran cleanly several times at the 55 W limit. The cause is not
 established.
 
-## Still to build, in order of payoff
+## Current experiments
 
-1. MTP speculative decoding (Vibed's biggest decode advantage).
-2. Prompt blocks: group tokens by expert so each is decoded once, and overlap fetching with computing.
-3. CUDA graphs for the per-layer launches.
-4. The compressed-attention block selection, and a longer context.
+Chained MTP, expert grouping, overlapped fetching, QSA and two-tier KV caching are implemented.
+The [performance report](docs/performance-analysis.md) lists opt-in flags and reproducible commands.
+Use conventional decoding for established performance. No experimental CUDA path has a new end-to-end result.
 
 ## Build
 
 ```sh
 sh tools/extract_decoders.sh   # copies ggml's decoders and tables from a llama.cpp checkout (GGML_SRC)
-cargo build --release          # needs nvcc, g++ and libggml-base (GGML_LIB)
+cargo build --locked --release # needs nvcc, g++ and libggml-base (GGML_LIB)
 ```
