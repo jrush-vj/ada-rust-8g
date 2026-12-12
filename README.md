@@ -11,8 +11,8 @@ The host is Rust; GPU kernels are CUDA.
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
 | Decode | 27 to 33 tok/s (39 on an ordinary story prompt) | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 205 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 189 tok/s | |
+| Prompt, 1.1k tokens | 229 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 213 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -26,7 +26,7 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 ```
 
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
-512), `ADA_PROFILE=1` prints time per part.
+1024), `ADA_TF32=1` tensor cores for prompt matrices (6% faster, less exact), `ADA_PROFILE=1` prints time per part.
 
 Limits: text only; context 4096; beyond 2048 positions attention reads every token where llama.cpp selects blocks;
 one request at a time; Linux and an RTX 40 GPU; build is tuned to the machine it is built on.
@@ -94,6 +94,23 @@ Not worth it: one block per row for few-row matrices (no change), a hash-map pop
 
 Much of the mixers' time is the gap between hundreds of tiny dependent launches. CUDA graphs, with routing kept on
 the GPU, are the likely next step.
+
+## Prompt processing (2026-12-12)
+
+| Change | Effect |
+|---|---|
+| Experts grouped by token: each expert's weights read once per block | expert maths 3.0 to 2.1 ms per token |
+| A popular expert's tokens split into chunks of 8, and each job's rows over several GPU blocks | fixes the imbalance grouping caused; 8-token passes 39 to 61 tok/s |
+| Blocks of 1024 tokens, attention done in slices of 128 queries | fewer expert fetches per token, bounded memory |
+| Missed experts copied out of RAM by 6 cores (large transfers only) | fetch 3.2 to 1.6 ms per token |
+| Up to 8 tokens: matrices read once for all of them, without expanding to f32 | short follow-up messages |
+| TF32 tensor cores | 6% faster, but scores move by up to 0.2: off by default |
+| 6-core copy for single-token misses | about 1 tok/s slower: not used |
+
+Why MTP is not done yet: in this model each token needs its own 8 experts, so checking a drafted token costs close
+to generating it (an 8-token pass costs about 5 single tokens). Speculative decoding would gain perhaps 10% here
+unless the per-token expert cost falls first. CUDA graphs were also measured to matter little: launching takes
+1.8 ms of CPU time per token, about 1,350 launches.
 
 ## A GPU crash worth knowing about
 
