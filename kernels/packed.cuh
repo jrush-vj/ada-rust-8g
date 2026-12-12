@@ -365,12 +365,12 @@ static __device__ __forceinline__ void packed_row4(const uint32_t * __restrict__
 }
 
 // h[(e * 4 + t) * 512 + r] = silu(gate_e[r] . x_t) * (up_e[r] . x_t) for the n entries and nt tokens (x: nt x 2048).
-template <class Dec>
-static __device__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
+template <class Dec, int Capacity = FEW>
+static __device__ __forceinline__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
                                       const float * __restrict__ x, float * __restrict__ h, int n, int nt,
                                       const uint64_t *order) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
-    __shared__ __align__(16) float xs[FEW * 2048];
+    __shared__ __align__(16) float xs[Capacity * 2048];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
     share(xs, x, nt * 2048);
     __syncthreads();
@@ -392,7 +392,7 @@ static __device__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, 
 
 // out[t * 2048 + r] = sum_e wt[e * 4 + t] * dot(W_down[e][r], h[e][t])
 template <class Dec>
-static __device__ void packed_down4(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
+static __device__ __forceinline__ void packed_down4(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
                                     const float * __restrict__ wt, float * __restrict__ out, int n, int nt) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
@@ -417,7 +417,23 @@ static __device__ void packed_down4(const uint64_t * words, const uint64_t * sca
     }
 }
 
+// Eliminate unused dot products and reserve only the shared input rows
+// the check needs. All shapes retain the same four-wide hidden layout.
+#define FIXED_UNION(N, name, Dec)                                                                                    \
+    extern "C" __global__ void guf##N##_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
+                                          const uint64_t * us, const float * x, float * h, int n, int nt,        \
+                                          const uint64_t *order) {                                               \
+        packed_gateup4<Dec, N>(gw, gs, uw, us, x, h, n, N, order);                                                         \
+    }                                                                                                             \
+    extern "C" __global__ void downf##N##_##name(const uint64_t * w, const uint64_t * sc, const float * h,            \
+                                            const float * wt, float * out, int n, int nt) {                       \
+        packed_down4<Dec>(w, sc, h, wt, out, n, N);                                                              \
+    }
+
 #define FEW_KERNELS(name, Dec)                                                                                    \
+    FIXED_UNION(2, name, Dec) \
+    FIXED_UNION(3, name, Dec) \
+    FIXED_UNION(4, name, Dec) \
     extern "C" __global__ void gu4_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
                                           const uint64_t * us, const float * x, float * h, int n, int nt,        \
                                           const uint64_t *order) {                                               \

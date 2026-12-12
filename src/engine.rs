@@ -140,7 +140,7 @@ pub(crate) struct Layer {
     /// the shared memory each needs.
     pub expert_tc2: Option<Tc2>,
     /// Up to 4 tokens' experts at once, each expert read once (MTP checks): gate/up and down.
-    pub expert_two: Option<(Kernel, Kernel)>,
+    pub expert_two: Option<Vec<(Kernel, Kernel)>>,
 }
 
 /// Working vectors of the token in flight.
@@ -539,7 +539,16 @@ impl<'g> Engine<'g> {
                 ),
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_two: if experts[0].kind == experts[1].kind {
-                    Some((gpu.kernel(&format!("gu4_ada_{}", suffix(experts[0].kind)?))?, gpu.kernel(&format!("down4_ada_{}", suffix(experts[2].kind)?))?))
+                    let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
+                    let shapes: &[&str] = if std::env::var("ADA_FIXED_UNION").as_deref() == Ok("1") {
+                        &["f2", "f3", "f4"]
+                    } else { &["4"] };
+                    let mut kernels = Vec::with_capacity(shapes.len());
+                    for shape in shapes {
+                        kernels.push((gpu.kernel(&format!("gu{shape}_ada_{g}"))?,
+                                      gpu.kernel(&format!("down{shape}_ada_{d}"))?));
+                    }
+                    Some(kernels)
                 } else {
                     None
                 },

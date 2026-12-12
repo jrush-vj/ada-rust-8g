@@ -788,7 +788,8 @@ impl Engine<'_> {
             self.ring.send(self.gpu, tab, &tables[..len])?;
             self.ring.send(self.gpu, wt, &weights)?;
             let table = |i: usize| Arg::Ptr(tab + (i * 32 * 8) as u64);
-            let (gu, down) = self.layers[il].expert_two.as_ref().expect("checked");
+            let shapes = self.layers[il].expert_two.as_ref().expect("checked");
+            let (gu, down) = &shapes[if shapes.len() == 1 { 0 } else { n-2 }];
             let gate = |count: usize, order: u64| -> Res<()> {
                 if count == 0 { return Ok(()); }
                 gu.launch(((count * 64) as u32).min(512), 256, &[table(0), table(1), table(2), table(3),
