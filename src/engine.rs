@@ -128,6 +128,7 @@ pub(crate) struct Layer {
     pub expert_run: [Kernel; 3],
     /// Gate and up together, when they have the same type.
     pub expert_gateup: Option<Kernel>,
+    ordered_gateup: Option<Kernel>,
     /// The same two for the first n of the 8 entries (gate+up when they share a type, else None; down).
     pub expert_few: (Option<Kernel>, Kernel),
     /// For routing on the GPU: gate+up and down kernels that read uncached experts from host memory, and the bytes of
@@ -537,6 +538,9 @@ impl<'g> Engine<'g> {
                     if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gun_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                     gpu.kernel(&format!("downn_ada_{}", suffix(experts[2].kind)?))?,
                 ),
+                ordered_gateup: if experts[0].kind == experts[1].kind && std::env::var("ADA_ORDERED").as_deref() == Ok("1") {
+                    Some(gpu.kernel(&format!("ordered_ada_{}", suffix(experts[0].kind)?))?)
+                } else { None },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_two: if experts[0].kind == experts[1].kind {
                     let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
@@ -1178,6 +1182,38 @@ impl<'g> Engine<'g> {
         }
         if missed != 0 && std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_none() {
             groups.push((missed, true));
+        }
+        // CUDA reductions over two partial sums depend on which matrices
+        // happened to be cached. Scatter the gate/up products to router
+        // rank instead, and run the ordinary eight-expert down kernel once.
+        if groups.len() == 2 && on_cpu == 0 {
+            let (s, l) = (&self.s, &self.layers[il]);
+            if let Some(gu) = &l.ordered_gateup {
+                let mut tables = [0u64; 48];
+                for m in 0..3 {
+                    for i in 0..8 {
+                        tables[16*m+i] = slots[m][i];
+                        tables[16*m+8+i] = slots[m][i] + WORDS_BYTES as u64;
+                    }
+                }
+                self.ring.send(self.gpu, s.tables.ptr, &tables)?;
+                self.ring.send(self.gpu, s.scores.ptr, &scores)?;
+                let table = |i: u64| Arg::Ptr(s.tables.ptr + i*64);
+                for &(mask, late) in &groups {
+                    if late { self.cache.wait_misses()?; }
+                    let count = mask.count_ones();
+                    let mut order = 0i32;
+                    for i in (0..8).rev() {
+                        if mask & (1 << i) != 0 { order = (order << 3) | i; }
+                    }
+                    gu.launch((expert_blocks().0 * count).div_ceil(8).max(36), 256, &[
+                        table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr),
+                        Arg::I32(count as i32), Arg::I32(order)])?;
+                }
+                l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr),
+                    Arg::Ptr(0), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                groups.clear();
+            }
         }
         let mut cpu_done = on_cpu == 0;
         for (part, &(group, late)) in groups.iter().enumerate() {

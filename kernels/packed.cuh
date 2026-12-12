@@ -134,9 +134,9 @@ static __device__ void packed_in(const uint64_t * words, const uint64_t * scales
 
 // Gate and up of the 8 experts in one pass: h[e * 512 + r] = silu(gate_e[r] . x) * (up_e[r] . x). Gate and up have the same
 // type in every layer of this model; a warp does one row of both.
-template <class Dec>
+template <class Dec, bool Ordered = false>
 static __device__ void packed_gateup(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
-                                     const float * __restrict__ x, float * __restrict__ h, int n = EXPERTS) {
+                                     const float * __restrict__ x, float * __restrict__ h, int n = EXPERTS, unsigned order = 0) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float xs[2048];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
@@ -144,10 +144,11 @@ static __device__ void packed_gateup(const uint64_t * gw, const uint64_t * gs, c
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
-        const int e = row / 512, r = row % 512;
+        const int rank = row / 512, r = row % 512;
+        const int e = Ordered ? int((order >> (rank * 3)) & 7u) : rank;
         const float g = warp_sum(packed_row<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, grid, 8, lane));
         const float u = warp_sum(packed_row<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, grid, 8, lane));
-        if (lane == 0) h[row] = g / (1.0f + expf(-g)) * u;
+        if (lane == 0) h[e * 512 + r] = g / (1.0f + expf(-g)) * u;
     }
 }
 
@@ -219,6 +220,10 @@ static __device__ void packed_down_b(const uint64_t * words, const uint64_t * sc
 }
 
 #define PACKED_KERNELS(name, Dec)                                                                                  \
+    extern "C" __global__ void ordered_##name(const uint64_t *gw, const uint64_t *gs, const uint64_t *uw,         \
+            const uint64_t *us, const float *x, float *h, int n, unsigned order) {                               \
+        packed_gateup<Dec, true>(gw, gs, uw, us, x, h, n, order);                                                 \
+    }                                                                                                             \
     extern "C" __global__ void gu_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,           \
                                          const uint64_t * us, const float * x, float * h) {                       \
         packed_gateup<Dec>(gw, gs, uw, us, x, h);                                                                 \
