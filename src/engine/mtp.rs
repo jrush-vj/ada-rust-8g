@@ -272,6 +272,16 @@ impl Engine<'_> {
 }
 
 impl Engine<'_> {
+    /// Conventional decoding and lookup skip drafting. Fill the missing
+    /// draft attention row and preserve the target residual across mtp_fill.
+    pub fn mtp_advance(&mut self, token: u32) -> Res<()> {
+        let m = self.mtp.as_ref().ok_or("MTP is off")?;
+        let (prev, tmp) = (m.h_prev.ptr, m.hk.ptr);
+        self.each("copy_f32", WIDE, &[Arg::Ptr(self.s.res.ptr), Arg::Ptr(tmp), Arg::I32(WIDE as i32)])?;
+        self.mtp_fill(token, prev, self.tokens.len() - 1)?;
+        self.mtp_set_h(tmp)
+    }
+
     /// The h the next draft reads: WIDE floats at `h`.
     pub fn mtp_set_h(&self, h: u64) -> Res<()> {
         let m = self.mtp.as_ref().ok_or("MTP is off")?;

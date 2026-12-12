@@ -223,7 +223,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         // one (see engine/mtp.rs). The text is what plain decoding gives.
         // ADA_MTP_DRAFTS fixes how many; by default it follows how often drafts have been kept lately (1 to 3)
         let fixed: Option<usize> = std::env::var("ADA_MTP_DRAFTS").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
-        let k_max = fixed.unwrap_or(3);
+        let spec = std::env::var("ADA_SPEC").unwrap_or_default();
+        let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
+        let lookup = fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid");
+        let mut controller = crate::spec::Controller::default();
+        let mut index = crate::spec::Lookup::default();
         let mut rate = 0.7f64;
         let mut scores: Vec<Vec<f32>> = Vec::new();
         let mut times = [0f64; 3];
@@ -234,19 +238,39 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut drafted = 0usize;
         let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
-        'gen: loop {
+        'gen: while stats.generated < o.max_tokens {
             stats.generated += 1;
             if next == engine.eos() {
                 engine.step(next, None)?;
                 break;
             }
-            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + k_max + 2 >= engine.context {
+            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + 1 >= engine.context {
                 break;
             }
             let want = fixed.unwrap_or(if rate > 0.85 { 3 } else if rate > 0.7 { 2 } else { 1 });
-            let k = want.min(o.max_tokens - stats.generated);
             let t0 = Instant::now();
-            let drafts = engine.mtp_drafts(next, k, greedy)?;
+            let before = engine.cache.misses;
+            let pos = engine.tokens.len();
+            let room = (o.max_tokens - stats.generated).min(engine.context - pos - 1);
+            let candidates = if lookup { index.predict(&engine.tokens, next, room, engine.eos()) } else { vec![] };
+            let arm = if cost { controller.choose(!candidates.is_empty()) }
+                else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
+                else { want };
+            if arm == 0 {
+                let choice = if greedy { engine.greedy_step(next)? } else {
+                    engine.step(next, Some(&mut logits))?;
+                    sampler.pick(&logits, o)
+                };
+                engine.mtp_advance(next)?;
+                engine.gpu.sync()?;
+                controller.observe(0, 0, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+                steps += 1;
+                depths[0] += 1;
+                next = choice;
+                continue;
+            }
+            let from_lookup = arm == crate::spec::LOOKUP;
+            let drafts = if from_lookup { candidates } else { engine.mtp_drafts(next, arm.min(room), greedy)? };
             let t1 = Instant::now();
             let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
             let mut ids = [0u32; 4];
@@ -278,12 +302,19 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             if trace { engine.gpu.sync()?; }
             rollback_ms += rollback.elapsed().as_secs_f64() * 1000.0;
             let refill = Instant::now();
+            if from_lookup {
+                let prev = engine.mtp.as_ref().expect("on").h_prev.ptr;
+                engine.mtp_fill(next, prev, p)?;
+            }
             // the draft layer's cache at the kept drafts' positions, from the main model's h before each
             for i in 0..a {
                 engine.mtp_fill(drafts[i], hk + (i * 8192 * 4) as u64, p + 1 + i)?;
             }
             engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
-            if trace { engine.gpu.sync()?; }
+            if trace || cost { engine.gpu.sync()?; }
+            if cost && (from_lookup || arm <= room) {
+                controller.observe(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+            }
             refill_ms += refill.elapsed().as_secs_f64() * 1000.0;
             kept_total += a;
             // a kept draft counts 1, the first rejected one 0

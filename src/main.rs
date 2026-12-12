@@ -16,6 +16,7 @@ mod profile;
 mod quant;
 mod run;
 mod server;
+mod spec;
 mod tokenizer;
 mod vision;
 mod weights;
