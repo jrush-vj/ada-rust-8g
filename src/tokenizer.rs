@@ -99,6 +99,11 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// The id of a special token such as "<|im_end|>".
+    pub fn special_id(&self, text: &str) -> Option<u32> {
+        self.special.iter().find(|(t, _)| t == text).map(|(_, id)| *id)
+    }
+
     pub fn encode(&self, text: &str) -> Res<Vec<u32>> {
         let mut out = Vec::new();
         let mut cache = HashMap::new();

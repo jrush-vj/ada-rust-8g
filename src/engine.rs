@@ -140,6 +140,15 @@ pub struct Engine<'g> {
     ple_hash: PleHash,
     /// The next token's per-layer embedding rows, read from the file on another thread while layer 0 computes.
     ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
+    /// The state after a system prompt, kept to start later conversations that begin with it.
+    pub saved: Option<Snapshot>,
+}
+
+/// Everything a prompt leaves on the GPU, copied to host memory: DeltaNet states and convolution histories, the
+/// attention keys and values so far, and the per-layer embedding history.
+pub struct Snapshot {
+    pub tokens: Vec<u32>,
+    parts: Vec<Vec<u8>>,
 }
 
 struct PleHash {
@@ -446,7 +455,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None) })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None })
     }
 
     pub fn eos(&self) -> u32 {
@@ -475,6 +484,58 @@ impl<'g> Engine<'g> {
             }
         }
         self.tokens.clear();
+        Ok(())
+    }
+
+    /// The state now, for `restore`.
+    pub fn snapshot(&self) -> Res<Snapshot> {
+        self.gpu.sync()?;
+        let pos = self.tokens.len();
+        let read = |m: &Mem, bytes: usize| -> Res<Vec<u8>> {
+            let mut v = vec![0u8; bytes];
+            m.read_at(0, &mut v)?;
+            Ok(v)
+        };
+        let mut parts = Vec::new();
+        for l in &self.layers {
+            match &l.mix {
+                Mix::Delta { history, state, .. } => {
+                    parts.push(read(history, history.bytes)?);
+                    parts.push(read(state, state.bytes)?);
+                }
+                Mix::Attention { keys, values, .. } => {
+                    parts.push(read(keys, pos * 512 * 4)?);
+                    parts.push(read(values, pos * 512 * 4)?);
+                }
+            }
+            if let Some(p) = &l.ple {
+                parts.push(read(&p.history, p.history.bytes)?);
+            }
+        }
+        Ok(Snapshot { tokens: self.tokens.clone(), parts })
+    }
+
+    /// Puts back the state of a `snapshot`.
+    pub fn restore(&mut self, s: &Snapshot) -> Res<()> {
+        self.end_prompt();
+        let mut parts = s.parts.iter();
+        let mut next = || parts.next().ok_or("snapshot does not fit this engine");
+        for l in &self.layers {
+            match &l.mix {
+                Mix::Delta { history, state, .. } => {
+                    history.write(0, next()?)?;
+                    state.write(0, next()?)?;
+                }
+                Mix::Attention { keys, values, .. } => {
+                    keys.write(0, next()?)?;
+                    values.write(0, next()?)?;
+                }
+            }
+            if let Some(p) = &l.ple {
+                p.history.write(0, next()?)?;
+            }
+        }
+        self.tokens = s.tokens.clone();
         Ok(())
     }
 

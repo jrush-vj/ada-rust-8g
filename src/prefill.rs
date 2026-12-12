@@ -63,13 +63,15 @@ pub struct Batch {
     jobs: Mem,
     /// Each token's 8 expert outputs before they are added up.
     parts: Mem,
+    /// Tokens the buffers hold.
+    cap: usize,
 }
 
 impl Batch {
     /// Bytes the buffers take for a given context.
-    pub fn size(context: usize) -> usize {
+    pub fn size(context: usize, block: usize) -> usize {
         let mut total = 0;
-        Batch::build(context, &mut |bytes| {
+        Batch::build(context, block, &mut |bytes| {
             total += bytes.next_multiple_of(256);
             Ok(Mem::view(0, bytes))
         })
@@ -78,9 +80,9 @@ impl Batch {
     }
 
     /// The buffers laid out from `base`, which must hold `size(context)` bytes.
-    pub fn carve(context: usize, base: u64) -> Batch {
+    pub fn carve(context: usize, base: u64, block: usize) -> Batch {
         let mut at = base;
-        Batch::build(context, &mut |bytes| {
+        Batch::build(context, block, &mut |bytes| {
             let m = Mem::view(at, bytes);
             at += bytes.next_multiple_of(256) as u64;
             Ok(m)
@@ -88,8 +90,7 @@ impl Batch {
         .expect("carving cannot fail")
     }
 
-    fn build(context: usize, alloc: &mut dyn FnMut(usize) -> Res<Mem>) -> Res<Batch> {
-        let block = block_size();
+    fn build(context: usize, block: usize, alloc: &mut dyn FnMut(usize) -> Res<Mem>) -> Res<Batch> {
         Ok(Batch {
             weights: alloc(2048 * 12288 * 4)?,
             weights_half: alloc(2048 * 12288 * 2)?,
@@ -125,6 +126,7 @@ impl Batch {
             // grouping on the GPU: ids, the layer's expert slots, job tables, starts and pairs (see `Jobs`)
             jobs: alloc(Jobs::new(block).bytes)?,
             parts: alloc(block * (8 * 2048) * 4)?,
+            cap: block,
         })
     }
 }
@@ -480,10 +482,15 @@ impl Engine<'_> {
     pub fn prefill_block(&mut self, tokens: &[u32], out: Option<&mut [f32]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=block_size()).contains(&n));
-        // The buffers borrow expert-cache slots while a prompt is read (see `end_prompt`).
+        // The buffers borrow expert-cache slots while a prompt is read (see `end_prompt`), sized to the block: a short
+        // prompt borrows little and so keeps more experts cached.
+        if self.batch.as_ref().is_some_and(|b| b.cap < n) {
+            self.end_prompt();
+        }
         if self.batch.is_none() {
-            let base = self.cache.lend(Batch::size(self.context))?;
-            self.batch = Some(Batch::carve(self.context, base));
+            let cap = if std::env::var_os("ADA_FULL_BUFFERS").is_some() { block_size() } else { n.next_multiple_of(256).min(block_size()) };
+            let base = self.cache.lend(Batch::size(self.context, cap))?;
+            self.batch = Some(Batch::carve(self.context, base, cap));
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
             self.cache.protect_for_prompt(3 * 768);
         }

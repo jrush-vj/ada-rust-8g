@@ -71,15 +71,35 @@ pub struct Stats {
 pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
     // Reuse the state if the new prompt continues the conversation already in it.
     let keep = engine.tokens.len();
+    let snapshots = std::env::var_os("ADA_NO_SNAPSHOT").is_none();
     if !(keep < prompt.len() && prompt.starts_with(&engine.tokens)) {
-        engine.reset()?;
+        // a new conversation: from the saved state after its system prompt if it is the same one, else from nothing
+        match engine.saved.take() {
+            Some(s) if snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens) => {
+                engine.restore(&s)?;
+                engine.saved = Some(s);
+            }
+            saved => {
+                engine.saved = saved;
+                engine.reset()?;
+            }
+        }
     }
     let from = engine.tokens.len();
     let mut logits = vec![0f32; engine.vocab];
     let mut sampler = Sampler::new();
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
-    feed(engine, &prompt[from..], &mut logits)?;
+    // The end of the first message (the system prompt): the state there is saved for the next conversation.
+    let boundary = tokenizer.special_id("<|im_end|>").and_then(|end| prompt.iter().position(|&t| t == end)).map(|i| i + 1);
+    match boundary {
+        Some(b) if snapshots && b > from && b >= 64 && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
+            feed(engine, &prompt[from..b], &mut logits)?;
+            engine.saved = Some(engine.snapshot()?);
+            feed(engine, &prompt[b..], &mut logits)?;
+        }
+        _ => feed(engine, &prompt[from..], &mut logits)?,
+    }
     stats.prompt_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
     let timing = std::env::var_os("ADA_KPROF").is_some();
@@ -178,13 +198,19 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool) -> Res<()> {
     Ok(())
 }
 
+/// Prompt pieces shorter than this go one token at a time (ADA_STEP_BELOW).
+fn step_below() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ADA_STEP_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 /// Feeds a prompt, in blocks where there is enough of it, and leaves the scores after its last token in `logits`.
 fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     let mut blocks = prompt.chunks(crate::prefill::block_size()).peekable();
     while let Some(block) = blocks.next() {
         let last = blocks.peek().is_none();
-        // A handful of tokens are quicker one at a time.
-        if block.len() < 4 {
+        // A handful of tokens are quicker one at a time: a block fetches nearly every expert of every layer.
+        if block.len() < step_below() {
             for (i, &t) in block.iter().enumerate() {
                 engine.step(t, (last && i + 1 == block.len()).then_some(&mut logits[..]))?;
             }

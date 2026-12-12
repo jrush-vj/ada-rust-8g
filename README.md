@@ -298,6 +298,27 @@ stream, so one buffer fills while the other is repacked (`ADA_SINGLE_BUFFER=1` f
 Two tokens per pass (MTP) was recosted with today's numbers: a 2-token check plus the draft would cost about 27 ms
 against 26.8 ms to break even at Vibed's acceptance rate, so it stays shelved.
 
+## Round 6 (2026-12-13): power, prompt buffers, saved system prompts
+
+**GPU power is not the limit.** With nvidia-powerd on (115 W allowed) and the clock capped at 1800, 2100, 2400 and
+2700 MHz (`nvidia-smi -lgc`; the driver refuses `-pl` on this laptop): prompts 912, 920, 882 and 850 tok/s, decode
+49.7, 51.6, 51.9 and 52.2 tok/s, at most 78 W drawn. Prompts are bound by PCIe and decode by memory bandwidth, so the
+55 W figures stand.
+
+**Prompt buffers sized to the prompt.** They borrow expert-cache slots; they were always sized for 2048 tokens
+(about 1.1 GB). Now they are sized to the first block, rounded up to 256 (`ADA_FULL_BUFFERS=1` for the old way):
+about 4% fewer expert transfers, prompts 1 to 4% faster, more for short ones.
+
+**The state after a system prompt is saved.** A request that starts a new conversation restores it when the system
+prompt is the same (DeltaNet states and histories, attention keys and values so far, per-layer embedding history:
+about 65 MB plus 40 KB per token, kept in host memory). `bench/snapshot_test.py` with a 1500-token system prompt and
+40 tokens of reply: later conversations 2.8 to 1.1 s. The first one costs about 1.3 s more (its prompt is read in
+two pieces). Replies can differ in wording from a single-piece read (FP16 rounding), as with any block size.
+`ADA_NO_SNAPSHOT=1` turns it off.
+
+Short follow-ups one token at a time instead of as a block (`ADA_STEP_BELOW`, `bench/followup_test.py`): no gain;
+a block of 20 to 60 tokens takes 250 to 350 ms to the first token, and stepping was slower beyond 4 tokens.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing
