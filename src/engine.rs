@@ -93,6 +93,9 @@ pub struct Engine<'g> {
     s: Scratch,
     ring: Ring,
     pinned: Pinned,
+    copier: crate::cuda::Stream,
+    routed: crate::cuda::Event,
+    landed: crate::cuda::Event,
     k: HashMap<&'static str, Kernel>,
     pub cache: Cache,
     pub context: usize,
@@ -148,6 +151,12 @@ fn guess_size() -> usize {
     *K.get_or_init(|| std::env::var("ADA_AHEAD").ok().and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
 }
 
+/// The fused mixer kernels, unless ADA_FUSED_MIX=0.
+fn fused_mixers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ADA_FUSED_MIX").map_or(true, |v| v != "0"))
+}
+
 /// MemAvailable from /proc/meminfo, in bytes (0 if unknown).
 fn available_ram() -> usize {
     std::fs::read_to_string("/proc/meminfo")
@@ -190,7 +199,9 @@ fn suffix(kind: Kind) -> Res<&'static str> {
     })
 }
 
-const KERNELS: [&str; 38] = [
+const KERNELS: [&str; 41] = [
+    "shared_in",
+    "mix_down", "mix_up",
     "attn_scores_old", "attn_apply_old",
     "conv4_in", "delta_fused", "rms_gate", "combine_moe",
     "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
@@ -282,7 +293,7 @@ impl<'g> Engine<'g> {
         let s = Scratch {
             res: f(WIDE)?,
             xn: f(WIDE)?,
-            lo: f(512)?,
+            lo: f(4 * 260)?,
             inject: f(8)?,
             gate: f(WIDE)?,
             mixed: f(D)?,
@@ -344,7 +355,7 @@ impl<'g> Engine<'g> {
             let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m])?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
     }
 
     pub fn eos(&self) -> u32 {
@@ -400,6 +411,11 @@ impl<'g> Engine<'g> {
     /// res (hc-wide) -> mixed (one stream) and the scatter weights in `inject`.
     fn mix(&self, m: &Mixer) -> Res<()> {
         let s = &self.s;
+        // The layers' mixers (8-bit, 260 x 8192 down with inject rows, 8192 x 256 up) in two fused kernels.
+        if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
+            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(s.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
+            return self.run("mix_up", 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.inject.ptr)]);
+        }
         self.norm(s.res.ptr, m.norm.ptr, s.xn.ptr, WIDE, D, WIDE)?;
         m.down.mul(s.xn.ptr, s.lo.ptr)?;
         self.run("hc_lo", 1, 288, &[Arg::Ptr(s.lo.ptr), Arg::I32(256), Arg::I32(HC as i32), Arg::Ptr(s.inject.ptr)])?;
@@ -511,11 +527,22 @@ impl<'g> Engine<'g> {
         let s = &self.s;
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
         // The next layer's router on this layer's input: a guess at which experts it will want.
-        let guessing = il + 1 < LAYERS;
+        // Only worth a second router pass when fetching ahead is on (or its accuracy is being measured).
+        let guessing = il + 1 < LAYERS && (guess_size() > 0 || std::env::var_os("ADA_GUESS").is_some());
         if guessing {
             self.layers[il + 1].router.mul(s.mixed.ptr, s.logits8.ptr + 256 * 4)?;
         }
-        s.logits8.read_pinned(&mut self.pinned, 512 * 4)?;
+        // The router's scores go back to the CPU on a side stream while the main stream computes the shared expert, so
+        // the GPU has work while the CPU picks the experts.
+        self.routed.record(&crate::cuda::Stream::main())?;
+        self.routed.wait_in(&self.copier)?;
+        s.logits8.read_async(&mut self.pinned, 512 * 4, &self.copier)?;
+        self.landed.record(&self.copier)?;
+        self.shared_expert(il)?;
+        let waited = std::time::Instant::now();
+        self.landed.synchronize()?;
+        let landed = std::time::Instant::now();
+        crate::cuda::add_time(0, (landed - waited).as_nanos() as u64);
         let mut logits = [0f32; 256];
         logits.copy_from_slice(&self.pinned.floats(512)[..256]);
         let mut next = [0f32; 256];
@@ -554,12 +581,8 @@ impl<'g> Engine<'g> {
         }
         l.expert_run[2].launch(256, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
         self.mark("expert maths")?;
-        let (l, s) = (&self.layers[il], &self.s);
-        l.shared_gate.mul(s.mixed.ptr, s.b.ptr)?;
-        l.shared_up.mul(s.mixed.ptr, s.c.ptr)?;
-        self.each("silu_mul", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.b.ptr), Arg::I32(512)])?;
-        l.shared_down.mul(s.b.ptr, s.c.ptr)?;
-        l.shared_pick.mul(s.mixed.ptr, s.d.ptr)?;
+        let s = &self.s;
+        crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)])
     }
@@ -589,6 +612,23 @@ impl<'g> Engine<'g> {
     /// What the last half added, before the hyper-connection weights.
     pub fn block(&self, out: &mut [f32]) -> Res<()> {
         self.s.block.read(out)
+    }
+
+    /// The shared expert into `c`, its gate weight's logit into `d`.
+    fn shared_expert(&self, il: usize) -> Res<()> {
+        let (l, s) = (&self.layers[il], &self.s);
+        match (l.shared_gate.q8(), l.shared_up.q8(), l.shared_pick.f32()) {
+            (Some((gq, gs)), Some((uq, us)), Some(pick)) if l.shared_gate.rows == 512 && l.shared_gate.cols == D => {
+                self.run("shared_in", 65, 256, &[Arg::Ptr(s.mixed.ptr), Arg::Ptr(gq), Arg::Ptr(gs), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(pick), Arg::Ptr(s.b.ptr), Arg::Ptr(s.d.ptr)])?;
+            }
+            _ => {
+                l.shared_gate.mul(s.mixed.ptr, s.b.ptr)?;
+                l.shared_up.mul(s.mixed.ptr, s.c.ptr)?;
+                self.each("silu_mul", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.b.ptr), Arg::I32(512)])?;
+                l.shared_pick.mul(s.mixed.ptr, s.d.ptr)?;
+            }
+        }
+        l.shared_down.mul(s.b.ptr, s.c.ptr)
     }
 
     /// Runs layer `il` on the residual. `ffn` can be false for the last layer of a prompt token that needs no output.

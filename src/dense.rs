@@ -44,6 +44,6 @@ impl Dense {
             args.push(Arg::Ptr(s.ptr));
         }
         args.extend_from_slice(&[Arg::Ptr(x.ptr), Arg::Ptr(out.ptr), Arg::I32(self.cols as i32), Arg::I32(self.rows as i32)]);
-        self.run.launch(self.rows.div_ceil(8).min(192) as u32, 256, &args)
+        self.run.launch_shared(self.rows.div_ceil(8).min(192) as u32, 256, (self.cols * 4) as u32, &args)
     }
 }

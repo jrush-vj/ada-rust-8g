@@ -33,6 +33,9 @@ extern "C" {
     fn cuEventCreate(event: *mut Handle, flags: c_uint) -> c_int;
     fn cuEventRecord(event: Handle, stream: Handle) -> c_int;
     fn cuStreamWaitEvent(stream: Handle, event: Handle, flags: c_uint) -> c_int;
+    fn cuEventElapsedTime(ms: *mut f32, start: Handle, end: Handle) -> c_int;
+    fn cuEventDestroy_v2(event: Handle) -> c_int;
+    fn cuEventSynchronize(event: Handle) -> c_int;
     fn cuGetErrorString(code: c_int, s: *mut *const c_char) -> c_int;
 }
 
@@ -86,7 +89,7 @@ impl Gpu {
         let mut f = std::ptr::null_mut();
         // SAFETY: module is loaded and the name is NUL-terminated.
         check(unsafe { cuModuleGetFunction(&mut f, self.module, c.as_ptr()) }, name)?;
-        Ok(Kernel(f))
+        Ok(Kernel(f, Box::leak(name.to_string().into_boxed_str())))
     }
 
     /// Unallocated VRAM in bytes.
@@ -154,6 +157,12 @@ impl Event {
     pub fn record(&self, stream: &Stream) -> Res<()> {
         // SAFETY: valid handles.
         check(unsafe { cuEventRecord(self.0, stream.0) }, "cuEventRecord")
+    }
+
+    /// Makes the CPU wait for the last `record`.
+    pub fn synchronize(&self) -> Res<()> {
+        // SAFETY: a valid event.
+        check(unsafe { cuEventSynchronize(self.0) }, "cuEventSynchronize")
     }
 
     /// Makes later work on `stream` wait for the last `record`.
@@ -267,13 +276,11 @@ impl Mem {
         // SAFETY: the whole of an allocation we own.
         check(unsafe { cuMemsetD8_v2(self.ptr, 0, self.bytes) }, "cuMemsetD8")
     }
-    /// Reads into page-locked memory and waits: quicker than a read into ordinary memory, which is staged.
-    pub fn read_pinned(&self, host: &mut Pinned, bytes: usize) -> Res<()> {
+    /// Queues a read of `bytes` into page-locked memory on `stream`, without waiting.
+    pub fn read_async(&self, host: &mut Pinned, bytes: usize, stream: &Stream) -> Res<()> {
         assert!(bytes <= host.len && bytes <= self.bytes);
-        // SAFETY: bounds checked above; the copy is complete when the context synchronises.
-        check(unsafe { cuMemcpyDtoHAsync_v2(host.ptr, self.ptr, bytes, std::ptr::null_mut()) }, "cuMemcpyDtoHAsync")?;
-        // SAFETY: no arguments.
-        check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")
+        // SAFETY: bounds checked; host stays allocated and unread until the caller waits for the stream.
+        check(unsafe { cuMemcpyDtoHAsync_v2(host.ptr, self.ptr, bytes, stream.0) }, "cuMemcpyDtoHAsync")
     }
 
     pub fn read<T: Copy>(&self, data: &mut [T]) -> Res<()> {
@@ -337,7 +344,42 @@ impl Drop for Pinned {
 }
 
 #[derive(Clone, Copy)]
-pub struct Kernel(Handle);
+pub struct Kernel(Handle, &'static str);
+
+/// GPU time per kernel, measured with events around every launch on the main stream while `KERNEL_TIMING` is set.
+pub static KERNEL_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// A label for the next timed launch (a matrix's shape), set by the caller.
+    pub static TAG: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Dynamic shared memory for the next launch on this thread.
+    static SHARED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+static TIMED: std::sync::Mutex<Vec<(&'static str, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Turns the events recorded so far into (kernel, launches, total ms), largest first, and the GPU-busy total.
+pub fn kernel_times() -> Res<(Vec<(&'static str, usize, f64)>, f64)> {
+    // SAFETY: no arguments.
+    check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")?;
+    let mut by: std::collections::HashMap<&'static str, (usize, f64)> = std::collections::HashMap::new();
+    let mut busy = 0.0;
+    for (name, a, b) in TIMED.lock().unwrap().drain(..) {
+        let mut ms = 0f32;
+        // SAFETY: both events were recorded and have completed (the context was synchronised).
+        unsafe {
+            cuEventElapsedTime(&mut ms, a as Handle, b as Handle);
+            cuEventDestroy_v2(a as Handle);
+            cuEventDestroy_v2(b as Handle);
+        }
+        let e = by.entry(name).or_default();
+        e.0 += 1;
+        e.1 += ms as f64;
+        busy += ms as f64;
+    }
+    let mut v: Vec<_> = by.into_iter().map(|(n, (c, t))| (n, c, t)).collect();
+    v.sort_by(|a, b| b.2.total_cmp(&a.2));
+    Ok((v, busy))
+}
 
 /// One kernel argument, passed by value.
 #[derive(Clone, Copy)]
@@ -346,6 +388,13 @@ pub enum Arg {
     I32(i32),
     Size(usize),
     F32(f32),
+}
+
+/// Two CPU-side timers for the expert handoff: waiting for the router's scores, and choosing + launching the experts.
+pub static TIMES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+pub fn add_time(i: usize, ns: u64) {
+    TIMES[i].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Launches made, and the CPU time spent in them (nanoseconds).
@@ -362,9 +411,34 @@ impl Kernel {
         self.launch_on(&Stream::main(), x, y, threads, args)
     }
 
+    /// With `shared` bytes of dynamic shared memory.
+    pub fn launch_shared(&self, blocks: u32, threads: u32, shared: u32, args: &[Arg]) -> Res<()> {
+        SHARED.with(|s| s.set(shared));
+        self.launch_on(&Stream::main(), blocks, 1, threads, args)
+    }
+
     pub fn launch_on(&self, stream: &Stream, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         let started = std::time::Instant::now();
+        let timed = stream.0.is_null() && KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed);
+        let events = if timed {
+            let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: out-parameters; flags 0 keep timing.
+            unsafe {
+                cuEventCreate(&mut a, 0);
+                cuEventCreate(&mut b, 0);
+                cuEventRecord(a, stream.0);
+            }
+            Some((a, b))
+        } else {
+            None
+        };
         let r = self.launch_inner(stream.0, x, y, threads, args);
+        if let Some((a, b)) = events {
+            // SAFETY: a valid event on the stream just used.
+            unsafe { cuEventRecord(b, stream.0) };
+            let name = TAG.with(|t| t.take()).unwrap_or(self.1);
+            TIMED.lock().unwrap().push((name, a as usize, b as usize));
+        }
         LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LAUNCH_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         r
@@ -389,7 +463,7 @@ impl Kernel {
         // SAFETY: params holds one pointer per kernel parameter, all alive for the call.
         check(
             unsafe {
-                cuLaunchKernel(self.0, blocks, y, 1, threads, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut())
+                cuLaunchKernel(self.0, blocks, y, 1, threads, 1, 1, SHARED.with(|s| s.replace(0)), stream, params.as_mut_ptr(), std::ptr::null_mut())
             },
             "cuLaunchKernel",
         )

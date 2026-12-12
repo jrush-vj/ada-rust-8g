@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 33 to 41 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 240 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 256 tok/s | |
+| Decode | 40 to 49 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 239 to 253 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 262 to 269 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -134,6 +134,28 @@ would be similar); 3-byte expert words for the 2-bit types (about 10% more slots
 Exactness: the matrix-product attention adds in a different order from the one-token path. Each attention slice
 matches the old kernels within 1e-5, but on some long prompts that rounding tips a near-tie in expert choice and
 `check-prefill` then reports up to 0.2. `ADA_OLD_ATTN=1` restores the exact-match kernels.
+
+## Round of 2026-12-12 (evening): decode kernels
+
+Measured with `ADA_KPROF=1`, which times every kernel with CUDA events and labels matrix products by format and shape.
+
+| Change | Effect |
+|---|---|
+| Next-layer router pass only when fetching ahead | 40 fewer matrix products per token |
+| Mixers fused into two kernels; the down product split by stream (4 x 33 blocks) | 5 kernels to 2 per mixer; down 25 to 18 us |
+| Dynamic shared memory sized to the matrix, 384 blocks | recurrent-layer input 2.11 to 1.43 ms; output matrix 2.30 to 2.09 ms |
+| Router scores copied back on a side stream while the GPU computes the shared expert; shared expert fused | GPU busy while the CPU picks experts |
+| BF16 matrices kept at 16 bits | 186 more expert slots, about 2% |
+
+Result: decode 39 to 47.7 tok/s (story), 36 to 44.6 (code).
+
+Where it stands: the large matrices now run at 200 to 214 GB/s, close to the 216 GB/s measured limit. The CPU spends
+0.56 ms per token choosing experts and otherwise waits for the GPU. One pass costs about 21 ms.
+
+Vibed's own log shows about 186 passes for 256 tokens (70 drafts accepted), about 22.8 ms per pass: the same as ada.
+Its lead comes from MTP drafting, so MTP is the step that can close the gap. It needs the MTP layer (its experts are
+Q4_K, which the expert kernels do not read yet), a cheap pass over 2 to 4 tokens, and rolling back the recurrent
+state when a draft is rejected.
 
 ## A GPU crash worth knowing about
 

@@ -6,7 +6,7 @@
 // offset) per `bs` of them: w = scale * q + offset. out[r] = dot(W[r], x).
 extern "C" __global__ void mv_q(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
                                 const float * __restrict__ x, float * __restrict__ out, int cols, int rows, int bs) {
-    __shared__ __align__(16) float xs[12288];
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
     share(xs, x, cols);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3;
@@ -308,7 +308,7 @@ static __device__ void mv_nib_impl(const unsigned * __restrict__ q, const unsign
 
 extern "C" __global__ void mv_nib(const unsigned * q, const unsigned char * hi, const float * scales, const float * offsets,
                                   const float * x, float * out, int cols, int rows, int iq4) {
-    __shared__ __align__(16) float xs[8192];   // the 4-bit matrices have at most 4096 columns
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
     __shared__ float levels[16];
     if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
     share(xs, x, cols);
@@ -433,7 +433,7 @@ static __device__ __forceinline__ void six_values(unsigned w, unsigned h, float 
 
 extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
                                   const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
-    __shared__ __align__(16) float xs[8192];
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
     share(xs, x, cols);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
@@ -554,4 +554,175 @@ extern "C" __global__ void combine_moe(float * __restrict__ res, const float * _
         res[i] += v * 2.0f / (1.0f + expf(-inject[i / 2048]));
         if (i < 2048) block[i] = v;
     }
+}
+
+// ---------------------------------------------------------------------------------------- fused hyper-connection mixer
+
+// Mixer, first half. The down matrix (260 x 8192, 8-bit, a scale per 32) is split by stream: block (g, s) normalises
+// stream s of the residual (RMS over its 2048 values, times w) and multiplies rows 8g .. 8g+7 by that quarter of the
+// columns, one warp per row. lo_part[s * 260 + r] gets the partial sums; mix_up adds the 4 quarters. Blocks (0, s) keep
+// the normalised stream in xn_out.
+extern "C" __global__ void mix_down(const float * __restrict__ res, const float * __restrict__ w, const int * __restrict__ q,
+                                    const float * __restrict__ scales, float * __restrict__ xn_out, float * __restrict__ lo_part,
+                                    int rows, float eps) {
+    __shared__ __align__(16) float xm[2048];
+    __shared__ float sums[8];
+    const int s = blockIdx.x % 4, group = blockIdx.x / 4, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    float part = 0.0f;
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        const float v = res[s * 2048 + i];
+        xm[i] = v;
+        part += v * v;
+    }
+    part = warp_sum(part);
+    if (lane == 0) sums[warp] = part;
+    __syncthreads();
+    float t = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) t += sums[i];
+    const float k = rsqrtf(t / 2048.0f + eps);
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        const float v = xm[i] * k * w[s * 2048 + i];
+        xm[i] = v;
+        if (group == 0) xn_out[s * 2048 + i] = v;
+    }
+    __syncthreads();
+    const int r = group * (blockDim.x / 32) + warp;
+    if (r >= rows) return;
+    const int * row = q + (size_t) r * 2048 + s * 512;
+    const float * sc = scales + (size_t) r * 256 + s * 64;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = lane; i < 512; i += 32) {
+        const int a = row[i];
+        const float4 b = ((const float4 *) xm)[i];
+        sum += sc[i >> 3] * ((float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y + (float) (int8_t) (a >> 16) * b.z + (float) (a >> 24) * b.w);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) lo_part[s * rows + r] = sum;
+}
+
+// Mixer, second half: silu(lo / 4) for the first 256 down outputs (the last 4, / 4, are the streams' scatter weights), the
+// 8-bit up matrix (8192 x 256), and the streams' mean of xn * sigmoid(gate). One warp per column j of the 2048: it computes
+// rows j, 2048 + j, 4096 + j and 6144 + j, so the mean needs no second pass.
+extern "C" __global__ void mix_up(const float * __restrict__ lo, const int * __restrict__ q, const float * __restrict__ scales,
+                                  const float * __restrict__ xn, float * __restrict__ mixed, float * __restrict__ inject) {
+    __shared__ __align__(16) float ls[256];
+    // lo arrives as 4 partial sums of 260 (one per stream's quarter of the columns).
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const float v = (lo[i] + lo[260 + i] + lo[520 + i] + lo[780 + i]) * 0.25f;
+        ls[i] = v / (1.0f + expf(-v));
+    }
+    if (blockIdx.x == 0 && threadIdx.x < 4) {
+        const int i = 256 + threadIdx.x;
+        inject[threadIdx.x] = (lo[i] + lo[260 + i] + lo[520 + i] + lo[780 + i]) * 0.25f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; j < 2048; j += step) {
+        float g[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const size_t r = (size_t) s * 2048 + j;
+            const int * row = q + r * 64;
+            const float * sc = scales + r * 8;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = lane; i < 64; i += 32) {
+                const int a = row[i];
+                const float4 b = ((const float4 *) ls)[i];
+                sum += sc[i >> 3] * ((float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y + (float) (int8_t) (a >> 16) * b.z + (float) (a >> 24) * b.w);
+            }
+            g[s] = warp_sum(sum);
+        }
+        if (lane == 0) {
+            float m = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) m += xn[s * 2048 + j] / (1.0f + expf(-g[s]));
+            mixed[j] = m * 0.25f;
+        }
+    }
+}
+
+// The shared expert's input half: h = silu(gate . x) * (up . x) for its 512 rows (8-bit, a scale per 32), and the gate
+// weight pick . x (f32). One warp per row; the last warp task is the pick.
+extern "C" __global__ void shared_in(const float * __restrict__ x, const int * __restrict__ gq, const float * __restrict__ gs,
+                                     const int * __restrict__ uq, const float * __restrict__ us, const float * __restrict__ pick,
+                                     float * __restrict__ h, float * __restrict__ pick_out) {
+    __shared__ __align__(16) float xp[2048];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) ((float4 *) xp)[i] = ((const float4 *) x)[i];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r <= 512; r += step) {
+        if (r == 512) {
+            float sum = 0.0f;
+            for (int i = lane; i < 512; i += 32) {
+                const float4 a = ((const float4 *) pick)[i], b = ((const float4 *) xp)[i];
+                sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) pick_out[0] = sum;
+            continue;
+        }
+        float g = 0.0f, u = 0.0f;
+        for (int i = lane; i < 512; i += 32) {
+            const float4 b = ((const float4 *) xp)[i];
+            const int a = gq[(size_t) r * 512 + i], c = uq[(size_t) r * 512 + i];
+            g += gs[(size_t) r * 64 + (i >> 3)] * ((float) (int8_t) a * b.x + (float) (int8_t) (a >> 8) * b.y + (float) (int8_t) (a >> 16) * b.z + (float) (a >> 24) * b.w);
+            u += us[(size_t) r * 64 + (i >> 3)] * ((float) (int8_t) c * b.x + (float) (int8_t) (c >> 8) * b.y + (float) (int8_t) (c >> 16) * b.z + (float) (c >> 24) * b.w);
+        }
+        g = warp_sum(g);
+        u = warp_sum(u);
+        if (lane == 0) h[r] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// ---------------------------------------------------------------------------------------- BF16 dense
+
+static __device__ __forceinline__ float bf(unsigned short v) { return __uint_as_float((unsigned) v << 16); }
+
+extern "C" __global__ void mv_bf16(const uint2 * __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
+    share(xs, x, cols);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const uint2 * row = w + (size_t) r * (cols / 4);
+        float sum = 0.0f;
+        for (int i = lane; i < cols / 4; i += 32) {
+            const uint2 a = row[i];
+            const float4 b = ((const float4 *) xs)[i];
+            sum += bf(a.x & 0xffff) * b.x + bf(a.x >> 16) * b.y + bf(a.y & 0xffff) * b.z + bf(a.y >> 16) * b.w;
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_bf16_n(const uint2 * __restrict__ w, const float * __restrict__ x, int stride, float * __restrict__ out,
+                                     int cols, int rows, int n) {
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const uint2 * row = w + (size_t) r * (cols / 4);
+        float acc[MANY] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = lane; i < cols / 4; i += 32) {
+            const uint2 a = row[i];
+            const float w0 = bf(a.x & 0xffff), w1 = bf(a.x >> 16), w2 = bf(a.y & 0xffff), w3 = bf(a.y >> 16);
+            #pragma unroll
+            for (int k = 0; k < MANY; ++k) {
+                if (k < n) {
+                    const float4 b = ((const float4 *) (x + (size_t) k * stride))[i];
+                    acc[k] += w0 * b.x + w1 * b.y + w2 * b.z + w3 * b.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MANY; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (k < n && lane == 0) out[(size_t) k * rows + r] = v;
+        }
+    }
+}
+
+extern "C" __global__ void dequant_bf16(const unsigned short * __restrict__ w, float * __restrict__ out, int n) {
+    GRID_1D(n) out[i] = bf(w[i]);
 }

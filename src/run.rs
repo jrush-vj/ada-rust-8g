@@ -82,6 +82,8 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
     feed(engine, &prompt[from..], &mut logits)?;
     stats.prompt_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
+    let timing = std::env::var_os("ADA_KPROF").is_some();
+    crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let mut pending = Vec::new();
     while stats.generated < o.max_tokens {
         let t = sampler.pick(&logits, o);
@@ -111,6 +113,15 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    if timing {
+        crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (times, busy) = crate::cuda::kernel_times()?;
+        let n = stats.generated.max(1) as f64;
+        eprintln!("decode: {:.2} ms per token, of which GPU kernels {:.2} ms", stats.seconds * 1e3 / n, busy / n);
+        for (name, count, ms) in times.iter().take(30) {
+            eprintln!("  {name:24} {:6.1} launches {:6.3} ms per token", *count as f64 / n, ms / n);
+        }
+    }
     if engine.guess_slots > 0 && std::env::var_os("ADA_GUESS").is_some() {
         eprintln!("fetched ahead: {}", engine.cache.prefetched);
         eprintln!("next-layer guess: {:.1}% of experts in the top 8, {:.1}% in the top 12", 100.0 * engine.guess_right as f64 / engine.guess_slots as f64, 100.0 * engine.guess_right12 as f64 / engine.guess_slots as f64);
@@ -124,6 +135,7 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
         let (n, ns) = (crate::cuda::LAUNCHES.load(Relaxed), crate::cuda::LAUNCH_NS.load(Relaxed));
         let tokens = (stats.prompt + stats.generated) as f64;
         eprintln!("{:.0} launches per token, {:.2} ms of CPU time in them per token", n as f64 / tokens, ns as f64 / 1e6 / tokens);
+        eprintln!("expert handoff per token: waiting for router scores {:.2} ms, choosing and launching {:.2} ms", crate::cuda::TIMES[0].load(Relaxed) as f64 / 1e6 / tokens, crate::cuda::TIMES[1].load(Relaxed) as f64 / 1e6 / tokens);
     }
     if crate::profile::on() {
         crate::profile::report(stats.prompt + stats.generated);

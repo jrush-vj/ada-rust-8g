@@ -140,7 +140,15 @@ enum Data {
     Nibbles { q: Mem, hi: Option<Mem>, scales: Mem, offsets: Option<Mem>, iq4: bool },
     /// Q6_K: low 4 bits per weight in words, the top 2 in a 16-bit half-word per 8 weights, a scale per 16.
     Six { q: Mem, hi: Mem, scales: Mem },
+    /// BF16 kept at 16 bits.
+    Half(Mem),
     Full(Mem),
+}
+
+/// Blocks per single-vector product (ADA_MV_BLOCKS).
+fn mv_blocks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ADA_MV_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(384))
 }
 
 pub struct Matrix {
@@ -185,6 +193,10 @@ impl Matrix {
             } else {
                 Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: gpu.kernel("mv_q_n")?, expand: gpu.kernel("dequant")? }
             }
+        } else if t.kind == Kind::Bf16 && cols % 4 == 0 && std::env::var_os("ADA_BF16_AS_F32").is_none() {
+            let w = Mem::new(data.len())?;
+            w.write(0, data)?;
+            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: gpu.kernel("mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")? }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
@@ -198,6 +210,7 @@ impl Matrix {
         let blocks = n.div_ceil(256) as u32;
         match &self.data {
             Data::Full(w) => return Ok(w.ptr),
+            Data::Half(w) => self.expand.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(scratch), Arg::I32(n as i32)])?,
             Data::Six { q, hi, scales } => self.expand.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(scratch), Arg::I32(n as i32)])?,
             Data::Quant { q, scales, offsets, bs } => self.expand.launch(
                 blocks,
@@ -219,6 +232,22 @@ impl Matrix {
             )?,
         }
         Ok(scratch)
+    }
+
+    /// The f32 weights of a matrix held at full precision.
+    pub fn f32(&self) -> Option<u64> {
+        match &self.data {
+            Data::Full(w) => Some(w.ptr),
+            _ => None,
+        }
+    }
+
+    /// (bytes, scales) of an 8-bit matrix with a scale per 32 weights and no offsets, for the fused kernels.
+    pub fn q8(&self) -> Option<(u64, u64)> {
+        match &self.data {
+            Data::Quant { q, scales, offsets: None, bs: 32 } => Some((q.ptr, scales.ptr)),
+            _ => None,
+        }
     }
 
     /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once.
@@ -250,18 +279,33 @@ impl Matrix {
                 ],
             ),
             Data::Six { q, hi, scales } => self.run_many.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
-            Data::Full(w) => self.run_many.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
+            Data::Half(w) | Data::Full(w) => self.run_many.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
         }
     }
 
     /// out = W x, queued.
     pub fn mul(&self, x: u64, out: u64) -> Res<()> {
-        let blocks = self.rows.div_ceil(8).min(192) as u32;
+        if crate::cuda::KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+            let kind = match &self.data {
+                Data::Quant { .. } => "q8",
+                Data::Nibbles { hi: Some(_), .. } => "q5",
+                Data::Nibbles { iq4: true, .. } => "iq4",
+                Data::Nibbles { .. } => "q4",
+                Data::Six { .. } => "q6",
+                Data::Half(_) => "bf16",
+                Data::Full(_) => "f32",
+            };
+            let tag: &'static str = Box::leak(format!("{kind} {}x{}", self.rows, self.cols).into_boxed_str());
+            crate::cuda::TAG.with(|t| t.set(Some(tag)));
+        }
+        let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
+        let shared = (self.cols * 4) as u32;
         let (cols, rows) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32));
         match &self.data {
-            Data::Quant { q, scales, offsets, bs } => self.run.launch(
+            Data::Quant { q, scales, offsets, bs } => self.run.launch_shared(
                 blocks,
                 256,
+                shared,
                 &[
                     Arg::Ptr(q.ptr),
                     Arg::Ptr(scales.ptr),
@@ -273,9 +317,10 @@ impl Matrix {
                     Arg::I32(*bs as i32),
                 ],
             ),
-            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.run.launch(
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.run.launch_shared(
                 blocks,
                 256,
+                shared,
                 &[
                     Arg::Ptr(q.ptr),
                     Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
@@ -288,8 +333,8 @@ impl Matrix {
                     Arg::I32(i32::from(*iq4)),
                 ],
             ),
-            Data::Six { q, hi, scales } => self.run.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
-            Data::Full(w) => self.run.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Six { q, hi, scales } => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Half(w) | Data::Full(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(w.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
         }
     }
 }

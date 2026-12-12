@@ -4,7 +4,7 @@
 // out[r] = dot(W[r], x), W as f32
 extern "C" __global__ void mv_f32(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ out,
                                   int cols, int rows) {
-    __shared__ __align__(16) float xs[8192];
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
     share(xs, x, cols);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
@@ -24,7 +24,7 @@ extern "C" __global__ void mv_f32(const float * __restrict__ w, const float * __
 // Each lane takes 4 consecutive weights, so a warp covers 4 blocks per step.
 extern "C" __global__ void mv_q8(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ x,
                                  float * __restrict__ out, int cols, int rows) {
-    __shared__ __align__(16) float xs[8192];
+    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
     share(xs, x, cols);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
