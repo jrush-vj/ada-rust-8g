@@ -78,26 +78,79 @@ extern "C" __global__ void l2norm_b(float * __restrict__ x, int count, float eps
     for (int i = lane; i < 128; i += 32) g[i] *= k;
 }
 
-// The delta rule over all tokens of the block: a warp keeps its state row in registers and walks the tokens.
+// The delta rule over all tokens of the block: a warp keeps DELTA_ROWS state rows in registers and walks the tokens,
+// loading the next token's inputs while it works on this one. Each row's sums are formed in the same order as the
+// one-token kernel's.
+#define DELTA_ROWS 4
 extern "C" __global__ void delta_step_b(float * __restrict__ state, const float * __restrict__ qkv, const float * __restrict__ gates,
                                         float * __restrict__ out, int count) {
     const int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (warp >= 32 * 128) return;
-    const int h = warp / 128, j = warp % 128, kh = h % 16;
-    float4 * row = (float4 *) (state + ((size_t) h * 128 + j) * 128);
-    float4 s = row[lane];
-    for (int t = 0; t < count; ++t) {
+    constexpr int R = DELTA_ROWS, PER_HEAD = 128 / R;
+    if (warp >= 32 * PER_HEAD) return;
+    const int h = warp / PER_HEAD, j0 = (warp % PER_HEAD) * R, kh = h % 16;
+    float4 s[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) s[r] = ((const float4 *) (state + ((size_t) h * 128 + j0 + r) * 128))[lane];
+    float4 qv, kv;
+    float v[R], beta, g;
+    auto load = [&](int t, float4 & q_, float4 & k_, float * v_, float & b_, float & g_) {
         const float * x = qkv + (size_t) t * 8192;
-        const float4 qv = ((const float4 *) (x + kh * 128))[lane], kv = ((const float4 *) (x + 2048 + kh * 128))[lane];
-        const float beta = gates[t * 64 + h], g = gates[t * 64 + 32 + h];
-        s.x *= g; s.y *= g; s.z *= g; s.w *= g;
-        const float sk = warp_sum(s.x * kv.x + s.y * kv.y + s.z * kv.z + s.w * kv.w);
-        const float d = (x[4096 + h * 128 + j] - sk) * beta;
-        s.x += d * kv.x; s.y += d * kv.y; s.z += d * kv.z; s.w += d * kv.w;
-        const float o = warp_sum(s.x * qv.x + s.y * qv.y + s.z * qv.z + s.w * qv.w);
-        if (lane == 0) out[(size_t) t * 4096 + h * 128 + j] = o * rsqrtf(128.0f);
+        q_ = ((const float4 *) (x + kh * 128))[lane];
+        k_ = ((const float4 *) (x + 2048 + kh * 128))[lane];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) v_[r] = x[4096 + h * 128 + j0 + r];
+        b_ = gates[t * 64 + h];
+        g_ = gates[t * 64 + 32 + h];
+    };
+    if (count > 0) load(0, qv, kv, v, beta, g);
+    for (int t = 0; t < count; ++t) {
+        float4 qn = qv, kn = kv;
+        float vn[R], bn = beta, gn = g;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) vn[r] = v[r];
+        if (t + 1 < count) load(t + 1, qn, kn, vn, bn, gn);
+        float sk[R], o[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            s[r].x *= g; s[r].y *= g; s[r].z *= g; s[r].w *= g;
+            sk[r] = s[r].x * kv.x + s[r].y * kv.y + s[r].z * kv.z + s[r].w * kv.w;
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) sk[r] += __shfl_xor_sync(0xffffffffu, sk[r], m);
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float d = (v[r] - sk[r]) * beta;
+            s[r].x += d * kv.x; s[r].y += d * kv.y; s[r].z += d * kv.z; s[r].w += d * kv.w;
+            o[r] = s[r].x * qv.x + s[r].y * qv.y + s[r].z * qv.z + s[r].w * qv.w;
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) o[r] += __shfl_xor_sync(0xffffffffu, o[r], m);
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (lane == r) out[(size_t) t * 4096 + h * 128 + j0 + r] = o[r] * rsqrtf(128.0f);
+        }
+        qv = qn; kv = kn; beta = bn; g = gn;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) v[r] = vn[r];
     }
-    row[lane] = s;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) ((float4 *) (state + ((size_t) h * 128 + j0 + r) * 128))[lane] = s[r];
+}
+
+// out[t][r] = sum over `splits` partial products P[s][t][r] (rows_p apart), for r < rows.
+extern "C" __global__ void sum_splits(const float * __restrict__ parts, int splits, int rows_p, int rows, float * __restrict__ out, int count) {
+    GRID_1D(count * rows) {
+        const int t = i / rows, r = i % rows;
+        float sum = 0.0f;
+        for (int s = 0; s < splits; ++s) sum += parts[((size_t) s * count + t) * rows_p + r];
+        out[i] = sum;
+    }
 }
 
 // As `rope`, for consecutive positions: heads [t * hpt, (t+1) * hpt) are at position pos + t.
@@ -206,4 +259,107 @@ extern "C" __global__ void conv_dil_b(const float * __restrict__ hist, const flo
         const float v = hist[i] * k.x + hist[i + 3 * width] * k.y + hist[i + 6 * width] * k.z + hist[i + 9 * width] * k.w;
         out[i] = v / (1.0f + expf(-v));
     }
+}
+
+// FP16 copies for the tensor-core matrix products of prompt processing, padded with zeros to sizes the tensor cores
+// take (multiples of 8): a rows x cols matrix into rows_p x cols_p.
+extern "C" __global__ void to_half(const float * __restrict__ x, int rows, int cols, __half * __restrict__ out, int rows_p, int cols_p) {
+    GRID_1D(rows_p * cols_p) {
+        const int r = i / cols_p, c = i % cols_p;
+        out[i] = __float2half(r < rows && c < cols ? x[(size_t) r * cols + c] : 0.0f);
+    }
+}
+
+// count rows of `cols` floats, `stride` apart, into a packed FP16 [count][cols_p]
+extern "C" __global__ void rows_to_half(const float * __restrict__ x, int stride, int cols, __half * __restrict__ out, int count, int cols_p) {
+    GRID_1D(count * cols_p) {
+        const int t = i / cols_p, c = i % cols_p;
+        out[i] = __float2half(c < cols ? x[(size_t) t * stride + c] : 0.0f);
+    }
+}
+
+// Routing of a prompt block on the GPU: one warp per token picks the 8 largest of its 256 router scores (ties to the
+// lower expert) and their softmax weights, renormalised over the eight, in the order of the CPU's `moe::route`.
+extern "C" __global__ void route_topk_b(const float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ scores, int count) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (warp >= count) return;
+    const float * l = logits + (size_t) warp * 256;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = l[lane + 32 * i];
+    float top[8];
+    int idx[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float best = -INFINITY;
+        int bi = 1 << 30;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (v[i] > best) { best = v[i]; bi = lane + 32 * i; }
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, m);
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+        }
+        top[k] = best;
+        idx[k] = bi;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (lane + 32 * i == bi) v[i] = -INFINITY;
+        }
+    }
+    if (lane == 0) {
+        float e[8], sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) { e[k] = expf(top[k] - top[0]); sum += e[k]; }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            ids[warp * 8 + k] = idx[k];
+            scores[warp * 8 + k] = e[k] / sum;
+        }
+    }
+}
+
+// Groups a block's (token, slot) pairs by expert into jobs of at most 64 pairs, as the CPU does for smaller blocks:
+// job tables (gate words, gate scales, up words, up scales, down words, down scales; jmax apart), job starts
+// (jmax + 1, empty jobs at the end) and the pairs in job order. experts: per expert, its three slot addresses.
+// One block of 1024 threads.
+extern "C" __global__ void group_b(const int * __restrict__ ids, int pairs_n, const unsigned long long * __restrict__ experts,
+                                   unsigned long long words_bytes, unsigned long long * __restrict__ tables, int jmax,
+                                   int * __restrict__ starts, int * __restrict__ pairs) {
+    __shared__ int count[256], first_pair[256], first_job[256], fill[256], jobs;
+    for (int e = threadIdx.x; e < 256; e += blockDim.x) { count[e] = 0; fill[e] = 0; }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs_n; p += blockDim.x) atomicAdd(&count[ids[p]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int pp = 0, jj = 0;
+        for (int e = 0; e < 256; ++e) {
+            first_pair[e] = pp;
+            first_job[e] = jj;
+            pp += count[e];
+            jj += (count[e] + 63) / 64;
+        }
+        jobs = jj;
+    }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs_n; p += blockDim.x) {
+        const int e = ids[p];
+        pairs[first_pair[e] + atomicAdd(&fill[e], 1)] = p;
+    }
+    for (int e = threadIdx.x; e < 256; e += blockDim.x) {
+        const int chunks = (count[e] + 63) / 64;
+        for (int q = 0; q < chunks; ++q) {
+            const int job = first_job[e] + q;
+            starts[job] = first_pair[e] + 64 * q;
+            #pragma unroll
+            for (int m = 0; m < 3; ++m) {
+                tables[(2 * m) * jmax + job] = experts[e * 3 + m];
+                tables[(2 * m + 1) * jmax + job] = experts[e * 3 + m] + words_bytes;
+            }
+        }
+    }
+    for (int job = jobs + threadIdx.x; job <= jmax; job += blockDim.x) starts[job] = pairs_n;
 }

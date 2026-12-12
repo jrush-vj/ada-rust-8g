@@ -391,6 +391,37 @@ pub fn kernel_times() -> Res<(Vec<(&'static str, usize, f64)>, f64)> {
     Ok((v, busy))
 }
 
+/// Times `work` (launched on the main stream, e.g. a cuBLAS call) under `name` while `KERNEL_TIMING` is set.
+pub fn timed<R>(name: &str, work: impl FnOnce() -> R) -> R {
+    if !KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        return work();
+    }
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let name: &'static str = {
+        let mut names = NAMES.lock().unwrap();
+        match names.iter().find(|n| **n == name) {
+            Some(n) => n,
+            None => {
+                let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+                names.push(n);
+                n
+            }
+        }
+    };
+    let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: out-parameters; events on the default stream.
+    unsafe {
+        cuEventCreate(&mut a, 0);
+        cuEventCreate(&mut b, 0);
+        cuEventRecord(a, std::ptr::null_mut());
+    }
+    let r = work();
+    // SAFETY: a valid event.
+    unsafe { cuEventRecord(b, std::ptr::null_mut()) };
+    TIMED.lock().unwrap().push((name, a as usize, b as usize));
+    r
+}
+
 /// One kernel argument, passed by value.
 #[derive(Clone, Copy)]
 pub enum Arg {

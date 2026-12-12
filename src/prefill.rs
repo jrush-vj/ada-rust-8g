@@ -2,7 +2,7 @@
 //! block rather than once per token. Leaves the same state behind as feeding the tokens one at a time.
 
 use crate::cache::WORDS_BYTES;
-use crate::cuda::{Arg, Mem, Res};
+use crate::cuda::{Arg, Event, Mem, Pinned, Res, Stream};
 use crate::engine::{Engine, Layer, Mix, Mixer, D, EPS, HC, LAYERS, ROPE_BASE, WIDE};
 use crate::blas::Operand;
 use crate::quant;
@@ -17,6 +17,12 @@ fn tensor_cores() -> bool {
     *ON.get_or_init(|| std::env::var("ADA_TC").map_or(true, |v| v != "0"))
 }
 
+/// Dense matrices of a prompt on the tensor cores too (FP16), unless ADA_TC=0 or ADA_DENSE32=1.
+fn half_dense() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tensor_cores() && std::env::var_os("ADA_DENSE32").is_none())
+}
+
 pub fn block_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(2048, |v: usize| v.clamp(4, 4096)))
@@ -26,6 +32,9 @@ pub fn block_size() -> usize {
 pub struct Batch {
     /// A decoded copy of the matrix being multiplied.
     weights: Mem,
+    /// The same and the inputs in FP16, for the tensor cores.
+    weights_half: Mem,
+    inputs_half: Mem,
     res: Mem,
     xn: Mem,
     lo: Mem,
@@ -51,6 +60,7 @@ pub struct Batch {
     pick: Mem,
     scores: Mem,
     tables: Mem,
+    jobs: Mem,
     /// Each token's 8 expert outputs before they are added up.
     parts: Mem,
 }
@@ -82,6 +92,8 @@ impl Batch {
         let block = block_size();
         Ok(Batch {
             weights: alloc(2048 * 12288 * 4)?,
+            weights_half: alloc(2048 * 12288 * 2)?,
+            inputs_half: alloc(block * 8192 * 2)?,
             res: alloc(block * (WIDE) * 4)?,
             xn: alloc(block * (WIDE) * 4)?,
             lo: alloc(block * (260) * 4)?,
@@ -110,9 +122,56 @@ impl Batch {
             scores: alloc(block * (8) * 4)?,
             // job tables (at most 256 jobs), starts, and a pair per token and slot
             tables: alloc(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
+            // grouping on the GPU: ids, the layer's expert slots, job tables, starts and pairs (see `Jobs`)
+            jobs: alloc(Jobs::new(block).bytes)?,
             parts: alloc(block * (8 * 2048) * 4)?,
         })
     }
+}
+
+/// CPU time in the expert hand-off of prompt blocks (ns): router wait, routing, cache lookups, prefetch, tables.
+pub static CPU_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn lap(i: usize, t: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    CPU_NS[i].fetch_add((now - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    *t = now;
+}
+
+/// Where `group_b` and its inputs live inside `Batch::jobs` for a block of n tokens.
+struct Jobs {
+    jmax: usize,
+    ids: usize,
+    experts: usize,
+    tables: usize,
+    starts: usize,
+    pairs: usize,
+    bytes: usize,
+}
+
+impl Jobs {
+    fn new(n: usize) -> Jobs {
+        // every expert's last job may be partly empty: at most 256 more jobs than full ones
+        let jmax = 256 + (n * 8).div_ceil(64);
+        let ids = 0;
+        let experts = ids + (n * 8 * 4).next_multiple_of(256);
+        let tables = experts + 256 * 3 * 8;
+        let starts = tables + 6 * jmax * 8;
+        let pairs = starts + ((jmax + 1) * 4).next_multiple_of(256);
+        let bytes = pairs + n * 8 * 4;
+        Jobs { jmax, ids, experts, tables, starts, pairs, bytes }
+    }
+}
+
+/// Experts of large blocks grouped on the GPU (no wait for the router each layer), unless ADA_CPU_GROUP is set.
+fn group_on_gpu(n: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    n >= 256 && *ON.get_or_init(|| tensor_cores() && std::env::var_os("ADA_CPU_GROUP").is_none())
+}
+
+thread_local! {
+    /// Page-locked copies of each layer's expert slot table, and per layer the end of its expert kernels.
+    static GROUPING: std::cell::RefCell<Option<(Pinned, Vec<Event>)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn at(m: &Mem, floats: usize) -> u64 {
@@ -128,6 +187,29 @@ impl Engine<'_> {
         }
         assert!(w.rows * w.cols * 4 <= b.weights.bytes, "matrix larger than the scratch space");
         let weights = w.expanded(b.weights.ptr)?;
+        if half_dense() {
+            // Sizes padded to multiples of 8 (the mixers' 260), else cuBLAS leaves the tensor cores out.
+            let (rows, cols) = (w.rows.next_multiple_of(8), w.cols.next_multiple_of(8));
+            assert!(rows * cols * 2 <= b.weights_half.bytes && n * cols * 2 <= b.inputs_half.bytes, "larger than the scratch space");
+            let half = [Arg::Ptr(weights), Arg::I32(w.rows as i32), Arg::I32(w.cols as i32), Arg::Ptr(b.weights_half.ptr), Arg::I32(rows as i32), Arg::I32(cols as i32)];
+            self.each("to_half", rows * cols, &half)?;
+            let inputs = [Arg::Ptr(x), Arg::I32(stride as i32), Arg::I32(w.cols as i32), Arg::Ptr(b.inputs_half.ptr), Arg::I32(n as i32), Arg::I32(cols as i32)];
+            self.each("rows_to_half", n * cols, &inputs)?;
+            // Few output rows and a long shared dimension (the mixers' 260 x 8192) leave most of the GPU idle: split the
+            // shared dimension, then add the parts up.
+            if rows <= 512 && cols >= 4096 && cols % 2048 == 0 && n >= 64 {
+                let splits = cols / 2048;
+                assert!(splits * n * rows * 4 <= b.weights.bytes, "parts larger than the scratch space");
+                self.blas.mul_half_split(b.weights_half.ptr, rows, cols, b.inputs_half.ptr, b.weights.ptr, n, splits)?;
+                return self.each("sum_splits", n * w.rows, &[Arg::Ptr(b.weights.ptr), Arg::I32(splits as i32), Arg::I32(rows as i32), Arg::I32(w.rows as i32), Arg::Ptr(out), Arg::I32(n as i32)]);
+            }
+            if rows == w.rows {
+                return self.blas.mul_half(b.weights_half.ptr, rows, cols, b.inputs_half.ptr, out, n);
+            }
+            // the f32 scratch is free again: the padded result goes there, then loses its padding
+            self.blas.mul_half(b.weights_half.ptr, rows, cols, b.inputs_half.ptr, b.weights.ptr, n)?;
+            return self.each("copy_rows", n * w.rows, &[Arg::Ptr(b.weights.ptr), Arg::I32(rows as i32), Arg::Ptr(out), Arg::I32(w.rows as i32), Arg::I32(n as i32)]);
+        }
         self.blas.mul(weights, w.rows, w.cols, x, stride, out, n)
     }
 
@@ -164,7 +246,8 @@ impl Engine<'_> {
                     self.each("copy_f32", 8192, &[Arg::Ptr(at(&b.history, (3 + t) * 8192)), Arg::Ptr(at(history, slot * 8192)), Arg::I32(8192)])?;
                 }
                 self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
-                self.run("delta_step_b", 512, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
+                // 4096 state rows, 4 to a warp, 8 warps to a block
+                self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
                 self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
                 self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n)
@@ -227,10 +310,76 @@ impl Engine<'_> {
         }
     }
 
+    /// Routing and grouping on the GPU for a large block. The CPU only makes sure the layer's experts are in the cache,
+    /// waiting first for the previous layer's expert kernels so that no slot they read is reused under them.
+    fn experts_grouped_on_gpu(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
+        let jobs = Jobs::new(n);
+        let base = b.jobs.ptr;
+        self.run("route_topk_b", (n * 32).div_ceil(256), 256, &[Arg::Ptr(b.logits.ptr), Arg::Ptr(base + jobs.ids as u64), Arg::Ptr(b.scores.ptr), Arg::I32(n as i32)])?;
+        GROUPING.with(|g| -> Res<()> {
+            let mut g = g.borrow_mut();
+            if g.is_none() {
+                *g = Some((Pinned::new(LAYERS * 256 * 3 * 8)?, (0..LAYERS).map(|_| Event::new()).collect::<Res<Vec<_>>>()?));
+            }
+            let (host, done) = g.as_mut().expect("just made");
+            if il > 0 {
+                done[il - 1].synchronize()?;
+            }
+            self.cache.begin();
+            let l = &self.layers[il];
+            let slots = self.cache.get_all(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]])?;
+            if il + 1 < LAYERS {
+                let all: Vec<usize> = (0..256).collect();
+                let next = &self.layers[il + 1];
+                self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
+            }
+            let table: Vec<u64> = slots.iter().flatten().copied().collect();
+            let at_host = il * 256 * 3 * 8;
+            host.slice()[at_host..at_host + table.len() * 8].copy_from_slice(unsafe { std::slice::from_raw_parts(table.as_ptr().cast::<u8>(), table.len() * 8) });
+            // SAFETY: this layer's stretch of the page-locked buffer is rewritten only after this layer's kernels of the next
+            // block, which follow this copy in the same stream.
+            unsafe { crate::cuda::copy_direct(base + jobs.experts as u64, host.as_ptr().add(at_host), table.len() * 8, &Stream::main())? };
+            Ok(())
+        })?;
+        let j = jobs.jmax;
+        self.run(
+            "group_b",
+            1,
+            1024,
+            &[
+                Arg::Ptr(base + jobs.ids as u64),
+                Arg::I32((n * 8) as i32),
+                Arg::Ptr(base + jobs.experts as u64),
+                Arg::Size(WORDS_BYTES),
+                Arg::Ptr(base + jobs.tables as u64),
+                Arg::I32(j as i32),
+                Arg::Ptr(base + jobs.starts as u64),
+                Arg::Ptr(base + jobs.pairs as u64),
+            ],
+        )?;
+        self.mark("b expert fetch")?;
+        let l = &self.layers[il];
+        let table = |i: usize| Arg::Ptr(base + (jobs.tables + i * j * 8) as u64);
+        let (starts, pairs) = (Arg::Ptr(base + jobs.starts as u64), Arg::Ptr(base + jobs.pairs as u64));
+        let shared = ((2 * 64 * 72 * 2).max(64 * 64 * 4) + 2048 * 4) as u32;
+        for (m, out) in [(0usize, &b.g), (1, &b.u)] {
+            l.expert_tc[m].launch_2d_shared(j as u32, 512 / 64, 256, shared, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::Ptr(out.ptr)])?;
+        }
+        self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
+        l.expert_tc[2].launch_2d_shared(j as u32, 2048 / 64, 256, shared, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr)])?;
+        GROUPING.with(|g| g.borrow().as_ref().expect("made above").1[il].record(&Stream::main()))
+    }
+
     fn expert_block(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
         self.mm(b, &self.layers[il].router, b.mixed.ptr, D, b.logits.ptr, n)?;
+        if group_on_gpu(n) {
+            self.experts_grouped_on_gpu(b, il, n)?;
+            return self.expert_tail(b, il, n);
+        }
         let mut logits = vec![0f32; n * 256];
+        let mut clock = std::time::Instant::now();
         b.logits.read(&mut logits)?;
+        lap(0, &mut clock);
         self.mark("b router")?;
         // Tokens grouped by expert: each expert used in the block becomes one job.
         let mut job_of = [usize::MAX; 256];
@@ -244,15 +393,18 @@ impl Engine<'_> {
             scores[t * 8..][..8].copy_from_slice(&s);
             routes.push(ids);
         }
+        lap(1, &mut clock);
         let l = &self.layers[il];
         let slots = self.cache.get_block(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &routes)?;
         // A large block uses nearly every expert of every layer: bring the next layer's in on the copy engine while this
         // layer computes. The next layer's lookups then wait only for what has not landed yet (see Cache::begin).
+        lap(2, &mut clock);
         if n >= 256 && il + 1 < LAYERS && std::env::var_os("ADA_NO_LAYER_AHEAD").is_none() {
             let all: Vec<usize> = (0..256).collect();
             let next = &self.layers[il + 1];
             self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
         }
+        lap(3, &mut clock);
         for (t, (ids, slots)) in routes.iter().zip(&slots).enumerate() {
             for (k, &e) in ids.iter().enumerate() {
                 if job_of[e] == usize::MAX {
@@ -285,12 +437,13 @@ impl Engine<'_> {
         let pairs_at = starts_at + ((j + 1) * 4).next_multiple_of(16) as u64;
         b.tables.write((pairs_at - b.tables.ptr) as usize, &pairs)?;
         b.scores.write(0, &scores)?;
+        lap(4, &mut clock);
         let l = &self.layers[il];
         let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(starts_at), Arg::Ptr(pairs_at));
         if tensor_cores() {
-            // A64 x 264 + B 64 x 264 halves, C 64 x 64 floats, and the largest codebook (IQ1_M: 2048 words)
-            let shared = (2 * 64 * 264 * 2 + 64 * 64 * 4 + 2048 * 4) as u32;
+            // A 64 x 72 + B 64 x 72 halves, C 64 x 64 floats over them, and the largest codebook (IQ1_M: 2048 words)
+            let shared = ((2 * 64 * 72 * 2).max(64 * 64 * 4) + 2048 * 4) as u32;
             for (m, out) in [(0usize, &b.g), (1, &b.u)] {
                 l.expert_tc[m].launch_2d_shared(j as u32, 512 / 64, 256, shared, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::Ptr(out.ptr)])?;
             }
@@ -303,6 +456,11 @@ impl Engine<'_> {
             self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
             l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
         }
+        self.expert_tail(b, il, n)
+    }
+
+    /// The routed experts' parts added up, and the shared expert.
+    fn expert_tail(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
         self.each("sum8", n * 2048, &[Arg::Ptr(b.parts.ptr), Arg::Ptr(b.moe.ptr), Arg::I32(n as i32)])?;
         self.mark("b expert maths")?;
         let l = &self.layers[il];
@@ -352,6 +510,12 @@ impl Engine<'_> {
         }
         b.res.write(0, &wide)?;
         self.tokens.extend_from_slice(tokens);
+        // the first layer's experts start coming in while the layers before them compute
+        if group_on_gpu(n) {
+            let all: Vec<usize> = (0..256).collect();
+            let first = &self.layers[0];
+            self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
+        }
         for il in 0..LAYERS {
             if self.layers[il].ple.is_some() {
                 self.ple_block(b, il, pos, n)?;

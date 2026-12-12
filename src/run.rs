@@ -227,9 +227,11 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
         let (times, busy) = crate::cuda::kernel_times()?;
         let n = ids.len() as f64;
         println!("blocks: {:.3} ms per token, GPU kernels {:.3}", fast * 1e3 / n, busy / n);
-        for (name, count, ms) in times.iter().take(22) {
+        for (name, count, ms) in times.iter().take(30) {
             println!("  {name:24} {:8.1} launches {:6.3} ms per token", *count as f64, ms / n);
         }
+        let cpu: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.3}", c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / n)).collect();
+        println!("CPU ms per token: router wait {}, routing {}, cache lookups {}, prefetch {}, tables {}", cpu[0], cpu[1], cpu[2], cpu[3], cpu[4]);
     }
     if crate::profile::on() {
         crate::profile::report(ids.len());

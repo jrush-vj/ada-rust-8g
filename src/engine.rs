@@ -230,7 +230,10 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 45] = [
+const KERNELS: [&str; 50] = [
+    "route_topk_b", "group_b",
+    "sum_splits",
+    "to_half", "rows_to_half",
     "ple_gate_b", "conv_dil_b",
     "fetch_missing",
     "route_gpu",

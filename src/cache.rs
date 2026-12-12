@@ -339,6 +339,25 @@ impl Cache {
         Ok(out)
     }
 
+    /// Slots of all 256 experts of a layer's three tensors, for prompt blocks large enough to use nearly all of them,
+    /// loading what is missing; popularity is left alone. Per expert: gate, up and down.
+    pub fn get_all(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3]) -> Res<Vec<[u64; 3]>> {
+        let mut misses = Vec::new();
+        let mut out = Vec::with_capacity(256);
+        for first in (0..256).step_by(8) {
+            let ids: [usize; 8] = std::array::from_fn(|i| first + i);
+            let s = self.lookup(model, layer, tensors, &ids, &mut misses)?;
+            out.extend((0..8).map(|i| [s[0][i], s[1][i], s[2][i]]));
+        }
+        for m in 0..3 {
+            for e in 0..256 {
+                self.often[(layer * 3 + m) * 256 + e] -= 1;
+            }
+        }
+        self.transfer(gpu, false, misses)?;
+        Ok(out)
+    }
+
     /// Copies every expert tensor into page-locked memory (about 12 GB for this model), in parallel.
     pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
         let tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();

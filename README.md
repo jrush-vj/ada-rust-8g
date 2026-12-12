@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 42 to 52 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 434 to 534 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 532 to 569 tok/s | |
+| Decode | 46 to 51 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 627 to 857 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 847 to 1010 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -208,6 +208,22 @@ itself is accumulated drift, not a defect: fed llama.cpp's input at every layer 
 tokens), every layer agrees within 3 to 8% (17% at worst for a few tokens' expert halves), 99.1% of expert choices
 match (the rest near-ties), and the top five next tokens match in order. llama.cpp's CPU path rounds activations to
 8 bits, so neither side is exact.
+
+## Prompt processing, round 4 (2026-12-13)
+
+Measured with `ADA_KPROF=1 ada check-prefill` (CUDA events around every kernel and cuBLAS call, plus CPU timers in the
+expert hand-off) on a 2960-token prompt:
+
+| Change | Effect |
+|---|---|
+| Dense matrices on the tensor cores: weights and inputs converted to FP16, `cublasGemmEx` with FP32 sums; `ADA_DENSE32=1` for FP32 | dense products 0.63 to about 0.25 ms per token; 511 to 676 tok/s |
+| Sizes padded to multiples of 8 (the mixers' 260 rows and columns), else cuBLAS leaves the tensor cores out | 676 to 715 tok/s |
+| Expert tensor-core kernels: 64-wide pieces of the shared dimension, the output tile over the input tiles, 3 blocks per SM | expert maths 0.37 to 0.31 ms per token |
+| DeltaNet over a block: 4 state rows per warp, next token's inputs loaded during this one's sums (same order of addition, still exact) | 0.099 to 0.085 ms per token |
+| Routing and grouping of large blocks on the GPU (`route_topk_b`, `group_b`): the CPU no longer waits for the router each layer; it keeps the layer's 256 experts in the cache and fetches the next layer's, at most one layer ahead of the GPU; `ADA_CPU_GROUP=1` for the old way | about 840 to 900 tok/s |
+
+KL divergence against llama.cpp on the 812-token capture stays 0.08 to 0.15 (0.136 for the exact FP32 path), top five
+in the same order. Splitting the mixers' long 8192 dimension over more blocks did not help and was taken out of use.
 
 ## A GPU crash worth knowing about
 
