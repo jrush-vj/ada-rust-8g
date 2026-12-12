@@ -37,7 +37,7 @@ fn products(model: &Model, name: &str, x: &[f32]) -> Res<(Vec<f32>, Vec<f32>)> {
     Ok((direct, approx))
 }
 
-fn compare(x: &[f32], y: &[f32]) -> Value {
+pub(crate) fn compare(x: &[f32], y: &[f32]) -> Value {
     assert_eq!(x.len(), y.len());
     assert!(x.iter().chain(y).all(|x| x.is_finite()));
     let top = |s: &[f32]| {

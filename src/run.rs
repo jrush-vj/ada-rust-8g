@@ -520,6 +520,51 @@ fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<(
     Ok(())
 }
 
+/// Teacher-force a fixed sequence, comparing the same positions even after
+/// a greedy choice would diverge. Create a baseline only on explicit request.
+pub fn check_scores(path: &str, dir: &str, file: &str) -> Res<()> {
+    use std::io::Read;
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut e = Engine::load(&gpu, &model, context(), cache_bytes())?;
+    let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|v| v.to_bits()).collect();
+    let llama = floats(&format!("{dir}/39-result_output.bin"))?;
+    let new = std::env::var("ADA_RECORD_SCORES").as_deref() == Ok("1");
+    let mut fp = if new {
+        std::fs::File::create_new(file)?
+    } else { std::fs::File::open(file)? };
+    let mut raw = vec![0u8; e.vocab*4];
+    let mut scores = vec![0f32; e.vocab];
+    let batch = if e.mtp.is_some() { 4 } else { 1 };
+    let mut pos = 0;
+    for block in tokens.chunks(batch) {
+        if batch > 1 && block.len() > 1 {
+            e.mtp_check(block, &mut scores, None)?;
+        } else {
+            scores.resize(e.vocab, 0.);
+            e.step(block[0], Some(&mut scores))?;
+        }
+        for row in scores.chunks_exact(e.vocab) {
+            if new {
+                for (v, b) in row.iter().zip(raw.chunks_exact_mut(4)) {
+                    b.copy_from_slice(&v.to_le_bytes());
+                }
+                fp.write_all(&raw)?;
+            } else {
+                fp.read_exact(&mut raw)?;
+                let r: Vec<_> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                println!("SCORE {pos} {}", crate::head_check::compare(&r, row));
+            }
+            pos += 1;
+            if pos == tokens.len() {
+                println!("LLAMA {}", crate::head_check::compare(&llama[llama.len()-e.vocab..], row));
+            }
+        }
+    }
+    if pos != tokens.len() { return Err("incomplete score sequence".into()); }
+    Ok(())
+}
+
 /// Run two continuations with identical committed tokens and different rejected
 /// suffixes. Keep kernel shapes fixed so any change in logits is observable.
 pub fn check_replay(path: &str) -> Res<()> {
