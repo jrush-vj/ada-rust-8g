@@ -35,6 +35,66 @@ fn bytes_form(kind: Kind) -> Option<usize> {
     }
 }
 
+/// Compare each specialization to the original kernels with both raw and
+/// reconstructed Q8 inputs. Include a padded stride, all-zero block and tails.
+pub fn check_dp4a(path: &str) -> Res<()> {
+    if std::env::var("ADA_DP4A").as_deref() != Ok("1") { return Err("set ADA_DP4A=1".into()); }
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q8_0, Kind::Iq4Xs] {
+        let t = model.order.iter().map(|k| &model.tensors[k]).find(|t|
+            t.kind == kind && t.shape.len() == 2 && t.shape[0] % 256 == 0 && t.shape[0] <= 4096 && t.shape[1] >= 256
+        ).ok_or_else(|| format!("missing {kind:?} matrix"))?;
+        let mut m = Matrix::load(&gpu, &model, t)?;
+        let dp = m.integer.take().ok_or("not a DP4A matrix")?;
+        let stride = m.cols + 16;
+        let input = Mem::new(4 * stride * 4)?;
+        let output = Mem::new(4 * m.rows * 4)?;
+        let mut raw: Vec<f32> = (0..4*stride).map(|i| ((i as f32 * 0.7081).sin() * 23.).cos()).collect();
+        raw[..32].fill(0.);
+        let mut rounded = raw.clone();
+        for row in rounded.chunks_exact_mut(stride) {
+            for block in row[..m.cols].chunks_exact_mut(32) {
+                // Fixed peak makes scale exact, so a fast reciprocal cannot
+                // shift near-halfway cases across the rounding threshold.
+                if block.iter().all(|x| *x == 0.) { continue; }
+                block[0] = 127. / 128.;
+                for x in block { *x = (*x * 128.).round_ties_even().clamp(-127.,127.) / 128.; }
+            }
+        }
+        for (src, dst) in rounded.chunks_exact(stride).zip(raw.chunks_exact_mut(stride)) {
+            for (q, v) in src[..m.cols].chunks_exact(32).zip(dst[..m.cols].chunks_exact_mut(32)) {
+                v[0] = q[0];
+                for a in &mut v[1..] { *a = a.clamp(-127./128.,127./128.); }
+            }
+        }
+        for n in 1..=4 {
+            let run = |values: &[f32], integer: bool| -> Res<Vec<f32>> {
+                input.write(0, values)?;
+                if integer { m.integer_mul(&dp, input.ptr, stride, output.ptr, n)?; }
+                else { m.mul_many(input.ptr, stride, output.ptr, n)?; }
+                let mut out = vec![0.; m.rows*n];
+                output.read(&mut out)?;
+                Ok(out)
+            };
+            let result = run(&raw, true)?;
+            let err = |reference: &[f32]| {
+                let sq = |v:f32| (v as f64).powi(2);
+                (result.iter().zip(reference).map(|(&a,&b)| sq(a-b)).sum::<f64>() /
+                    reference.iter().map(|&v| sq(v)).sum::<f64>().max(1e-30)).sqrt()
+            };
+            let arithmetic = err(&run(&rounded, false)?);
+            let drift = err(&run(&raw, false)?);
+            println!("{}", serde_json::json!({"matrix":t.name,"kind":format!("{kind:?}"),"n":n,
+                "relative_error_rounded":arithmetic,"relative_error_raw":drift}));
+            if !arithmetic.is_finite() || arithmetic > 1e-4 || !drift.is_finite() {
+                return Err(format!("DP4A mismatch {kind:?} n={n}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Converts whole blocks of one row range.
 fn convert(kind: Kind, data: &[u8], q: &mut [i8], scales: &mut [f32], offsets: &mut [f32]) {
     let (values, size) = kind.block();
