@@ -144,6 +144,11 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok", "service": "ada", "model": "qwen4-ada", "max_context": engine.context})),
         ("GET", "/v1/models") => reply(&mut stream, "200 OK", &json!({"object": "list", "data": [{"id": "qwen4-ada", "object": "model"}]})),
+        // the prompt's length in tokens, as Anthropic's endpoint answers it
+        ("POST", "/v1/messages/count_tokens") => match serde_json::from_slice::<Value>(&r.body).map_err(Into::into).and_then(|v| messages(&v)).and_then(|m| chat_tokens(engine, None, tokenizer, &m)) {
+            Ok((ids, _)) => reply(&mut stream, "200 OK", &json!({"input_tokens": ids.len()})),
+            Err(e) => reply(&mut stream, "400 Bad Request", &json!({"error": {"message": e.to_string()}})),
+        },
         ("POST", "/v1/chat/completions") => chat(engine, vision, tokenizer, &mut stream, &r.body).or_else(|e| {
             // The state may be half-fed: drop it rather than continue from it.
             engine.reset()?;

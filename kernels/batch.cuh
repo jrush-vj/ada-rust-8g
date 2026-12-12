@@ -26,6 +26,56 @@ extern "C" __global__ void hc_mixed_b(const float * __restrict__ xn, const float
     }
 }
 
+// The mixers' norm for prompt blocks: each row of `group` values (one stream of one token) RMS-normed and times w,
+// written in FP16 for the down product, and the row's scale kept in rstd. One block of 256 threads per row.
+extern "C" __global__ void rms_h(const float * __restrict__ x, const float * __restrict__ w, __half * __restrict__ out,
+                                 float * __restrict__ rstd, int group, int wlen, float eps) {
+    __shared__ float partial[8];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x * 4; i < group; i += blockDim.x * 4) {
+        const float4 v = *(const float4 *) (g + i);
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    if (threadIdx.x == 0) rstd[blockIdx.x] = k;
+    const size_t base = (size_t) blockIdx.x * group;
+    for (int i = threadIdx.x * 4; i < group; i += blockDim.x * 4) {
+        const float4 v = *(const float4 *) (g + i);
+        const float4 m = *(const float4 *) (w + (base + i) % wlen);
+        uint2 o;
+        o.x = pack_half2(v.x * k * m.x, v.y * k * m.y);
+        o.y = pack_half2(v.z * k * m.z, v.w * k * m.w);
+        *(uint2 *) (out + base + i) = o;
+    }
+}
+
+// hc_mixed_b from the residual and rms_h's scales instead of the normed copy.
+extern "C" __global__ void hc_mixed_r(const float * __restrict__ res, const float * __restrict__ rstd, const float * __restrict__ w,
+                                      const float * __restrict__ gate, float * __restrict__ out, int count) {
+    GRID_1D(count * 2048) {
+        const int t = i / 2048, j = i % 2048;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int at = t * 8192 + s * 2048 + j;
+            sum += res[at] * rstd[t * 4 + s] * w[s * 2048 + j] / (1.0f + expf(-gate[at]));
+        }
+        out[i] = sum * 0.25f;
+    }
+}
+
+// A block's embeddings ([t][2048]) as the residual's 4 streams.
+extern "C" __global__ void hc_spread(const float * __restrict__ src, float * __restrict__ res, int count) {
+    GRID_1D(count * 8192) res[i] = src[(size_t) (i / 8192) * 2048 + i % 2048];
+}
+
 extern "C" __global__ void hc_combine_b(float * __restrict__ res, const float * __restrict__ block, const float * __restrict__ lo, int count) {
     GRID_1D(count * 8192) {
         const int t = i / 8192, j = i % 8192;
@@ -55,6 +105,80 @@ extern "C" __global__ void delta_gates_b(const float * __restrict__ ba, const fl
         const float softplus = z > 20.0f ? z : log1pf(expf(z));
         gates[t * 64 + 32 + h] = expf(softplus * a[h]);
     }
+}
+
+// The same delta rule with a state row held by a pair of threads (64 columns each, in registers): one shuffle per sum
+// instead of five, 8192 threads in 64 blocks of 128 (a block: 64 rows of one head). The step is bound by memory
+// latency, not arithmetic, so each block copies the inputs of the next DELTA_AHEAD tokens into shared memory
+// (cp.async) while it works on this one. Sums are in a different order from the one-token kernel's.
+#define DELTA_AHEAD 8
+__device__ __forceinline__ void cp_async16(void * smem, const void * gmem) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async4(void * smem, const void * gmem) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(a), "l"(gmem));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+
+extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restrict__ state, const float * __restrict__ qkv,
+                                                              const float * __restrict__ gates, float * __restrict__ out, int count) {
+    // per token: k (32 float4), q (32), this block's 64 values (16), beta and g
+    __shared__ __align__(16) float4 buf[DELTA_AHEAD][81];
+    const int tid = threadIdx.x, gt = blockIdx.x * blockDim.x + tid;
+    const int row = gt / 2, half = gt % 2, h = row / 128, kh = h % 16, r0 = (blockIdx.x * blockDim.x) / 2;
+    auto issue = [&](int t) {
+        if (t < count) {
+            const float * x = qkv + (size_t) t * 8192;
+            float4 * slot = buf[t % DELTA_AHEAD];
+            if (tid < 32) cp_async16(slot + tid, x + 2048 + kh * 128 + 4 * tid);
+            else if (tid < 64) cp_async16(slot + tid, x + kh * 128 + 4 * (tid - 32));
+            else if (tid < 80) cp_async16(slot + tid, x + 4096 + r0 + 4 * (tid - 64));
+            else if (tid == 80) cp_async4(&slot[80].x, gates + t * 64 + h);
+            else if (tid == 81) cp_async4(&slot[80].y, gates + t * 64 + 32 + h);
+        }
+        cp_commit();
+    };
+    float4 s[16];
+    float * srow = state + (size_t) row * 128 + half * 64;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) s[i] = ((const float4 *) srow)[i];
+    const float inv = rsqrtf(128.0f);
+    #pragma unroll
+    for (int t = 0; t < DELTA_AHEAD - 1; ++t) issue(t);
+    for (int t = 0; t < count; ++t) {
+        cp_wait<DELTA_AHEAD - 2>();
+        __syncthreads();
+        issue(t + DELTA_AHEAD - 1);
+        const float4 * slot = buf[t % DELTA_AHEAD];
+        const float4 * k4 = slot + half * 16, * q4 = slot + 32 + half * 16;
+        const float v = ((const float *) (slot + 64))[row - r0], beta = slot[80].x, g = slot[80].y;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 k = k4[i];
+            a0 = fmaf(s[i].x, k.x, a0); a1 = fmaf(s[i].y, k.y, a1); a2 = fmaf(s[i].z, k.z, a2); a3 = fmaf(s[i].w, k.w, a3);
+        }
+        float sk = (a0 + a1) + (a2 + a3);
+        sk += __shfl_xor_sync(0xffffffffu, sk, 1);
+        const float d = (v - g * sk) * beta;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 k = k4[i], q = q4[i];
+            s[i].x = fmaf(s[i].x, g, d * k.x); s[i].y = fmaf(s[i].y, g, d * k.y);
+            s[i].z = fmaf(s[i].z, g, d * k.z); s[i].w = fmaf(s[i].w, g, d * k.w);
+            o0 = fmaf(s[i].x, q.x, o0); o1 = fmaf(s[i].y, q.y, o1); o2 = fmaf(s[i].z, q.z, o2); o3 = fmaf(s[i].w, q.w, o3);
+        }
+        float o = (o0 + o1) + (o2 + o3);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        if (half == 0) out[(size_t) t * 4096 + row] = o * inv;
+    }
+    cp_wait<0>();
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) ((float4 *) srow)[i] = s[i];
 }
 
 // hist holds 3 earlier inputs followed by this block's: out[t] uses hist[t .. t+3].

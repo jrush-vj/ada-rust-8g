@@ -96,6 +96,22 @@ impl Blas {
 }
 
 impl Blas {
+    /// As `mul_half` with FP16 sums and an FP16 result (twice the tensor-core rate on GeForce cards), into `out`.
+    pub fn mul_half16(&self, w: Ptr, rows: usize, cols: usize, x: Ptr, out: Ptr, count: usize) -> Res<()> {
+        let (one, zero) = (0x3C00u16, 0u16);
+        // SAFETY: as mul_half; alpha and beta are host halves (compute type 16F).
+        let e = crate::cuda::timed(&format!("hgemm16 {rows}x{cols}"), || unsafe {
+            cublasGemmEx(
+                self.1, 1, 0, rows as c_int, count as c_int, cols as c_int, (&one as *const u16).cast(), w, 2, cols as c_int,
+                x, 2, cols as c_int, (&zero as *const u16).cast(), out, 2, rows as c_int, 64, 99,
+            )
+        });
+        if e != 0 {
+            return Err(format!("cublasGemmEx (16F) failed ({e})").into());
+        }
+        Ok(())
+    }
+
     /// As `mul_half` with the shared dimension cut into `splits` equal parts: part s of the result goes to
     /// out + s * count * rows floats.
     pub fn mul_half_split(&self, w: Ptr, rows: usize, cols: usize, x: Ptr, out: Ptr, count: usize, splits: usize) -> Res<()> {

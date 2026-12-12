@@ -161,12 +161,15 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     let mut sampler = Sampler::new();
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
+    // ADA_KPROF_PROMPT=1: kernel times of the prompt, per token
+    let prompt_timing = std::env::var_os("ADA_KPROF_PROMPT").is_some();
+    crate::cuda::KERNEL_TIMING.store(prompt_timing, std::sync::atomic::Ordering::Relaxed);
     // The start of the first user turn: the state there (the system prompts) is saved for the next conversation. Only
     // worth it for a real system prompt (b >= 64 below): the template's own effort line is about 10 tokens.
     let user = tokenizer.encode("<|im_start|>user")?;
     let boundary = if engine.images.is_empty() { prompt.windows(user.len()).position(|w| w == &user[..]) } else { None };
     match boundary {
-        Some(b) if snapshots && b > from && b >= 64 && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
+        Some(b) if snapshots && b > from && b >= 64 && b <= engine.window && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
             feed(engine, &prompt[from..b], &mut logits)?;
             engine.saved = Some(engine.snapshot()?);
             feed(engine, &prompt[b..], &mut logits)?;
@@ -174,6 +177,17 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         _ => feed(engine, &prompt[from..], &mut logits)?,
     }
     stats.prompt_seconds = start.elapsed().as_secs_f64();
+    if prompt_timing {
+        crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (times, busy) = crate::cuda::kernel_times()?;
+        let n = stats.prompt.max(1) as f64;
+        eprintln!("prompt: {:.1} us per token, of which GPU kernels {:.1} us", stats.prompt_seconds * 1e6 / n, busy * 1e3 / n);
+        let laps: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.1}", c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / n)).collect();
+        eprintln!("  CPU per token (us): wait for the last layer, cache lookups, prefetch, tables: {}", laps.join(" / "));
+        for (name, count, ms) in times.iter().take(30) {
+            eprintln!("  {name:24} {:8.0} launches {:7.2} us per token", *count as f64, ms * 1e3 / n);
+        }
+    }
     let start = Instant::now();
     let timing = std::env::var_os("ADA_KPROF").is_some();
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
@@ -308,7 +322,15 @@ fn step_below() -> usize {
 /// Feeds a prompt, in blocks where there is enough of it, and leaves the scores after its last token in `logits`.
 fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     engine.prompt_end = engine.tokens.len() + prompt.len();
-    let mut blocks = prompt.chunks(crate::prefill::block_size()).peekable();
+    engine.feeding = [&engine.tokens[..], prompt].concat();
+    engine.feed_block = engine.prompt_block(engine.prompt_end);
+    let done = feed_blocks(engine, prompt, logits);
+    engine.feeding.clear();
+    done
+}
+
+fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
+    let mut blocks = prompt.chunks(engine.feed_block).peekable();
     while let Some(block) = blocks.next() {
         let last = blocks.peek().is_none();
         // A handful of tokens are quicker one at a time: a block fetches nearly every expert of every layer. Pictures

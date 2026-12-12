@@ -138,7 +138,7 @@ impl Cache {
         self.give_back();
         self.release_spares();
         let k = bytes.div_ceil(SLOT);
-        if k * 2 > self.slots {
+        if k > self.lendable_slots() {
             return Err("the expert cache is too small to lend the prompt buffers".into());
         }
         for s in self.slots - k..self.slots {
@@ -148,6 +148,45 @@ impl Cache {
         }
         self.lent = k;
         Ok(self.mem.ptr + ((self.slots - k) * SLOT) as u64)
+    }
+
+    /// The matrices cached now, outside lent slots (to bring them back with `refill` after a long prompt).
+    pub fn holding(&self) -> Vec<(u32, u32, u32)> {
+        self.owner[..self.slots - self.lent].iter().flatten().copied().collect()
+    }
+
+    /// Brings back those of `keys` that are no longer cached, into empty slots first and then the least recently used
+    /// ones that hold none of them. Waits for the copies.
+    pub fn refill<'m>(&mut self, gpu: &Gpu, model: &'m Model, keys: &[(u32, u32, u32)], tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
+        let want: std::collections::HashSet<_> = keys.iter().copied().collect();
+        let mut victims: Vec<usize> = (0..self.slots - self.lent).filter(|&s| self.owner[s].is_none_or(|o| !want.contains(&o))).collect();
+        victims.sort_by_key(|&s| (self.owner[s].is_some(), self.used[s]));
+        let lost: Vec<(u32, u32, u32)> = keys.iter().filter(|k| !self.held.contains_key(k)).copied().collect();
+        let mut misses = Vec::new();
+        for (key, slot) in lost.into_iter().zip(victims) {
+            self.detach(slot);
+            self.attach(key, slot);
+            self.used[slot] = self.clock;
+            let (layer, m, e) = (key.0 as usize, key.1 as usize, key.2 as usize);
+            let t = tensor(layer, m);
+            let (p, n) = self.raw(model, t, layer, m, e);
+            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+        }
+        let n = misses.len();
+        self.transfer(gpu, MAIN, misses)?;
+        gpu.sync()?;
+        Ok(n)
+    }
+
+    /// Slots that may be lent: all but what two layers' experts need to stream through (2048), or half the cache if
+    /// it is small.
+    fn lendable_slots(&self) -> usize {
+        self.slots - 2048.min(self.slots / 2)
+    }
+
+    /// Bytes `lend` would give.
+    pub fn lendable(&self) -> usize {
+        self.lendable_slots() * SLOT
     }
 
     pub fn give_back(&mut self) {

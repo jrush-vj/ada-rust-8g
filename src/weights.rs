@@ -163,6 +163,8 @@ pub struct Matrix {
     /// The same for 1 to 4 inputs at once (index n - 1).
     run_many: [Kernel; 4],
     expand: Kernel,
+    /// The same writing FP16.
+    expand_half: Kernel,
 }
 
 impl Matrix {
@@ -177,7 +179,7 @@ impl Matrix {
                 // Values were stored as v - 32; back to 0..63.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | ((((v as i32 + 32) as u32) & 15) << (4 * j)))).collect();
                 let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
-                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel("mv_six")?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")? }
+                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel("mv_six")?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")?, expand_half: gpu.kernel("dequant_six_h")? }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
                 // Eight weights to a word.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
@@ -192,19 +194,19 @@ impl Matrix {
                     rows,
                     run: gpu.kernel("mv_nib")?,
                     run_many: many(gpu, "mv_nib_n")?,
-                    expand: gpu.kernel("dequant_nib")?,
+                    expand: gpu.kernel("dequant_nib")?, expand_half: gpu.kernel("dequant_nib_h")?,
                 }
             } else {
-                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")? }
+                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")?, expand_half: gpu.kernel("dequant_h")? }
             }
         } else if t.kind == Kind::Bf16 && cols % 4 == 0 && std::env::var_os("ADA_BF16_AS_F32").is_none() {
             let w = Mem::new(data.len())?;
             w.write(0, data)?;
-            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")? }
+            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")?, expand_half: gpu.kernel("dequant_bf16_h")? }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")? }
+            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")?, expand_half: gpu.kernel("f32_to_f16")? }
         })
     }
 
@@ -236,6 +238,27 @@ impl Matrix {
             )?,
         }
         Ok(scratch)
+    }
+
+    /// The weights as FP16 into `out` (rows x cols, no padding), for the tensor cores.
+    pub fn expanded_half(&self, out: u64) -> Res<()> {
+        let n = self.rows * self.cols;
+        let (each, words) = (n.div_ceil(256) as u32, (n / 8).div_ceil(256) as u32);
+        match &self.data {
+            Data::Full(w) => self.expand_half.launch(each, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(out), Arg::I32(n as i32)]),
+            Data::Half(w) => self.expand_half.launch(each, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(out), Arg::I32(n as i32)]),
+            Data::Six { q, hi, scales } => self.expand_half.launch(words, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(out), Arg::I32(n as i32)]),
+            Data::Quant { q, scales, offsets, bs } => self.expand_half.launch(
+                each,
+                256,
+                &[Arg::Ptr(q.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(out), Arg::I32(n as i32), Arg::I32(*bs as i32)],
+            ),
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.expand_half.launch(
+                words,
+                256,
+                &[Arg::Ptr(q.ptr), Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(out), Arg::I32(n as i32), Arg::I32(i32::from(*iq4))],
+            ),
+        }
     }
 
     /// The f32 weights of a matrix held at full precision.

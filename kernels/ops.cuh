@@ -751,3 +751,47 @@ MANY_KERNELS(1)
 MANY_KERNELS(2)
 MANY_KERNELS(3)
 MANY_KERNELS(4)
+
+// ---------------------------------------------------------------------------------------- weights straight to FP16
+// The dequant kernels above, writing FP16 for the tensor cores (no f32 copy, no separate conversion).
+
+extern "C" __global__ void dequant_h(const int8_t * __restrict__ q, const float * __restrict__ s, const float * __restrict__ o,
+                                     __half * __restrict__ out, int n, int bs) {
+    GRID_1D(n) out[i] = __float2half(s[i / bs] * q[i] + (o ? o[i / bs] : 0.0f));
+}
+
+extern "C" __global__ void dequant_nib_h(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const float * __restrict__ scales,
+                                         const float * __restrict__ offsets, __half * __restrict__ out, int n, int iq4) {
+    // 8 weights (one word) per thread, written as 16 bytes
+    GRID_1D(n / 8) {
+        const unsigned w = q[i], h = hi ? hi[i] : 0u;
+        const float sc = scales[i / 4], of = offsets ? offsets[i / 4] : 0.0f;
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned nib = (w >> (4 * j)) & 15u;
+            v[j] = sc * (iq4 ? IQ4_LEVELS[nib] : small_float(nib | (((h >> j) & 1u) << 4))) + of;
+        }
+        uint4 o;
+        o.x = pack_half2(v[0], v[1]); o.y = pack_half2(v[2], v[3]); o.z = pack_half2(v[4], v[5]); o.w = pack_half2(v[6], v[7]);
+        ((uint4 *) out)[i] = o;
+    }
+}
+
+extern "C" __global__ void dequant_six_h(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                         __half * __restrict__ out, int n) {
+    GRID_1D(n / 8) {
+        const unsigned w = q[i], h = hi[i];
+        const float sc = scales[i / 2];
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = sc * (small_float(((w >> (4 * j)) & 15u) | (((h >> (2 * j)) & 3u) << 4)) - 32.0f);
+        uint4 o;
+        o.x = pack_half2(v[0], v[1]); o.y = pack_half2(v[2], v[3]); o.z = pack_half2(v[4], v[5]); o.w = pack_half2(v[6], v[7]);
+        ((uint4 *) out)[i] = o;
+    }
+}
+
+extern "C" __global__ void dequant_bf16_h(const unsigned short * __restrict__ w, __half * __restrict__ out, int n) {
+    GRID_1D(n) out[i] = __float2half(bf(w[i]));
+}
