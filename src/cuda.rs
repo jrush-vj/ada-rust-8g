@@ -437,6 +437,13 @@ impl Kernel {
         self.launch_on(&Stream::main(), blocks, 1, threads, args)
     }
 
+    /// A 2-D grid with `shared` bytes of dynamic shared memory.
+    pub fn launch_2d_shared(&self, x: u32, y: u32, threads: u32, shared: u32, args: &[Arg]) -> Res<()> {
+        self.allow_shared(shared)?;
+        SHARED.with(|s| s.set(shared));
+        self.launch_on(&Stream::main(), x, y, threads, args)
+    }
+
     pub fn launch_on(&self, stream: &Stream, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         let started = std::time::Instant::now();
         let timed = stream.0.is_null() && KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed);

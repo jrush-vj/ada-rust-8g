@@ -258,3 +258,101 @@ extern "C" __global__ void fetch_missing(uint64_t * xt, const uint64_t * __restr
     for (uint64_t i = from + threadIdx.x; i < to; i += blockDim.x) dst[i] = src[i];
     if (chunk == 0 && threadIdx.x == 0) xt[m * 24 + 16 + k] = (uint64_t) dst;
 }
+
+// ------------------------------------------------------------------------------------------------ tensor-core experts
+//
+// Prompt processing, grouped by expert as `grouped` is, but each block decodes a 64-row strip of the expert's weights
+// once into shared memory as FP16 and multiplies it against up to 64 tokens on the tensor cores (FP32 accumulation).
+// Grid: x = job (an expert and up to 64 of its token pairs), y = 64-row tile. The inputs are rounded to FP16.
+
+#include <mma.h>
+
+#define TC_ROWS 64
+#define TC_TOK 64
+#define TC_LD (256 + 8)   // padded row of one 256-wide slice, against bank conflicts
+
+template <class Dec, bool DOWN>
+static __device__ void tc_grouped(const uint64_t * words, const uint64_t * scales, const int * __restrict__ starts,
+                                  const int * __restrict__ pairs, const float * __restrict__ x, float * __restrict__ out,
+                                  const float * __restrict__ score, int cols, int rows) {
+    using namespace nvcuda;
+    extern __shared__ __align__(16) unsigned char smem[];
+    __half * A = (__half *) smem;                                      // TC_ROWS x TC_LD
+    __half * B = A + TC_ROWS * TC_LD;                                  // TC_TOK x TC_LD
+    float * C = (float *) (B + TC_TOK * TC_LD);                        // TC_ROWS x TC_TOK
+    typename Dec::grid_t * grid = (typename Dec::grid_t *) (C + TC_ROWS * TC_TOK);
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+
+    const int job = blockIdx.x, r0 = blockIdx.y * TC_ROWS, warp = threadIdx.x / 32;
+    const int from = starts[job], n = min(TC_TOK, starts[job + 1] - from), nsb = cols / 256;
+    const uint32_t * w = (const uint32_t *) words[job];
+    const float * sc = (const float *) scales[job];
+
+    // 8 warps share a 64 x 64 output: warp w owns rows 16 * (w / 2), tokens 32 * (w % 2) .. +32 (two 16 x 16 tiles)
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+    const int wr = 16 * (warp / 2), wt = 32 * (warp % 2);
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        __syncthreads();
+        // weights: 64 rows x 32 words (8 weights each) of this 256-wide slice
+        for (int i = threadIdx.x; i < TC_ROWS * 32; i += blockDim.x) {
+            const int row = i / 32, lw = i % 32, r = r0 + row;
+            float v[8];
+            Dec::decode(w[((size_t) r * nsb + sb) * 32 + lw], grid, v);
+            const float s = sc[(size_t) r * nsb + sb];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) A[row * TC_LD + lw * 8 + j] = __float2half(v[j] * s);
+        }
+        // inputs: up to 64 tokens (pairs) x 256, zero past n
+        for (int i = threadIdx.x; i < TC_TOK * 64; i += blockDim.x) {
+            const int t = i / 64, q = i % 64;
+            float4 v = make_float4(0, 0, 0, 0);
+            if (t < n) {
+                const int p = pairs[from + t];
+                v = ((const float4 *) (x + (size_t) (DOWN ? p : p / 8) * cols + sb * 256))[q];
+            }
+            __half * b = B + t * TC_LD + q * 4;
+            b[0] = __float2half(v.x); b[1] = __float2half(v.y); b[2] = __float2half(v.z); b[3] = __float2half(v.w);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 256; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::load_matrix_sync(a, A + wr * TC_LD + k, TC_LD);
+            #pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, B + (wt + 16 * f) * TC_LD + k, TC_LD);
+                wmma::mma_sync(acc[f], a, b, acc[f]);
+            }
+        }
+    }
+    // C[row][token], then out[pair * rows + r]
+    wmma::store_matrix_sync(C + wr * TC_TOK + wt, acc[0], TC_TOK, wmma::mem_row_major);
+    wmma::store_matrix_sync(C + wr * TC_TOK + wt + 16, acc[1], TC_TOK, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = threadIdx.x; i < TC_ROWS * n; i += blockDim.x) {
+        const int t = i / TC_ROWS, row = i % TC_ROWS, p = pairs[from + t];
+        const float v = C[row * TC_TOK + t];
+        out[(size_t) p * rows + r0 + row] = DOWN ? v * score[p] : v;
+    }
+}
+
+#define TC_KERNELS(name, Dec)                                                                                      \
+    extern "C" __global__ void tc_in_##name(const uint64_t * w, const uint64_t * sc, const int * starts, const int * pairs, \
+                                            const float * x, float * out) {                                         \
+        tc_grouped<Dec, false>(w, sc, starts, pairs, x, out, nullptr, 2048, 512);                                  \
+    }                                                                                                              \
+    extern "C" __global__ void tc_down_##name(const uint64_t * w, const uint64_t * sc, const int * starts, const int * pairs, \
+                                              const float * h, float * out, const float * score) {                 \
+        tc_grouped<Dec, true>(w, sc, starts, pairs, h, out, score, 512, 2048);                                     \
+    }
+
+TC_KERNELS(iq3_s, Iq3<false>)
+TC_KERNELS(iq3_xxs, Iq3<true>)
+TC_KERNELS(iq2_xxs, Iq2<0>)
+TC_KERNELS(iq2_xs, Iq2<1>)
+TC_KERNELS(iq2_s, Iq2<2>)
+TC_KERNELS(iq1_m, Iq1m)

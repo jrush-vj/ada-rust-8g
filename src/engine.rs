@@ -60,6 +60,8 @@ pub(crate) struct Layer {
     /// one 256-weight block of each (gate/up, down).
     pub expert_mixed: Option<(Kernel, Kernel, usize, usize)>,
     pub expert_grouped: [Kernel; 3],
+    /// The same on the tensor cores (gate, up, down).
+    pub expert_tc: [Kernel; 3],
 }
 
 /// Working vectors of the token in flight.
@@ -319,6 +321,11 @@ impl<'g> Engine<'g> {
                     None
                 },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
+                expert_tc: [
+                    gpu.kernel(&format!("tc_in_{}", suffix(experts[0].kind)?))?,
+                    gpu.kernel(&format!("tc_in_{}", suffix(experts[1].kind)?))?,
+                    gpu.kernel(&format!("tc_down_{}", suffix(experts[2].kind)?))?,
+                ],
                 expert_grouped: [
                     gpu.kernel(&format!("grp_{}", suffix(experts[0].kind)?))?,
                     gpu.kernel(&format!("grp_{}", suffix(experts[1].kind)?))?,

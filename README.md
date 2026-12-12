@@ -11,8 +11,8 @@ The host is Rust; GPU kernels are CUDA.
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
 | Decode | 41 to 51 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 241 to 261 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 263 to 270 tok/s | |
+| Prompt, 1.1k tokens | 422 to 486 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 478 to 513 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -192,6 +192,21 @@ an 85% hit rate.
 So capacity matters: with 10% more slots the hit rate rises about 2 points and speed about 2.7%. Packing the 2-bit
 expert types into 3 bytes per word would add about 11% capacity (IQ3_S, 55% of the expert tensors, already uses all
 32 bits), so about 3%.
+
+## Prompt processing, round 3 (2026-12-13)
+
+| Change | Effect |
+|---|---|
+| Blocks of 2048 tokens (the cap was 1024) | expert fetch 1.14 to 0.72 ms per token |
+| Experts on the tensor cores: a block decodes a 64-row strip once into FP16 and multiplies it against up to 64 tokens (WMMA, FP32 sums); `ADA_TC=0` for the FP32 path | expert maths 2.16 to 0.69 ms per token; 243 to 385 tok/s |
+| The next layer's experts fetched on the copy engine while this layer computes (blocks of 256 tokens or more) | 385 to 464 tok/s |
+
+Accuracy, against llama.cpp on an 812-token prompt (`ada check-llama`, capture from `tools/refdump.cpp`): the KL
+divergence of the next-token distribution is 0.136 for ada's exact FP32 path and 0.148 with tensor cores. The 0.136
+itself is accumulated drift, not a defect: fed llama.cpp's input at every layer (`ada verify-model` on the same 812
+tokens), every layer agrees within 3 to 8% (17% at worst for a few tokens' expert halves), 99.1% of expert choices
+match (the rest near-ties), and the top five next tokens match in order. llama.cpp's CPU path rounds activations to
+8 bits, so neither side is exact.
 
 ## A GPU crash worth knowing about
 

@@ -319,6 +319,45 @@ pub fn mv_bench(path: &str) -> Res<()> {
     Ok(())
 }
 
+/// The next-token distribution after a captured prompt, against llama.cpp's (tools/refdump.cpp): KL divergence and the
+/// top choices, for the prompt fed one token at a time and in blocks.
+pub fn check_llama(path: &str, dir: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|f| f.to_bits()).collect();
+    let theirs = floats(&format!("{dir}/39-result_output.bin"))?;
+    let theirs = &theirs[theirs.len() - engine.vocab..];
+    let soft = |l: &[f32]| -> Vec<f64> {
+        let top = l.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let e: Vec<f64> = l.iter().map(|&v| (v as f64 - top).exp()).collect();
+        let s: f64 = e.iter().sum();
+        e.into_iter().map(|v| v / s).collect()
+    };
+    let top = |l: &[f32]| {
+        let mut i: Vec<usize> = (0..l.len()).collect();
+        i.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        i.truncate(5);
+        i
+    };
+    let p = soft(theirs);
+    let mut logits = vec![0f32; engine.vocab];
+    for way in ["one token at a time", "in blocks"] {
+        engine.reset()?;
+        if way == "in blocks" {
+            feed(&mut engine, &tokens, &mut logits)?;
+        } else {
+            for (i, &t) in tokens.iter().enumerate() {
+                engine.step(t, (i + 1 == tokens.len()).then_some(&mut logits[..]))?;
+            }
+        }
+        let q = soft(&logits);
+        let kl: f64 = p.iter().zip(&q).filter(|(a, _)| **a > 0.0).map(|(a, b)| a * (a / b.max(1e-30)).ln()).sum();
+        println!("{} tokens {way}: KL(llama.cpp || ada) {kl:.4}; top five {:?}, llama.cpp {:?}", tokens.len(), top(&logits), top(theirs));
+    }
+    Ok(())
+}
+
 fn floats(path: &str) -> Res<Vec<f32>> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())

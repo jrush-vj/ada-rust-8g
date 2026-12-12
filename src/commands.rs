@@ -201,6 +201,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
             crate::server::serve(&mut engine, &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
         }
         "mv-bench" => run::mv_bench(need()?),
+        "check-llama" => run::check_llama(need()?, args.get(2).ok_or("give the capture directory")?),
         "pass-cost" => run::pass_cost(need()?),
         "check-prefill" => run::check_prefill(need()?, args.get(2).ok_or("give a prompt")?),
         "verify-model" => run::verify(need()?, args.get(2).ok_or("give the capture directory")?),

@@ -11,9 +11,15 @@ use crate::weights::Matrix;
 /// Tokens per block. Bigger blocks share each fetched expert among more tokens; ADA_BLOCK overrides.
 const ATTN_SLICE: usize = 128;
 
+/// Experts of a prompt on the tensor cores (FP16 inputs and weights, FP32 sums), unless ADA_TC=0.
+fn tensor_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ADA_TC").map_or(true, |v| v != "0"))
+}
+
 pub fn block_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(1024, |v: usize| v.clamp(4, 1024)))
+    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(2048, |v: usize| v.clamp(4, 4096)))
 }
 
 /// Per-token working vectors, one block's worth of each.
@@ -239,6 +245,13 @@ impl Engine<'_> {
         }
         let l = &self.layers[il];
         let slots = self.cache.get_block(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &routes)?;
+        // A large block uses nearly every expert of every layer: bring the next layer's in on the copy engine while this
+        // layer computes. The next layer's lookups then wait only for what has not landed yet (see Cache::begin).
+        if n >= 256 && il + 1 < LAYERS && std::env::var_os("ADA_NO_LAYER_AHEAD").is_none() {
+            let all: Vec<usize> = (0..256).collect();
+            let next = &self.layers[il + 1];
+            self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
+        }
         for (t, (ids, slots)) in routes.iter().zip(&slots).enumerate() {
             for (k, &e) in ids.iter().enumerate() {
                 if job_of[e] == usize::MAX {
@@ -250,7 +263,7 @@ impl Engine<'_> {
         }
         self.mark("b expert fetch")?;
         // A popular expert's tokens are split into chunks, so that no single block of the GPU gets most of the work.
-        let chunk = std::env::var("ADA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+        let chunk = std::env::var("ADA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if tensor_cores() { 64 } else { 8usize });
         let jobs: Vec<([u64; 3], Vec<i32>)> = jobs.into_iter().flat_map(|(p, list)| list.chunks(chunk).map(|c| (p, c.to_vec())).collect::<Vec<_>>()).collect();
         // Tables: words and scales of each matrix (3 x 2 x J), job starts (J + 1), then the pairs.
         let j = jobs.len();
@@ -274,11 +287,21 @@ impl Engine<'_> {
         let l = &self.layers[il];
         let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(starts_at), Arg::Ptr(pairs_at));
-        for (m, out) in [(0usize, &b.g), (1, &b.u)] {
-            l.expert_grouped[m].launch_2d(j as u32, 8, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
+        if tensor_cores() {
+            // A64 x 264 + B 64 x 264 halves, C 64 x 64 floats, and the largest codebook (IQ1_M: 2048 words)
+            let shared = (2 * 64 * 264 * 2 + 64 * 64 * 4 + 2048 * 4) as u32;
+            for (m, out) in [(0usize, &b.g), (1, &b.u)] {
+                l.expert_tc[m].launch_2d_shared(j as u32, 512 / 64, 256, shared, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::Ptr(out.ptr)])?;
+            }
+            self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
+            l.expert_tc[2].launch_2d_shared(j as u32, 2048 / 64, 256, shared, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr)])?;
+        } else {
+            for (m, out) in [(0usize, &b.g), (1, &b.u)] {
+                l.expert_grouped[m].launch_2d(j as u32, 8, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
+            }
+            self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
+            l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
         }
-        self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
-        l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
         self.each("sum8", n * 2048, &[Arg::Ptr(b.parts.ptr), Arg::Ptr(b.moe.ptr), Arg::I32(n as i32)])?;
         self.mark("b expert maths")?;
         let l = &self.layers[il];
