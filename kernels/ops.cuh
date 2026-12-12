@@ -421,3 +421,137 @@ extern "C" __global__ void mv_nib_n(const unsigned * __restrict__ q, const unsig
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------- 6-bit dense (Q6_K)
+
+// One word holds the low 4 bits of 8 weights; a 16-bit half-word their top 2 bits. w = scale * (value - 32), one scale per
+// 16 weights (two per word pair).
+static __device__ __forceinline__ void six_values(unsigned w, unsigned h, float s, float * v) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = s * (small_float(((w >> (4 * j)) & 15u) | (((h >> (2 * j)) & 3u) << 4)) - 32.0f);
+}
+
+extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                  const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
+    __shared__ __align__(16) float xs[8192];
+    share(xs, x, cols);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const size_t words = (size_t) r * (cols / 8);
+        float sum = 0.0f;
+        for (int i = lane; i < cols / 8; i += 32) {
+            float v[8];
+            six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);
+            const float4 a = ((const float4 *) xs)[2 * i], b = ((const float4 *) xs)[2 * i + 1];
+            sum += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_six_n(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                    const float * __restrict__ x, int stride, float * __restrict__ out, int cols, int rows, int n) {
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const size_t words = (size_t) r * (cols / 8);
+        float acc[MANY] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = lane; i < cols / 8; i += 32) {
+            float v[8];
+            six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);
+            #pragma unroll
+            for (int k = 0; k < MANY; ++k) {
+                if (k < n) {
+                    const float4 a = ((const float4 *) (x + (size_t) k * stride))[2 * i], b = ((const float4 *) (x + (size_t) k * stride))[2 * i + 1];
+                    acc[k] += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MANY; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (k < n && lane == 0) out[(size_t) k * rows + r] = v;
+        }
+    }
+}
+
+extern "C" __global__ void dequant_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                       float * __restrict__ out, int n) {
+    GRID_1D(n) {
+        const int word = i / 8, j = i % 8;
+        const unsigned v = ((q[word] >> (4 * j)) & 15u) | (((hi[word] >> (2 * j)) & 3u) << 4);
+        out[i] = scales[i / 16] * (small_float(v) - 32.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------------------- fused steps (one token)
+
+// DeltaNet convolution: writes this token's input into its history slot and convolves it with the 3 before (oldest first).
+extern "C" __global__ void conv4_in(const float * __restrict__ a, const float * __restrict__ b, const float * __restrict__ c,
+                                    const float * __restrict__ cur, float * __restrict__ slot, const float * __restrict__ w,
+                                    float * __restrict__ out, int n) {
+    GRID_1D(n) {
+        const float4 k = ((const float4 *) w)[i];
+        const float x = cur[i];
+        slot[i] = x;
+        const float v = a[i] * k.x + b[i] * k.y + c[i] * k.z + x * k.w;
+        out[i] = v / (1.0f + expf(-v));
+    }
+}
+
+// The delta rule for one token with its gates and the q/k normalisation folded in. One warp per state row.
+//   qkv: q (16 heads), k (16 heads), v (32 heads), 128 each; ba: 32 beta logits then 32 alpha logits.
+extern "C" __global__ void delta_fused(float * __restrict__ state, const float * __restrict__ qkv, const float * __restrict__ ba,
+                                       const float * __restrict__ dt, const float * __restrict__ a, float * __restrict__ out, float eps) {
+    const int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (warp >= 32 * 128) return;
+    const int h = warp / 128, j = warp % 128, kh = h % 16;
+    float4 qv = ((const float4 *) (qkv + kh * 128))[lane], kv = ((const float4 *) (qkv + 2048 + kh * 128))[lane];
+    const float qn = rsqrtf(warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + eps);
+    const float kn = rsqrtf(warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + eps);
+    qv.x *= qn; qv.y *= qn; qv.z *= qn; qv.w *= qn;
+    kv.x *= kn; kv.y *= kn; kv.z *= kn; kv.w *= kn;
+    const float beta = 1.0f / (1.0f + expf(-ba[h]));
+    const float z = ba[32 + h] + dt[h];
+    const float g = expf((z > 20.0f ? z : log1pf(expf(z))) * a[h]);
+    float4 * row = (float4 *) (state + ((size_t) h * 128 + j) * 128);
+    float4 s = row[lane];
+    s.x *= g; s.y *= g; s.z *= g; s.w *= g;
+    const float sk = warp_sum(s.x * kv.x + s.y * kv.y + s.z * kv.z + s.w * kv.w);
+    const float d = (qkv[4096 + h * 128 + j] - sk) * beta;
+    s.x += d * kv.x; s.y += d * kv.y; s.z += d * kv.z; s.w += d * kv.w;
+    row[lane] = s;
+    const float o = warp_sum(s.x * qv.x + s.y * qv.y + s.z * qv.z + s.w * qv.w);
+    if (lane == 0) out[h * 128 + j] = o * rsqrtf(128.0f);
+}
+
+// RMS norm per run of `group` values with a weight, then times sigmoid(z). One block per group.
+extern "C" __global__ void rms_gate(const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ z,
+                                    float * __restrict__ out, int group, int wlen, float eps) {
+    __shared__ float partial[32];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) sum += g[i] * g[i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const size_t at = (size_t) blockIdx.x * group + i;
+        out[at] = g[i] * k * w[at % wlen] / (1.0f + expf(-z[at]));
+    }
+}
+
+// The expert half's end: block = routed + shared * sigmoid(pick), added into every stream with its weight.
+extern "C" __global__ void combine_moe(float * __restrict__ res, const float * __restrict__ routed, const float * __restrict__ shared,
+                                       const float * __restrict__ pick, const float * __restrict__ inject, float * __restrict__ block) {
+    GRID_1D(8192) {
+        const int j = i % 2048;
+        const float v = routed[j] + shared[j] / (1.0f + expf(-pick[0]));
+        res[i] += v * 2.0f / (1.0f + expf(-inject[i / 2048]));
+        if (i < 2048) block[i] = v;
+    }
+}

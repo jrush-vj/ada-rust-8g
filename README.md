@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 27 to 33 tok/s (39 on an ordinary story prompt) | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 229 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 213 tok/s | |
+| Decode | 33 to 41 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 240 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 256 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -111,6 +111,29 @@ Why MTP is not done yet: in this model each token needs its own 8 experts, so ch
 to generating it (an 8-token pass costs about 5 single tokens). Speculative decoding would gain perhaps 10% here
 unless the per-token expert cost falls first. CUDA graphs were also measured to matter little: launching takes
 1.8 ms of CPU time per token, about 1,350 launches.
+
+## Round of 2026-12-12 (afternoon)
+
+| Change | Effect |
+|---|---|
+| Prompt buffers borrow expert-cache slots only while a prompt is read | cache 7,997 to 8,753 slots |
+| Expert usage saved to `~/.cache/ada/`, the busiest loaded at start | first reply 74 to 85% hits (27 to 33 tok/s) |
+| Every expert held in page-locked RAM (when 18 GB is free; `ADA_PIN=0` to skip) | misses copied by the GPU alone; code prompt 32 to 36 tok/s |
+| Q6_K matrices in 6 bits (4 + 2) instead of bytes | output matrix 3.05 to 2.40 ms; 9,021 slots |
+| Fused small steps (convolution, DeltaNet gates and norms, gated norm, expert silu, final combine) | 1,345 to 1,022 launches per token; no measurable speed change |
+| Prompt attention as cuBLAS FP32 matrix products | 0.8 to 0.16 ms per token at 3k tokens |
+
+Tried and not used: guessing the next layer's experts and fetching them ahead (`ADA_AHEAD`): the guess is right for 57
+to 66% of experts and raises hits 4 points, but not the speed. Registering the memory-mapped model for direct copies:
+CUDA does not support it on file mappings. The `nvidia-powerd` power boost: the GPU never drew more than 65 W, and
+both decode (38 to 28 tok/s) and prompts got slower with it on, so tests run at 55 W.
+
+Not done: tensor cores for the experts and dense prompt matrices (TF32 moved scores by up to 0.2; FP16 inputs
+would be similar); 3-byte expert words for the 2-bit types (about 10% more slots, estimated 2 to 3% speed).
+
+Exactness: the matrix-product attention adds in a different order from the one-token path. Each attention slice
+matches the old kernels within 1e-5, but on some long prompts that rounding tips a near-tie in expert choice and
+`check-prefill` then reports up to 0.2. `ADA_OLD_ATTN=1` restores the exact-match kernels.
 
 ## A GPU crash worth knowing about
 

@@ -116,7 +116,7 @@ extern "C" __global__ void rope_b(float * __restrict__ x, int heads, int stride,
 
 // Attention for a block: query token t sees cached positions 0 ..= pos + t.
 // scores[t][h][.] for 16 query heads (stride 512 in q) against 2 key heads of 256.
-extern "C" __global__ void attn_scores_b(const float * __restrict__ q, const float * __restrict__ k, float * __restrict__ scores,
+extern "C" __global__ void attn_scores_old(const float * __restrict__ q, const float * __restrict__ k, float * __restrict__ scores,
                                          int pos, int cap, int count) {
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), n = pos + count;
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * 16 * n; w += stride) {
@@ -134,7 +134,7 @@ extern "C" __global__ void attn_scores_b(const float * __restrict__ q, const flo
     }
 }
 
-extern "C" __global__ void attn_softmax_b(float * __restrict__ scores, int pos, int cap) {
+extern "C" __global__ void attn_softmax_b(float * __restrict__ scores, int pos, int cap, int limit) {
     __shared__ float partial[32];
     const int n = pos + blockIdx.x / 16 + 1;
     float * s = scores + (size_t) blockIdx.x * cap;
@@ -155,9 +155,11 @@ extern "C" __global__ void attn_softmax_b(float * __restrict__ scores, int pos, 
     float total = 0.0f;
     for (int i = 0; i < warps; ++i) total += partial[i];
     for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] /= total;
+    // Positions after the query's own were scored too (they are later tokens of the block): they get no weight.
+    for (int i = n + threadIdx.x; i < limit; i += blockDim.x) s[i] = 0.0f;
 }
 
-extern "C" __global__ void attn_apply_b(const float * __restrict__ p, const float * __restrict__ v, float * __restrict__ out,
+extern "C" __global__ void attn_apply_old(const float * __restrict__ p, const float * __restrict__ v, float * __restrict__ out,
                                         int pos, int cap, int count) {
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * 16 * 64; w += stride) {

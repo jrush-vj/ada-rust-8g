@@ -3,7 +3,7 @@
 //! Every packed expert matrix is the same size, so a miss never has to look for room of a particular shape. A miss
 //! sends the file's own (small) blocks to the GPU, which repacks them into the slot.
 
-use crate::cuda::{Arg, Gpu, Kernel, Mem, Res, Ring};
+use crate::cuda::{Arg, Event, Gpu, Kernel, Mem, Pinned, Res, Ring, Stream};
 use crate::gguf::{Model, Tensor};
 use crate::quant::Kind;
 use std::collections::HashMap;
@@ -16,13 +16,31 @@ const RAW_MAX: usize = 4096 * 110;
 /// Misses sent in one transfer.
 const STAGED: usize = 64;
 
-pub struct Cache {
-    mem: Mem,
-    slots: usize,
-    /// Room for the raw blocks of one call's misses, and the table of their destinations.
+/// Where one stream's transfers go through: room for the raw blocks of the misses, and the table of their slots.
+struct Lane {
     staging: Mem,
     targets: Mem,
     ring: Ring,
+    stream: Stream,
+}
+
+impl Lane {
+    fn new(stream: Stream) -> Res<Lane> {
+        Ok(Lane { staging: Mem::new(STAGED * RAW_MAX)?, targets: Mem::new(STAGED * 8)?, ring: Ring::on(64 << 20, &stream)?, stream })
+    }
+}
+
+pub struct Cache {
+    mem: Mem,
+    slots: usize,
+    /// Transfers in the main stream, and fetches ahead of need in a side stream.
+    main: Lane,
+    ahead: Lane,
+    ahead_done: Event,
+    pub prefetched: u64,
+    /// A page-locked copy of every expert tensor, and where each (layer, matrix) starts in it: misses are copied by
+    /// the GPU alone.
+    source: Option<(Pinned, Vec<usize>)>,
     repack: HashMap<Kind, Kernel>,
     /// (layer, matrix, expert) -> slot
     held: HashMap<(u32, u32, u32), usize>,
@@ -38,6 +56,8 @@ pub struct Cache {
     clock: u64,
     pub hits: u64,
     pub misses: u64,
+    /// Slots at the end of the pool lent out as other buffers.
+    lent: usize,
 }
 
 impl Cache {
@@ -50,9 +70,11 @@ impl Cache {
         Ok(Cache {
             mem: Mem::new(slots * SLOT)?,
             slots,
-            staging: Mem::new(STAGED * RAW_MAX)?,
-            targets: Mem::new(STAGED * 8)?,
-            ring: Ring::new(64 << 20)?,
+            main: Lane::new(Stream::main())?,
+            ahead: Lane::new(Stream::side()?)?,
+            ahead_done: Event::new()?,
+            prefetched: 0,
+            source: None,
             repack,
             held: HashMap::new(),
             owner: vec![None; slots],
@@ -64,7 +86,78 @@ impl Cache {
             clock: 0,
             hits: 0,
             misses: 0,
+            lent: 0,
         })
+    }
+
+    /// Lends the last slots of the pool, emptied, as `bytes` of plain memory until `give_back`.
+    pub fn lend(&mut self, bytes: usize) -> Res<u64> {
+        self.give_back();
+        let k = bytes.div_ceil(SLOT);
+        if k * 2 > self.slots {
+            return Err("the expert cache is too small to lend the prompt buffers".into());
+        }
+        for s in self.slots - k..self.slots {
+            if let Some(old) = self.owner[s].take() {
+                self.held.remove(&old);
+            }
+            // Never chosen while lent: only slots used before the current lookup group are.
+            self.used[s] = u64::MAX;
+        }
+        self.lent = k;
+        Ok(self.mem.ptr + ((self.slots - k) * SLOT) as u64)
+    }
+
+    pub fn give_back(&mut self) {
+        for s in self.slots - self.lent..self.slots {
+            self.used[s] = 0;
+        }
+        self.lent = 0;
+    }
+
+    /// How often each expert matrix has been used, for `warm` in a later run.
+    pub fn save_profile(&self, path: &std::path::Path) -> Res<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let bytes: Vec<u8> = self.often.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// Fills the empty cache with the most used expert matrices of an earlier run. `tensor(layer, matrix)` gives the
+    /// expert tensor. Returns how many were loaded.
+    pub fn warm<'m>(&mut self, gpu: &Gpu, model: &'m Model, path: &std::path::Path, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
+        let Ok(bytes) = std::fs::read(path) else { return Ok(0) };
+        if bytes.len() != self.often.len() * 4 {
+            return Ok(0);
+        }
+        for (o, b) in self.often.iter_mut().zip(bytes.chunks_exact(4)) {
+            *o = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        let mut order: Vec<usize> = (0..self.often.len()).filter(|&i| self.often[i] > 0).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.often[i]));
+        // The counts choose what to load; as live popularity they would pin these experts against the new conversation.
+        self.often.iter_mut().for_each(|v| *v = 0);
+        // Leave a tenth of the cache for what the conversation brings.
+        order.truncate(self.slots * 9 / 10);
+        let mut misses = Vec::new();
+        for (slot, &id) in order.iter().enumerate() {
+            let (layer, m, e) = (id / 768, (id / 256) % 3, id % 256);
+            let t = tensor(layer, m);
+            let key = (layer as u32, m as u32, e as u32);
+            self.held.insert(key, slot);
+            self.owner[slot] = Some(key);
+            self.owner_id[slot] = id as u32;
+            let (p, n) = self.raw(model, t, layer, m, e);
+            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+        }
+        let n = misses.len();
+        self.transfer(gpu, false, misses)?;
+        gpu.sync()?;
+        Ok(n)
     }
 
     pub fn slots(&self) -> usize {
@@ -93,6 +186,8 @@ impl Cache {
 
     /// Starts a group of lookups: no slot returned from here on is evicted until the next call to this.
     pub fn begin(&mut self) {
+        // Nothing in the main stream may read or overwrite a slot before its fetch-ahead has landed.
+        let _ = self.ahead_done.wait_in(&Stream::main());
         self.clock += 1;
         // Old popularity fades, so the cache follows the conversation.
         if self.clock % 4096 == 0 {
@@ -105,7 +200,7 @@ impl Cache {
     pub fn get_layer(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8]) -> Res<[[u64; 8]; 3]> {
         let mut misses = Vec::new();
         let out = self.lookup(model, layer, tensors, ids, &mut misses)?;
-        self.transfer(gpu, tensors, misses)?;
+        self.transfer(gpu, false, misses)?;
         Ok(out)
     }
 
@@ -113,16 +208,77 @@ impl Cache {
     pub fn get_block(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], routes: &[[usize; 8]]) -> Res<Vec<[[u64; 8]; 3]>> {
         let mut misses = Vec::new();
         let out = routes.iter().map(|ids| self.lookup(model, layer, tensors, ids, &mut misses)).collect::<Res<Vec<_>>>()?;
-        self.transfer(gpu, tensors, misses)?;
+        self.transfer(gpu, false, misses)?;
         Ok(out)
     }
 
+    /// Copies every expert tensor into page-locked memory (about 12 GB for this model), in parallel.
+    pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
+        let tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
+        let mut starts = Vec::with_capacity(120);
+        let mut total = 0;
+        for t in &tensors {
+            starts.push(total);
+            total += t.bytes.next_multiple_of(4096);
+        }
+        let mut host = Pinned::new(total)?;
+        let base = host.as_mut_ptr() as usize;
+        use rayon::prelude::*;
+        (0..120).into_par_iter().for_each(|i| {
+            let d = model.data(tensors[i]);
+            for (k, c) in d.chunks(16 << 20).enumerate() {
+                // SAFETY: each tensor has its own stretch of the allocation.
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (base + starts[i] + k * (16 << 20)) as *mut u8, c.len()) };
+            }
+        });
+        self.source = Some((host, starts));
+        Ok(total)
+    }
+
+    /// The raw bytes of expert `e` of a tensor.
+    fn raw<'m>(&self, model: &'m Model, t: &Tensor, layer: usize, m: usize, e: usize) -> (*const u8, usize) {
+        let size = t.bytes / t.shape[2];
+        match &self.source {
+            // SAFETY: inside the allocation made by `hold_in_ram`.
+            Some((host, starts)) => (unsafe { (host.as_ptr() as *const u8).add(starts[layer * 3 + m] + e * size) }, size),
+            None => (model.data(t)[e * size..].as_ptr(), size),
+        }
+    }
+
+    /// Starts fetching a guessed set of experts in the side stream. The next `begin` makes the main stream wait for it.
+    pub fn prefetch(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize]) -> Res<()> {
+        let mut misses = Vec::new();
+        for (m, t) in tensors.iter().enumerate() {
+            for &e in guess {
+                let key = (layer as u32, m as u32, e as u32);
+                if self.held.contains_key(&key) {
+                    continue;
+                }
+                let Some(slot) = self.victim() else { return Ok(()) };
+                if let Some(old) = self.owner[slot].take() {
+                    self.held.remove(&old);
+                }
+                self.held.insert(key, slot);
+                self.owner[slot] = Some(key);
+                self.owner_id[slot] = ((layer * 3 + m) * 256 + e) as u32;
+                // Recent enough to survive until the layer it was fetched for.
+                self.used[slot] = self.clock;
+                let (p, n) = self.raw(model, t, layer, m, e);
+                misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+            }
+        }
+        if misses.is_empty() {
+            return Ok(());
+        }
+        self.prefetched += misses.len() as u64;
+        self.transfer(gpu, true, misses)?;
+        self.ahead_done.record(&self.ahead.stream)
+    }
+
     /// Finds or assigns slots; a newly assigned slot is added to `misses` as (matrix, data in the file, slot address).
-    fn lookup<'m>(&mut self, model: &'m Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], misses: &mut Vec<(usize, &'m [u8], u64)>) -> Res<[[u64; 8]; 3]> {
+    fn lookup<'m>(&mut self, model: &'m Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<[[u64; 8]; 3]> {
         let mut out = [[0u64; 8]; 3];
         for (m, t) in tensors.iter().enumerate() {
-            let data = model.data(t);
-            let size = data.len() / t.shape[2];
             for (i, &e) in ids.iter().enumerate() {
                 let key = (layer as u32, m as u32, e as u32);
                 let id = (layer * 3 + m) * 256 + e;
@@ -144,31 +300,44 @@ impl Cache {
                 self.owner_id[slot] = id as u32;
                 self.used[slot] = self.clock;
                 out[m][i] = self.mem.ptr + (slot * SLOT) as u64;
-                misses.push((m, &data[e * size..(e + 1) * size], out[m][i]));
+                let (p, n) = self.raw(model, t, layer, m, e);
+                misses.push((t.kind, p as usize, n, out[m][i]));
             }
         }
         Ok(out)
     }
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
-    fn transfer(&mut self, gpu: &Gpu, tensors: [&Tensor; 3], mut misses: Vec<(usize, &[u8], u64)>) -> Res<()> {
-        // Grouped by matrix, so that each group is one launch of its repacker.
-        misses.sort_by_key(|m| m.0);
+    fn transfer(&mut self, gpu: &Gpu, ahead: bool, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
+        let lane = if ahead { &mut self.ahead } else { &mut self.main };
+        // Grouped by type and size, so that each group is one launch of its repacker.
+        misses.sort_by_key(|m| (m.0.id(), m.2));
         for part in misses.chunks(STAGED) {
-            let pieces: Vec<&[u8]> = part.iter().map(|m| m.1).collect();
-            self.ring.send_all(gpu, self.staging.ptr, &pieces)?;
-            let targets: Vec<u64> = part.iter().map(|m| m.2).collect();
-            self.ring.send(gpu, self.targets.ptr, &targets)?;
+            if self.source.is_some() {
+                let mut at = lane.staging.ptr;
+                for m in part {
+                    // SAFETY: the pinned copy lives as long as the cache.
+                    unsafe { crate::cuda::copy_direct(at, m.1 as *const u8, m.2, &lane.stream)? };
+                    at += m.2 as u64;
+                }
+            } else {
+                // SAFETY: pointers into the mapped model, which outlives the cache's use of them.
+                let pieces: Vec<&[u8]> = part.iter().map(|m| unsafe { std::slice::from_raw_parts(m.1 as *const u8, m.2) }).collect();
+                lane.ring.send_all(gpu, lane.staging.ptr, &pieces)?;
+            }
+            let targets: Vec<u64> = part.iter().map(|m| m.3).collect();
+            lane.ring.send(gpu, lane.targets.ptr, &targets)?;
             let (mut from, mut offset) = (0, 0usize);
             while from < part.len() {
-                let m = part[from].0;
-                let n = part[from..].iter().take_while(|x| x.0 == m).count();
-                let size = part[from].1.len();
-                let kernel = self.repack.get(&tensors[m].kind).ok_or_else(|| format!("no repacker for {:?}", tensors[m].kind))?;
-                kernel.launch(
+                let (kind, size) = (part[from].0, part[from].2);
+                let n = part[from..].iter().take_while(|x| x.0 == kind && x.2 == size).count();
+                let kernel = self.repack.get(&kind).ok_or_else(|| format!("no repacker for {kind:?}"))?;
+                kernel.launch_on(
+                    &lane.stream,
                     (n * 4096 / 8) as u32,
+                    1,
                     256,
-                    &[Arg::Ptr(self.staging.ptr + offset as u64), Arg::Ptr(self.targets.ptr + (from * 8) as u64), Arg::I32(size as i32), Arg::I32(n as i32)],
+                    &[Arg::Ptr(lane.staging.ptr + offset as u64), Arg::Ptr(lane.targets.ptr + (from * 8) as u64), Arg::I32(size as i32), Arg::I32(n as i32)],
                 )?;
                 offset += n * size;
                 from += n;

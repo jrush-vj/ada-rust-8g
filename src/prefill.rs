@@ -1,10 +1,10 @@
 //! Prompt processing: a block of tokens goes through each layer together, so that every weight is read once per
 //! block rather than once per token. Leaves the same state behind as feeding the tokens one at a time.
 
-use crate::blas::Blas;
 use crate::cache::WORDS_BYTES;
 use crate::cuda::{Arg, Mem, Res};
 use crate::engine::{Engine, Layer, Mix, Mixer, D, EPS, HC, LAYERS, ROPE_BASE, WIDE};
+use crate::blas::Operand;
 use crate::quant;
 use crate::weights::Matrix;
 
@@ -18,7 +18,6 @@ pub fn block_size() -> usize {
 
 /// Per-token working vectors, one block's worth of each.
 pub struct Batch {
-    blas: Blas,
     /// A decoded copy of the matrix being multiplied.
     weights: Mem,
     res: Mem,
@@ -51,40 +50,60 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(context: usize) -> Res<Batch> {
+    /// Bytes the buffers take for a given context.
+    pub fn size(context: usize) -> usize {
+        let mut total = 0;
+        Batch::build(context, &mut |bytes| {
+            total += bytes.next_multiple_of(256);
+            Ok(Mem::view(0, bytes))
+        })
+        .expect("counting cannot fail");
+        total
+    }
+
+    /// The buffers laid out from `base`, which must hold `size(context)` bytes.
+    pub fn carve(context: usize, base: u64) -> Batch {
+        let mut at = base;
+        Batch::build(context, &mut |bytes| {
+            let m = Mem::view(at, bytes);
+            at += bytes.next_multiple_of(256) as u64;
+            Ok(m)
+        })
+        .expect("carving cannot fail")
+    }
+
+    fn build(context: usize, alloc: &mut dyn FnMut(usize) -> Res<Mem>) -> Res<Batch> {
         let block = block_size();
-        let f = |per_token: usize| Mem::new(block * per_token * 4);
         Ok(Batch {
-            blas: Blas::new()?,
-            weights: Mem::new(2048 * 12288 * 4)?,
-            res: f(WIDE)?,
-            xn: f(WIDE)?,
-            lo: f(260)?,
-            gate: f(WIDE)?,
-            mixed: f(D)?,
-            block: f(D)?,
-            wide: f(WIDE)?,
-            big: f(12288)?,
-            history: Mem::new((block + 3) * 8192 * 4)?,
-            four: f(4096)?,
-            norm: f(4096)?,
-            gates: f(64)?,
-            keys: f(512)?,
+            weights: alloc(2048 * 12288 * 4)?,
+            res: alloc(block * (WIDE) * 4)?,
+            xn: alloc(block * (WIDE) * 4)?,
+            lo: alloc(block * (260) * 4)?,
+            gate: alloc(block * (WIDE) * 4)?,
+            mixed: alloc(block * (D) * 4)?,
+            block: alloc(block * (D) * 4)?,
+            wide: alloc(block * (WIDE) * 4)?,
+            big: alloc(block * (12288) * 4)?,
+            history: alloc((block + 3) * 8192 * 4)?,
+            four: alloc(block * (4096) * 4)?,
+            norm: alloc(block * (4096) * 4)?,
+            gates: alloc(block * (64) * 4)?,
+            keys: alloc(block * (512) * 4)?,
             // scores for one slice of queries at a time
-            attn: Mem::new(ATTN_SLICE * 16 * context * 4)?,
-            logits: f(256)?,
-            g: f(8 * 512)?,
-            u: f(8 * 512)?,
-            h: f(8 * 512)?,
-            moe: f(D)?,
-            sg: f(512)?,
-            su: f(512)?,
-            sd: f(D)?,
-            pick: f(1)?,
-            scores: f(8)?,
+            attn: alloc(ATTN_SLICE * 16 * context * 4)?,
+            logits: alloc(block * (256) * 4)?,
+            g: alloc(block * (8 * 512) * 4)?,
+            u: alloc(block * (8 * 512) * 4)?,
+            h: alloc(block * (8 * 512) * 4)?,
+            moe: alloc(block * (D) * 4)?,
+            sg: alloc(block * (512) * 4)?,
+            su: alloc(block * (512) * 4)?,
+            sd: alloc(block * (D) * 4)?,
+            pick: alloc(block * (1) * 4)?,
+            scores: alloc(block * (8) * 4)?,
             // job tables (at most 256 jobs), starts, and a pair per token and slot
-            tables: Mem::new(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
-            parts: f(8 * 2048)?,
+            tables: alloc(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
+            parts: alloc(block * (8 * 2048) * 4)?,
         })
     }
 }
@@ -102,7 +121,7 @@ impl Engine<'_> {
         }
         assert!(w.rows * w.cols * 4 <= b.weights.bytes, "matrix larger than the scratch space");
         let weights = w.expanded(b.weights.ptr)?;
-        b.blas.mul(weights, w.rows, w.cols, x, stride, out, n)
+        self.blas.mul(weights, w.rows, w.cols, x, stride, out, n)
     }
 
     /// b.res -> b.mixed, leaving the scatter weights at the end of each token's b.lo.
@@ -159,10 +178,41 @@ impl Engine<'_> {
                 // The queries in slices, so the score buffer does not grow with the block.
                 for from in (0..n).step_by(ATTN_SLICE) {
                     let m = ATTN_SLICE.min(n - from);
-                    let (p, c) = (Arg::I32((pos + from) as i32), Arg::I32(m as i32));
-                    self.run("attn_scores_b", (m * 16 * (pos + from + m)).div_ceil(8).min(768), 256, &[Arg::Ptr(at(&b.wide, from * 8192)), Arg::Ptr(keys.ptr), Arg::Ptr(b.attn.ptr), p, cap, c])?;
-                    self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap])?;
-                    self.run("attn_apply_b", (m * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(at(&b.norm, from * 4096)), p, cap, c])?;
+                    let p = Arg::I32((pos + from) as i32);
+                    let seen = pos + from + m;
+                    let q0 = at(&b.wide, from * 8192);
+                    // ADA_OLD_ATTN=1: the per-warp kernels, which add in the same order as the one-token path and so match it
+                    // exactly; the matrix products below are 5x faster and differ only by rounding.
+                    if std::env::var_os("ADA_OLD_ATTN").is_some() {
+                        let c = Arg::I32(m as i32);
+                        self.run("attn_scores_old", (m * 16 * seen).div_ceil(8).min(768), 256, &[Arg::Ptr(q0), Arg::Ptr(keys.ptr), Arg::Ptr(b.attn.ptr), p, cap, c])?;
+                        self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap, Arg::I32(seen as i32)])?;
+                        self.run("attn_apply_old", (m * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(at(&b.norm, from * 4096)), p, cap, c])?;
+                        continue;
+                    }
+                    // scores[t][h][c] = q[t][h] . k[c][h / 8] / 16, as matrix products, one per key head (8 query heads each)
+                    for g in 0..2 {
+                        let op = |ptr, transpose, ld, stride| Operand { ptr, transpose, ld, stride };
+                        self.blas.batched(
+                            seen, m, 256, 0.0625,
+                            &op(keys.ptr + (g * 256 * 4) as u64, true, 512, 0),
+                            &op(q0 + (g * 8 * 512 * 4) as u64, false, 8192, 512),
+                            &op(b.attn.ptr + (g * 8 * self.context * 4) as u64, false, 16 * self.context, self.context),
+                            8,
+                        )?;
+                    }
+                    self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap, Arg::I32(seen as i32)])?;
+                    // out[t][h] = sum_c p[t][h][c] v[c][h / 8]
+                    for g in 0..2 {
+                        let op = |ptr, transpose, ld, stride| Operand { ptr, transpose, ld, stride };
+                        self.blas.batched(
+                            256, m, seen, 1.0,
+                            &op(values.ptr + (g * 256 * 4) as u64, false, 512, 0),
+                            &op(b.attn.ptr + (g * 8 * self.context * 4) as u64, false, 16 * self.context, self.context),
+                            &op(at(&b.norm, from * 4096) + (g * 8 * 256 * 4) as u64, false, 4096, 256),
+                            8,
+                        )?;
+                    }
                 }
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(b.four.ptr), Arg::I32(4096), Arg::I32(4096), count])?;
                 self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n)
@@ -244,6 +294,11 @@ impl Engine<'_> {
     pub fn prefill_block(&mut self, tokens: &[u32], out: Option<&mut [f32]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=block_size()).contains(&n));
+        // The buffers borrow expert-cache slots while a prompt is read (see `end_prompt`).
+        if self.batch.is_none() {
+            let base = self.cache.lend(Batch::size(self.context))?;
+            self.batch = Some(Batch::carve(self.context, base));
+        }
         let b = self.batch.take().ok_or("batch buffers missing")?;
         let done = self.run_block(&b, tokens, out.is_some()).and_then(|()| match out {
             Some(out) => {
@@ -310,5 +365,12 @@ impl Engine<'_> {
         }
         self.tokens = all;
         done
+    }
+
+    /// Gives the prompt buffers' memory back to the expert cache.
+    pub fn end_prompt(&mut self) {
+        if self.batch.take().is_some() {
+            self.cache.give_back();
+        }
     }
 }

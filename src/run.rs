@@ -111,6 +111,14 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    if engine.guess_slots > 0 && std::env::var_os("ADA_GUESS").is_some() {
+        eprintln!("fetched ahead: {}", engine.cache.prefetched);
+        eprintln!("next-layer guess: {:.1}% of experts in the top 8, {:.1}% in the top 12", 100.0 * engine.guess_right as f64 / engine.guess_slots as f64, 100.0 * engine.guess_right12 as f64 / engine.guess_slots as f64);
+    }
+    // Expert usage, for warming the cache at the next start; failing to save it changes nothing else.
+    if let Err(e) = engine.save_profile() {
+        eprintln!("could not save the expert profile: {e}");
+    }
     if std::env::var_os("ADA_LAUNCHES").is_some() {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, ns) = (crate::cuda::LAUNCHES.load(Relaxed), crate::cuda::LAUNCH_NS.load(Relaxed));
@@ -172,6 +180,7 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
             engine.prefill_block(block, last.then_some(&mut logits[..]))?;
         }
     }
+    engine.end_prompt();
     Ok(())
 }
 

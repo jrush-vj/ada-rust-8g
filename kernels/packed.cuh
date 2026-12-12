@@ -135,11 +135,16 @@ static __device__ void packed_in(const uint64_t * words, const uint64_t * scales
 // out[r] = sum_e score[e] * dot(W_down[e][r], h[e])
 template <class Dec>
 static __device__ void packed_down(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
-                                   const float * __restrict__ score, float * __restrict__ out, int inner, int rows) {
+                                   const float * __restrict__ u, const float * __restrict__ score, float * __restrict__ out, int inner, int rows) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float hs[EXPERTS * 512];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
-    share(hs, h, EXPERTS * inner);
+    // With u, h holds the gate outputs and the input is silu(h) * u, formed here.
+    if (u) {
+        for (int i = threadIdx.x; i < EXPERTS * inner; i += blockDim.x) hs[i] = h[i] / (1.0f + expf(-h[i])) * u[i];
+    } else {
+        share(hs, h, EXPERTS * inner);
+    }
     __syncthreads();
     const int nsb = inner / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
@@ -206,8 +211,8 @@ static __device__ void packed_down_b(const uint64_t * words, const uint64_t * sc
         packed_in<Dec>(w, sc, x, out, cols, rows);                                                                 \
     }                                                                                                              \
     extern "C" __global__ void down_##name(const uint64_t * w, const uint64_t * sc, const float * h,              \
-                                           const float * s, float * out, int inner, int rows) {                    \
-        packed_down<Dec>(w, sc, h, s, out, inner, rows);                                                           \
+                                           const float * u, const float * s, float * out, int inner, int rows) {                    \
+        packed_down<Dec>(w, sc, h, u, s, out, inner, rows);                                                           \
     }
 
 PACKED_KERNELS(ada_iq3_s, Iq3<false>)

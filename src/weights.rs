@@ -138,6 +138,8 @@ enum Data {
     Quant { q: Mem, scales: Mem, offsets: Option<Mem>, bs: usize },
     /// 4 bits a weight (5 with `hi`): Q4_K, Q5_K, and IQ4_XS where the value is an index into 16 levels.
     Nibbles { q: Mem, hi: Option<Mem>, scales: Mem, offsets: Option<Mem>, iq4: bool },
+    /// Q6_K: low 4 bits per weight in words, the top 2 in a 16-bit half-word per 8 weights, a scale per 16.
+    Six { q: Mem, hi: Mem, scales: Mem },
     Full(Mem),
 }
 
@@ -159,7 +161,12 @@ impl Matrix {
         Ok(if bytes_form(t.kind).is_some() && cols % 256 == 0 {
             let b = to_bytes(t.kind, data, rows, cols);
             let offsets = if b.offsets.is_empty() { None } else { Some(upload(&b.offsets)?) };
-            if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
+            if t.kind == Kind::Q6K {
+                // Values were stored as v - 32; back to 0..63.
+                let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | ((((v as i32 + 32) as u32) & 15) << (4 * j)))).collect();
+                let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
+                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel("mv_six")?, run_many: gpu.kernel("mv_six_n")?, expand: gpu.kernel("dequant_six")? }
+            } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
                 // Eight weights to a word.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
                 let hi: Option<Vec<u8>> = (t.kind == Kind::Q5K).then(|| b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u8, |h, (j, &v)| h | ((((v as u8) >> 4) & 1) << j))).collect());
@@ -191,6 +198,7 @@ impl Matrix {
         let blocks = n.div_ceil(256) as u32;
         match &self.data {
             Data::Full(w) => return Ok(w.ptr),
+            Data::Six { q, hi, scales } => self.expand.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(scratch), Arg::I32(n as i32)])?,
             Data::Quant { q, scales, offsets, bs } => self.expand.launch(
                 blocks,
                 256,
@@ -241,6 +249,7 @@ impl Matrix {
                     count,
                 ],
             ),
+            Data::Six { q, hi, scales } => self.run_many.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
             Data::Full(w) => self.run_many.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
         }
     }
@@ -279,6 +288,7 @@ impl Matrix {
                     Arg::I32(i32::from(*iq4)),
                 ],
             ),
+            Data::Six { q, hi, scales } => self.run.launch(blocks, 256, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
             Data::Full(w) => self.run.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
         }
     }

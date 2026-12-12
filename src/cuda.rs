@@ -29,6 +29,10 @@ extern "C" {
         f: Handle, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint,
         stream: Handle, params: *mut *mut c_void, extra: *mut *mut c_void,
     ) -> c_int;
+    fn cuStreamCreate(stream: *mut Handle, flags: c_uint) -> c_int;
+    fn cuEventCreate(event: *mut Handle, flags: c_uint) -> c_int;
+    fn cuEventRecord(event: Handle, stream: Handle) -> c_int;
+    fn cuStreamWaitEvent(stream: Handle, event: Handle, flags: c_uint) -> c_int;
     fn cuGetErrorString(code: c_int, s: *mut *const c_char) -> c_int;
 }
 
@@ -109,15 +113,72 @@ fn copy_threads() -> usize {
     *N.get_or_init(|| std::env::var("ADA_COPY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 16))
 }
 
+/// Queues a copy from registered (or page-locked) host memory; the CPU does not touch the bytes.
+///
+/// # Safety
+/// `src..src + len` must be page-locked host memory that stays allocated until the copy has run.
+pub unsafe fn copy_direct(dst: Ptr, src: *const u8, len: usize, stream: &Stream) -> Res<()> {
+    // SAFETY: as the caller promises.
+    check(unsafe { cuMemcpyHtoDAsync_v2(dst, src.cast(), len, stream.0) }, "cuMemcpyHtoDAsync")
+}
+
+/// A queue of GPU work. `main()` is the legacy default stream, which everything uses unless told otherwise.
+pub struct Stream(Handle);
+
+impl Stream {
+    pub fn main() -> Stream {
+        Stream(std::ptr::null_mut())
+    }
+
+    /// A second queue that runs beside the main one without waiting for it.
+    pub fn side() -> Res<Stream> {
+        let mut h = std::ptr::null_mut();
+        // SAFETY: out-parameter; 1 is CU_STREAM_NON_BLOCKING.
+        check(unsafe { cuStreamCreate(&mut h, 1) }, "cuStreamCreate")?;
+        Ok(Stream(h))
+    }
+}
+
+/// A point in a stream that another stream can wait for.
+pub struct Event(Handle);
+
+impl Event {
+    pub fn new() -> Res<Event> {
+        let mut h = std::ptr::null_mut();
+        // SAFETY: out-parameter; 2 is CU_EVENT_DISABLE_TIMING.
+        check(unsafe { cuEventCreate(&mut h, 2) }, "cuEventCreate")?;
+        Ok(Event(h))
+    }
+
+    /// Marks the end of what `stream` has queued so far.
+    pub fn record(&self, stream: &Stream) -> Res<()> {
+        // SAFETY: valid handles.
+        check(unsafe { cuEventRecord(self.0, stream.0) }, "cuEventRecord")
+    }
+
+    /// Makes later work on `stream` wait for the last `record`.
+    pub fn wait_in(&self, stream: &Stream) -> Res<()> {
+        // SAFETY: valid handles.
+        check(unsafe { cuStreamWaitEvent(stream.0, self.0, 0) }, "cuStreamWaitEvent")
+    }
+}
+
 /// Page-locked memory written in turn, for copies to the GPU that do not make the CPU wait.
 pub struct Ring {
     host: Pinned,
     at: usize,
+    /// The stream its copies are queued on.
+    stream: Handle,
 }
 
 impl Ring {
     pub fn new(bytes: usize) -> Res<Ring> {
-        Ok(Ring { host: Pinned::new(bytes)?, at: 0 })
+        Ok(Ring { host: Pinned::new(bytes)?, at: 0, stream: std::ptr::null_mut() })
+    }
+
+    /// A ring whose copies go on `stream`.
+    pub fn on(bytes: usize, stream: &Stream) -> Res<Ring> {
+        Ok(Ring { host: Pinned::new(bytes)?, at: 0, stream: stream.0 })
     }
 
     /// Queues one copy of several pieces, laid end to end, to `dst`.
@@ -150,7 +211,7 @@ impl Ring {
                     std::ptr::copy_nonoverlapping(c.as_ptr(), (base + o) as *mut u8, c.len());
                 }
             }
-            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, std::ptr::null_mut()), "cuMemcpyHtoDAsync")?;
+            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, self.stream), "cuMemcpyHtoDAsync")?;
         }
         self.at = (at + n).next_multiple_of(64);
         Ok(())
@@ -168,7 +229,7 @@ impl Ring {
         // SAFETY: `at + n` is inside the allocation, and nothing queued still reads this stretch (see above).
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), self.host.ptr.cast::<u8>().add(at), n);
-            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, std::ptr::null_mut()), "cuMemcpyHtoDAsync")?;
+            check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, self.stream), "cuMemcpyHtoDAsync")?;
         }
         self.at = (at + n).next_multiple_of(64);
         Ok(())
@@ -179,6 +240,8 @@ impl Ring {
 pub struct Mem {
     pub ptr: Ptr,
     pub bytes: usize,
+    /// False for a view into memory owned elsewhere, which is not freed with it.
+    owned: bool,
 }
 
 impl Mem {
@@ -186,7 +249,12 @@ impl Mem {
         let mut ptr = 0;
         // SAFETY: out-parameter.
         check(unsafe { cuMemAlloc_v2(&mut ptr, bytes.max(4)) }, "cuMemAlloc")?;
-        Ok(Mem { ptr, bytes })
+        Ok(Mem { ptr, bytes, owned: true })
+    }
+
+    /// A view of `bytes` at `ptr`, inside an allocation that outlives it.
+    pub fn view(ptr: Ptr, bytes: usize) -> Mem {
+        Mem { ptr, bytes, owned: false }
     }
     pub fn write<T: Copy>(&self, offset: usize, data: &[T]) -> Res<()> {
         let n = std::mem::size_of_val(data);
@@ -221,8 +289,10 @@ impl Mem {
 
 impl Drop for Mem {
     fn drop(&mut self) {
-        // SAFETY: ptr came from cuMemAlloc and is freed once.
-        unsafe { cuMemFree_v2(self.ptr) };
+        if self.owned {
+            // SAFETY: ptr came from cuMemAlloc and is freed once.
+            unsafe { cuMemFree_v2(self.ptr) };
+        }
     }
 }
 
@@ -239,6 +309,14 @@ impl Pinned {
         check(unsafe { cuMemAllocHost_v2(&mut ptr, len) }, "cuMemAllocHost")?;
         Ok(Pinned { ptr, len })
     }
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.cast()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.cast()
+    }
+
     pub fn floats(&self, n: usize) -> &[f32] {
         assert!(n * 4 <= self.len);
         // SAFETY: the allocation holds at least n floats and is only written by `read_pinned`.
@@ -281,14 +359,18 @@ impl Kernel {
 
     /// A grid of `x` by `y` blocks.
     pub fn launch_2d(&self, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
+        self.launch_on(&Stream::main(), x, y, threads, args)
+    }
+
+    pub fn launch_on(&self, stream: &Stream, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         let started = std::time::Instant::now();
-        let r = self.launch_inner(x, y, threads, args);
+        let r = self.launch_inner(stream.0, x, y, threads, args);
         LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LAUNCH_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         r
     }
 
-    fn launch_inner(&self, blocks: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
+    fn launch_inner(&self, stream: Handle, blocks: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         assert!(args.len() <= 16, "too many kernel arguments");
         let mut values = [0u64; 16];
         for (v, a) in values.iter_mut().zip(args) {
@@ -307,7 +389,7 @@ impl Kernel {
         // SAFETY: params holds one pointer per kernel parameter, all alive for the call.
         check(
             unsafe {
-                cuLaunchKernel(self.0, blocks, y, 1, threads, 1, 1, 0, std::ptr::null_mut(), params.as_mut_ptr(), std::ptr::null_mut())
+                cuLaunchKernel(self.0, blocks, y, 1, threads, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut())
             },
             "cuLaunchKernel",
         )

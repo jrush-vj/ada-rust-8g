@@ -138,7 +138,11 @@ impl Layer {
         let n = EXPERTS * self.gate.rows;
         self.silu.launch(n.div_ceil(256) as u32, 256, &[Arg::Ptr(self.g.ptr), Arg::Ptr(self.u.ptr), Arg::Ptr(self.h.ptr), Arg::I32(n as i32)])?;
         let d = &self.down;
-        d.launch(d.rows.div_ceil(WARPS), threads, &[Arg::Ptr(self.h.ptr), Arg::Ptr(score.ptr), Arg::Ptr(out.ptr)])
+        if d.scales.is_some() {
+            d.launch(d.rows.div_ceil(WARPS), threads, &[Arg::Ptr(self.h.ptr), Arg::Ptr(0), Arg::Ptr(score.ptr), Arg::Ptr(out.ptr)])
+        } else {
+            d.launch(d.rows.div_ceil(WARPS), threads, &[Arg::Ptr(self.h.ptr), Arg::Ptr(score.ptr), Arg::Ptr(out.ptr)])
+        }
     }
 }
 
@@ -169,7 +173,7 @@ pub fn profile(gpu: &Gpu, model: &Model, layer: usize, packed: bool) -> Res<()> 
         Ok(())
     };
     time("gate", &|| l.gate.launch((EXPERTS * l.gate.rows).div_ceil(WARPS), 256, &[Arg::Ptr(x.ptr), Arg::Ptr(l.g.ptr)]))?;
-    time("down", &|| l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]))?;
+    time("down", &|| if l.down.scales.is_some() { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(0), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) } else { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) })?;
     println!("  (8.4M multiply-adds each; layer {layer})");
     Ok(())
 }

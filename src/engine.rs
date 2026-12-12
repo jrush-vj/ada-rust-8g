@@ -76,7 +76,6 @@ struct Scratch {
     logits8: Mem,
     experts_g: Mem,
     experts_u: Mem,
-    experts_h: Mem,
     scores: Mem,
     tables: Mem,
     attn: Mem,
@@ -88,6 +87,7 @@ pub struct Engine<'g> {
     pub model: &'g Model,
     pub(crate) layers: Vec<Layer>,
     pub(crate) batch: Option<Batch>,
+    pub(crate) blas: crate::blas::Blas,
     head: Mixer,
     output: Matrix,
     s: Scratch,
@@ -97,6 +97,11 @@ pub struct Engine<'g> {
     pub cache: Cache,
     pub context: usize,
     pub vocab: usize,
+    /// The next layer's experts, guessed from this layer's input, and how often such guesses were right.
+    pub guess: Option<[usize; 12]>,
+    pub guess_slots: usize,
+    pub guess_right: usize,
+    pub guess_right12: usize,
     /// The experts the last expert half used.
     pub chosen: [usize; 8],
     /// Tokens already in the state.
@@ -137,6 +142,27 @@ impl PleHash {
     }
 }
 
+/// Experts fetched ahead per layer (ADA_AHEAD; off by default: it raised the hit rate 4 points but not the speed).
+fn guess_size() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("ADA_AHEAD").ok().and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
+}
+
+/// MemAvailable from /proc/meminfo, in bytes (0 if unknown).
+fn available_ram() -> usize {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<usize>().ok()))
+        .map_or(0, |kb| kb * 1024)
+}
+
+/// ~/.cache/ada/<first model file>.experts
+fn profile_path(model: &Model) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| ".".into(), std::path::PathBuf::from);
+    let name = model.paths[0].file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
+    home.join(".cache/ada").join(format!("{name}.experts"))
+}
+
 fn vector(model: &Model, name: &str) -> Res<Mem> {
     let t = model.tensor(name)?;
     let mut v = vec![0f32; t.elements()];
@@ -164,8 +190,10 @@ fn suffix(kind: Kind) -> Res<&'static str> {
     })
 }
 
-const KERNELS: [&str; 34] = [
-    "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_scores_b", "attn_softmax_b", "attn_apply_b",
+const KERNELS: [&str; 38] = [
+    "attn_scores_old", "attn_apply_old",
+    "conv4_in", "delta_fused", "rms_gate", "combine_moe",
+    "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
     "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2", "sum8",
 ];
@@ -265,10 +293,9 @@ impl<'g> Engine<'g> {
             d: f(64)?,
             big: f(12288)?,
             big2: f(8192)?,
-            logits8: f(256)?,
+            logits8: f(512)?,
             experts_g: f(8 * 512)?,
             experts_u: f(8 * 512)?,
-            experts_h: f(8 * 512)?,
             scores: f(8)?,
             tables: Mem::new(6 * 64)?,
             attn: f(16 * context)?,
@@ -288,7 +315,7 @@ impl<'g> Engine<'g> {
             heads_per_gram: model.int("qwen4exp.ple.heads_per_ngram")? as usize,
             eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
         };
-        let batch = Some(Batch::new(context)?);
+        let blas = crate::blas::Blas::new()?;
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
         let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache })?;
@@ -296,15 +323,42 @@ impl<'g> Engine<'g> {
             l.experts.iter().for_each(|t| model.prefetch(t));
         }
         gpu.sync()?;
-        Ok(Engine { gpu, model, layers, batch, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], eos, ple_hash })
+        let mut engine_cache = cache;
+        let profile = profile_path(model);
+        let started = std::time::Instant::now();
+        let warmed = engine_cache.warm(gpu, model, &profile, |il, m| &layers[il].experts[m])?;
+        if warmed > 0 {
+            eprintln!("expert cache warmed with {warmed} matrices from {} in {:.1} s", profile.display(), started.elapsed().as_secs_f64());
+        }
+        let mut cache = engine_cache;
+        // Every expert in page-locked RAM (about 12 GB, locked), so misses are copied by the GPU without the CPU: done
+        // when RAM allows it, unless ADA_PIN=0.
+        let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
+        let pin = match std::env::var("ADA_PIN").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => available_ram() > experts_bytes + (6 << 30),
+        };
+        if pin {
+            let started = std::time::Instant::now();
+            let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m])?;
+            eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
+        }
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
     }
 
     pub fn eos(&self) -> u32 {
         self.eos
     }
 
+    /// Saves the expert usage counts, for the next start.
+    pub fn save_profile(&self) -> Res<()> {
+        self.cache.save_profile(&profile_path(self.model))
+    }
+
     /// Forgets the conversation.
     pub fn reset(&mut self) -> Res<()> {
+        self.end_prompt();
         for l in &self.layers {
             match &l.mix {
                 Mix::Delta { history, state, .. } => {
@@ -409,20 +463,11 @@ impl<'g> Engine<'g> {
             Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
                 qkvz.mul(s.mixed.ptr, s.big.ptr)?;
                 beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
-                self.run("delta_gates", 1, 32, &[Arg::Ptr(s.c.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(at(&s.d, 32)), Arg::I32(32)])?;
                 let slot = |back: usize| at(history, ((pos + 4 - back) % 4) * 8192);
-                self.each("copy_f32", 8192, &[Arg::Ptr(s.big.ptr), Arg::Ptr(slot(0)), Arg::I32(8192)])?;
-                self.each("conv4", 8192, &[Arg::Ptr(slot(3)), Arg::Ptr(slot(2)), Arg::Ptr(slot(1)), Arg::Ptr(slot(0)), Arg::Ptr(conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(8192)])?;
-                // q (16 heads) then k (16 heads), 128 values each
-                self.run("l2norm", 4, 256, &[Arg::Ptr(s.big2.ptr), Arg::I32(128), Arg::I32(32), Arg::F32(EPS)])?;
-                self.run(
-                    "delta_step",
-                    512,
-                    256,
-                    &[Arg::Ptr(state.ptr), Arg::Ptr(s.big2.ptr), Arg::Ptr(at(&s.big2, 2048)), Arg::Ptr(at(&s.big2, 4096)), Arg::Ptr(s.d.ptr), Arg::Ptr(at(&s.d, 32)), Arg::Ptr(s.xn.ptr), Arg::I32(32), Arg::I32(16)],
-                )?;
-                self.norm(s.xn.ptr, norm.ptr, s.gate.ptr, 4096, 128, 128)?;
-                self.each("gate_mul", 4096, &[Arg::Ptr(s.gate.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::I32(4096)])?;
+                self.each("conv4_in", 8192, &[Arg::Ptr(slot(3)), Arg::Ptr(slot(2)), Arg::Ptr(slot(1)), Arg::Ptr(s.big.ptr), Arg::Ptr(slot(0)), Arg::Ptr(conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(8192)])?;
+                // gates, q/k normalisation and the delta rule in one step
+                self.run("delta_fused", 512, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(s.big2.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(s.xn.ptr), Arg::F32(EPS)])?;
+                self.run("rms_gate", 32, 128, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::Ptr(s.gate.ptr), Arg::I32(128), Arg::I32(128), Arg::F32(EPS)])?;
                 out.mul(s.gate.ptr, s.block.ptr)
             }
             Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values } => {
@@ -465,11 +510,30 @@ impl<'g> Engine<'g> {
         let l = &self.layers[il];
         let s = &self.s;
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
-        s.logits8.read_pinned(&mut self.pinned, 256 * 4)?;
+        // The next layer's router on this layer's input: a guess at which experts it will want.
+        let guessing = il + 1 < LAYERS;
+        if guessing {
+            self.layers[il + 1].router.mul(s.mixed.ptr, s.logits8.ptr + 256 * 4)?;
+        }
+        s.logits8.read_pinned(&mut self.pinned, 512 * 4)?;
         let mut logits = [0f32; 256];
-        logits.copy_from_slice(self.pinned.floats(256));
+        logits.copy_from_slice(&self.pinned.floats(512)[..256]);
+        let mut next = [0f32; 256];
+        next.copy_from_slice(&self.pinned.floats(512)[256..]);
         self.mark("router")?;
         let (ids, scores) = crate::moe::route(&logits);
+        if let Some(guess) = self.guess.take() {
+            self.guess_slots += 8;
+            self.guess_right += ids.iter().filter(|e| guess[..8].contains(e)).count();
+            self.guess_right12 += ids.iter().filter(|e| guess.contains(e)).count();
+        }
+        if guessing {
+            let mut order: Vec<usize> = (0..256).collect();
+            order.select_nth_unstable_by(11, |&a, &b| next[b].total_cmp(&next[a]));
+            order[..12].sort_by(|&a, &b| next[b].total_cmp(&next[a]));
+            self.guess = Some(std::array::from_fn(|i| order[i]));
+        }
+        let l = &self.layers[il];
         self.chosen = ids;
         let mut tables = [0u64; 48];
         self.cache.begin();
@@ -488,8 +552,7 @@ impl<'g> Engine<'g> {
         for (m, out) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
             l.expert_run[m].launch(512, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(out.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
         }
-        self.each("silu_mul", 8 * 512, &[Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.experts_h.ptr), Arg::I32(8 * 512)])?;
-        l.expert_run[2].launch(256, 256, &[table(4), table(5), Arg::Ptr(s.experts_h.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+        l.expert_run[2].launch(256, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
         self.mark("expert maths")?;
         let (l, s) = (&self.layers[il], &self.s);
         l.shared_gate.mul(s.mixed.ptr, s.b.ptr)?;
@@ -497,7 +560,8 @@ impl<'g> Engine<'g> {
         self.each("silu_mul", 512, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.b.ptr), Arg::I32(512)])?;
         l.shared_down.mul(s.b.ptr, s.c.ptr)?;
         l.shared_pick.mul(s.mixed.ptr, s.d.ptr)?;
-        self.each("add_gated", D, &[Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.block.ptr), Arg::I32(D as i32)])
+        // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)])
     }
 
     /// The first half of a layer: per-layer embedding, mixer, DeltaNet or attention.
@@ -519,8 +583,7 @@ impl<'g> Engine<'g> {
     pub fn expert_half(&mut self, il: usize) -> Res<()> {
         self.mix(&self.layers[il].ffn_mixer)?;
         self.mark("mixers")?;
-        self.experts(il)?;
-        self.combine()
+        self.experts(il)
     }
 
     /// What the last half added, before the hyper-connection weights.
@@ -532,6 +595,12 @@ impl<'g> Engine<'g> {
     pub fn layer(&mut self, il: usize, ffn: bool) -> Res<()> {
         self.sequence_half(il)?;
         if ffn {
+            // While the GPU works on the first half, fetch the experts guessed for the second.
+            let k = guess_size();
+            if let (Some(g), true) = (self.guess, k > 0) {
+                let l = &self.layers[il];
+                self.cache.prefetch(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &g[..k])?;
+            }
             self.expert_half(il)?;
         }
         Ok(())
