@@ -54,6 +54,8 @@ pub(crate) struct Layer {
     pub shared_down: Matrix,
     pub experts: [Tensor; 3],
     pub expert_run: [Kernel; 3],
+    /// Gate and up together, when they have the same type.
+    pub expert_gateup: Option<Kernel>,
     pub expert_grouped: [Kernel; 3],
 }
 
@@ -149,6 +151,16 @@ impl PleHash {
 fn guess_size() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| std::env::var("ADA_AHEAD").ok().and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
+}
+
+/// Blocks for the experts' input and down products (ADA_EXPERT_BLOCKS=in,down).
+fn expert_blocks() -> (u32, u32) {
+    static B: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let v = std::env::var("ADA_EXPERT_BLOCKS").unwrap_or_default();
+        let mut p = v.split(',').map(|x| x.trim().parse().ok());
+        (p.next().flatten().unwrap_or(512), p.next().flatten().unwrap_or(256))
+    })
 }
 
 /// The fused mixer kernels, unless ADA_FUSED_MIX=0.
@@ -277,6 +289,7 @@ impl<'g> Engine<'g> {
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
                 shared_up: matrix(&n("ffn_up_shexp.weight"))?,
                 shared_down: matrix(&n("ffn_down_shexp.weight"))?,
+                expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_grouped: [
                     gpu.kernel(&format!("grp_{}", suffix(experts[0].kind)?))?,
                     gpu.kernel(&format!("grp_{}", suffix(experts[1].kind)?))?,
@@ -576,10 +589,19 @@ impl<'g> Engine<'g> {
         self.ring.send(self.gpu, s.tables.ptr, &tables)?;
         self.ring.send(self.gpu, s.scores.ptr, &scores)?;
         let table = |i: usize| Arg::Ptr(s.tables.ptr + (i * 64) as u64);
-        for (m, out) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
-            l.expert_run[m].launch(512, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(out.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
+        match &l.expert_gateup {
+            // h = silu(gate) * up straight from one kernel; down reads it as is.
+            Some(k) => {
+                k.launch(expert_blocks().0, 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
+                l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+            }
+            None => {
+                for (m, out) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
+                    l.expert_run[m].launch(expert_blocks().0, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(out.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
+                }
+                l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+            }
         }
-        l.expert_run[2].launch(256, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
         self.mark("expert maths")?;
         let s = &self.s;
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);

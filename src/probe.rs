@@ -121,6 +121,14 @@ fn gpu_limits(gpu: &Gpu) -> Res<()> {
         gpu.sync()?;
     }
     println!("  launch + synchronise: {:5.1} us", start.elapsed().as_secs_f64() / 2000.0 * 1e6);
+    // Queued back to back with no waiting: the GPU-side cost of one more small dependent kernel.
+    gpu.sync()?;
+    let start = Instant::now();
+    for _ in 0..5000 {
+        silu.launch(1, 32, &tiny)?;
+    }
+    gpu.sync()?;
+    println!("  queued tiny kernel: {:5.2} us each", start.elapsed().as_secs_f64() / 5000.0 * 1e6);
     Ok(())
 }
 

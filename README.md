@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 40 to 49 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 239 to 253 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 262 to 269 tok/s | |
+| Decode | 41 to 51 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 241 to 261 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 263 to 270 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -146,8 +146,12 @@ Measured with `ADA_KPROF=1`, which times every kernel with CUDA events and label
 | Dynamic shared memory sized to the matrix, 384 blocks | recurrent-layer input 2.11 to 1.43 ms; output matrix 2.30 to 2.09 ms |
 | Router scores copied back on a side stream while the GPU computes the shared expert; shared expert fused | GPU busy while the CPU picks experts |
 | BF16 matrices kept at 16 bits | 186 more expert slots, about 2% |
+| Experts' gate and up in one kernel writing silu(gate) * up | one launch fewer per layer; the down product no longer recomputes the activation |
 
-Result: decode 39 to 47.7 tok/s (story), 36 to 44.6 (code).
+Result: decode 39 to 50.1 tok/s (story), 36 to 45.9 (code).
+
+Measured and not worth building: CUDA graphs (a queued kernel costs 1.3 us on the GPU, about 1.2 ms per token in all);
+block counts for the expert kernels (no effect).
 
 Where it stands: the large matrices now run at 200 to 214 GB/s, close to the 216 GB/s measured limit. The CPU spends
 0.56 ms per token choosing experts and otherwise waits for the GPU. One pass costs about 21 ms.
