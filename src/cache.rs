@@ -475,6 +475,22 @@ impl Cache {
         Ok(out)
     }
 
+    /// For speculative batches, start transfers on the decode miss lane.
+    /// The caller has synchronized the router read, so all earlier uses of
+    /// these slots on the main stream are complete. Join before using misses.
+    pub fn get_union_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3],
+                           routes: &[[usize; 8]], pending: &mut Vec<u64>) -> Res<Vec<[[u64; 8]; 3]>> {
+        let mut misses = Vec::new();
+        let out = routes.iter().map(|ids| self.lookup(model, layer, tensors, ids, &mut misses)).collect::<Res<Vec<_>>>()?;
+        if !misses.is_empty() {
+            pending.extend(misses.iter().map(|m| m.3));
+            self.ahead_done.wait_in(&self.miss.stream)?;
+            self.transfer(gpu, MISS, misses)?;
+            self.miss_done.record(&self.miss.stream)?;
+        }
+        Ok(out)
+    }
+
     /// Slots of all 256 experts of a layer's three tensors, for prompt blocks large enough to use nearly all of them,
     /// loading what is missing; popularity is left alone. Per expert: gate, up and down.
     pub fn get_all(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3]) -> Res<Vec<[u64; 3]>> {

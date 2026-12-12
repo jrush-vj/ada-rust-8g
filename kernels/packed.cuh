@@ -367,7 +367,8 @@ static __device__ __forceinline__ void packed_row4(const uint32_t * __restrict__
 // h[(e * 4 + t) * 512 + r] = silu(gate_e[r] . x_t) * (up_e[r] . x_t) for the n entries and nt tokens (x: nt x 2048).
 template <class Dec>
 static __device__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
-                                      const float * __restrict__ x, float * __restrict__ h, int n, int nt) {
+                                      const float * __restrict__ x, float * __restrict__ h, int n, int nt,
+                                      const uint64_t *order) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float xs[FEW * 2048];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
@@ -375,7 +376,7 @@ static __device__ void packed_gateup4(const uint64_t * gw, const uint64_t * gs, 
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
-        const int e = row / 512, r = row % 512;
+        const int e = order ? (int)order[row / 512] : row / 512, r = row % 512;
         float g[FEW], u[FEW];
         packed_row4<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, g);
         packed_row4<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, u);
@@ -418,8 +419,9 @@ static __device__ void packed_down4(const uint64_t * words, const uint64_t * sca
 
 #define FEW_KERNELS(name, Dec)                                                                                    \
     extern "C" __global__ void gu4_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
-                                          const uint64_t * us, const float * x, float * h, int n, int nt) {       \
-        packed_gateup4<Dec>(gw, gs, uw, us, x, h, n, nt);                                                         \
+                                          const uint64_t * us, const float * x, float * h, int n, int nt,        \
+                                          const uint64_t *order) {                                               \
+        packed_gateup4<Dec>(gw, gs, uw, us, x, h, n, nt, order);                                                         \
     }                                                                                                             \
     extern "C" __global__ void down4_##name(const uint64_t * w, const uint64_t * sc, const float * h,            \
                                             const float * wt, float * out, int n, int nt) {                       \

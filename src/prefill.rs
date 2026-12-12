@@ -697,11 +697,17 @@ impl Engine<'_> {
         self.cache.begin();
         let l = &self.layers[il];
         let (h0, m0) = (self.cache.hits, self.cache.misses);
-        let slots = self.cache.get_block(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &routes)?;
+        let few = l.expert_two.is_some() && (2..=4).contains(&n) && std::env::var_os("ADA_TWO_OFF").is_none();
+        let mut pending = Vec::new();
+        let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
+        let slots = if few && self.mtp_check && std::env::var("ADA_UNION_SPLIT").as_deref() == Ok("1") {
+            self.cache.get_union_split(self.gpu, self.model, il, tensors, &routes, &mut pending)?
+        } else {
+            self.cache.get_block(self.gpu, self.model, il, tensors, &routes)?
+        };
         lap(2, &mut clock);
         SMALL_MISSES.fetch_add(self.cache.misses - m0, std::sync::atomic::Ordering::Relaxed);
         SMALL_HITS.fetch_add(self.cache.hits - h0, std::sync::atomic::Ordering::Relaxed);
-        let few = self.layers[il].expert_two.is_some() && (2..=4).contains(&n) && std::env::var_os("ADA_TWO_OFF").is_none();
         if few {
             // the union of the tokens' experts, each read once (at most 32 entries)
             let mut entries: Vec<([u64; 3], [f32; 4])> = Vec::with_capacity(32);
@@ -721,7 +727,7 @@ impl Engine<'_> {
             let e = entries.len();
             self.cache.union_experts += e as u64;
             self.cache.unions += 1;
-            let mut tables = [0u64; 6 * 32];
+            let mut tables = [0u64; 7 * 32];
             let mut weights = [0f32; 32 * 4];
             for (i, (slot, w)) in entries.iter().enumerate() {
                 for m in 0..3 {
@@ -731,11 +737,40 @@ impl Engine<'_> {
                 weights[4 * i..4 * i + 4].copy_from_slice(w);
             }
             let (tab, wt) = (b.tables.ptr, b.scores.ptr);
-            self.ring.send(self.gpu, tab, &tables)?;
+            // Reorder only the gate/up jobs. Their destination slots and the
+            // order of the down reduction stay identical to the control.
+            let mut ready = 0;
+            if !pending.is_empty() {
+                let order = &mut tables[6*32..];
+                let mut tail = e;
+                for (i, (slot, _)) in entries.iter().enumerate() {
+                    if pending.contains(&slot[0]) || pending.contains(&slot[1]) {
+                        tail -= 1;
+                        order[tail] = i as u64;
+                    } else {
+                        order[ready] = i as u64;
+                        ready += 1;
+                    }
+                }
+            }
+            let len = if pending.is_empty() { 6*32 } else { 6*32+e };
+            self.ring.send(self.gpu, tab, &tables[..len])?;
             self.ring.send(self.gpu, wt, &weights)?;
             let table = |i: usize| Arg::Ptr(tab + (i * 32 * 8) as u64);
             let (gu, down) = self.layers[il].expert_two.as_ref().expect("checked");
-            gu.launch(((e * 512) as u32).div_ceil(8).min(512), 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.h.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            let gate = |count: usize, order: u64| -> Res<()> {
+                if count == 0 { return Ok(()); }
+                gu.launch(((count * 64) as u32).min(512), 256, &[table(0), table(1), table(2), table(3),
+                    Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.h.ptr), Arg::I32(count as i32), Arg::I32(n as i32), Arg::Ptr(order)])
+            };
+            if pending.is_empty() {
+                gate(e, 0)?;
+            } else {
+                let order = tab + 6*32*8;
+                gate(ready, order)?;
+                self.cache.wait_misses()?;
+                gate(e-ready, order + (ready*8) as u64)?;
+            }
             down.launch(256, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(wt), Arg::Ptr(b.moe.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
         } else {
             for (t, sl) in slots.iter().enumerate() {
