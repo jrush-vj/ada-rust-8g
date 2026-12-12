@@ -133,6 +133,8 @@ pub struct Engine<'g> {
     pub tokens: Vec<u32>,
     eos: u32,
     ple_hash: PleHash,
+    /// The next token's per-layer embedding rows, read from the file on another thread while layer 0 computes.
+    ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
 }
 
 struct PleHash {
@@ -392,6 +394,9 @@ impl<'g> Engine<'g> {
         }
         let eos = model.int("tokenizer.ggml.eos_token_id")? as u32;
         let list = |key: &str| -> Res<Vec<u64>> { Ok(model.ints(key)?.into_iter().map(|v| v as u64).collect()) };
+        if let Ok(t) = model.tensor("per_layer_token_embd.weight") {
+            model.advise_random(t);
+        }
         let ple_hash = PleHash {
             multipliers: list("qwen4exp.ple.layer_multipliers")?,
             sizes: list("qwen4exp.ple.head_vocab_sizes")?,
@@ -430,7 +435,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None) })
     }
 
     pub fn eos(&self) -> u32 {
@@ -519,7 +524,34 @@ impl<'g> Engine<'g> {
             self.s.res.write(stream * D * 4, &e)?;
         }
         self.tokens.push(token);
+        if self.layers.iter().any(|l| l.ple.is_some()) {
+            let rows = self.ple_hash.rows(&self.tokens);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let job = self.ple_job(rows)?;
+            rayon::spawn(move || {
+                let _ = tx.send(job());
+            });
+            *self.ple_next.lock().unwrap() = Some((self.tokens.len(), rx));
+        }
         Ok(())
+    }
+
+    /// A job decoding the given rows of the per-layer embedding table, each row's page faults on its own thread.
+    pub(crate) fn ple_job(&self, rows: Vec<usize>) -> Res<impl FnOnce() -> Vec<f32> + Send + 'static> {
+        let table = self.model.tensor("per_layer_token_embd.weight")?;
+        let (values, bytes) = table.kind.block();
+        let (dim, row, kind) = (table.shape[0], table.shape[0] / values * bytes, table.kind);
+        let data = self.model.data(table);
+        // SAFETY: the model's mapping lives as long as the engine, and every job is waited for within the step or block
+        // that made it.
+        let (ptr, len) = (data.as_ptr() as usize, data.len());
+        Ok(move || {
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            let mut emb = vec![0f32; rows.len() * dim];
+            use rayon::prelude::*;
+            emb.par_chunks_mut(dim).zip(rows.par_iter()).with_min_len(1).for_each(|(out, &r)| quant::decode(kind, &data[r * row..(r + 1) * row], out));
+            emb
+        })
     }
 
     pub fn set_residual(&self, v: &[f32]) -> Res<()> {
@@ -532,13 +564,15 @@ impl<'g> Engine<'g> {
     }
 
     pub(crate) fn per_layer_embedding(&self, p: &Ple) -> Res<()> {
-        let table = self.model.tensor("per_layer_token_embd.weight")?;
-        let (values, bytes) = table.kind.block();
-        let (dim, row) = (table.shape[0], table.shape[0] / values * bytes);
-        let rows = self.ple_hash.rows(&self.tokens);
-        let mut emb = vec![0f32; rows.len() * dim];
-        for (out, &r) in emb.chunks_exact_mut(dim).zip(&rows) {
-            quant::decode(table.kind, &self.model.data(table)[r * row..(r + 1) * row], out);
+        let started = std::time::Instant::now();
+        // read ahead by `embed` for this token, or now
+        let pending = self.ple_next.lock().unwrap().take();
+        let emb = match pending {
+            Some((at, rx)) if at == self.tokens.len() => rx.recv().map_err(|_| "per-layer embedding job failed")?,
+            _ => self.ple_job(self.ple_hash.rows(&self.tokens))?(),
+        };
+        if std::env::var_os("ADA_PLE_TIME").is_some() {
+            eprintln!("ple rows: waited {:.0} us", started.elapsed().as_secs_f64() * 1e6);
         }
         let s = &self.s;
         s.a.write(0, &emb)?;

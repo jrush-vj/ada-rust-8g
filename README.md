@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 48 to 54 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 606 to 857 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 834 to 1010 tok/s | |
+| Decode | 49 to 55 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 847 to 869 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 1008 to 1026 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -241,6 +241,16 @@ Experts on the CPU were measured too (`ada cpu-bench`, `src/cpu.rs`: AVX2 intege
 blocks, exact to 1e-7 of an f64 sum over the same 8-bit input): 2.7 GB/s on one core, 11 GB/s on six P-cores, about
 110 us per expert. That is no faster than PCIe (12.7 GB/s), so they are not used yet; splitting the misses between the
 CPU and PCIe could save about 1 ms more per token.
+
+## The per-layer embedding table is read from disk (2026-12-13)
+
+`per_layer_token_embd` is 11 GB (IQ4_NL) and stays memory-mapped: there is no room for it beside the 12.1 GB of
+experts in page-locked RAM. Each token reads 16 rows of it, hashed from its last few tokens, so mostly from the NVMe
+drive: 1.7 to 3 ms per token, one row after another, with the kernel's 128 KiB read-ahead on every fault.
+
+Now read-ahead is off for that tensor (`MADV_RANDOM`), the rows are read on separate threads, and in decoding the read
+starts as soon as the token is known (`embed`), so it overlaps layer 0. The wait at layer 1 fell to about 50 us:
+decode 48.3 to 51 tok/s on the code prompt. Prompt blocks read all their rows in parallel the same way.
 
 ## A GPU crash worth knowing about
 

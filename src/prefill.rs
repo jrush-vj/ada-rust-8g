@@ -542,20 +542,10 @@ impl Engine<'_> {
         if std::env::var_os("ADA_PLE_ONE_BY_ONE").is_some() {
             return self.ple_tokens(b, il, pos, n);
         }
-        // each token's embedding rows (hashed from it and the tokens before), decoded on the CPU
-        let table = self.model.tensor("per_layer_token_embd.weight")?;
-        let (values, bytes) = table.kind.block();
-        let (dim, row) = (table.shape[0], table.shape[0] / values * bytes);
-        let mut emb = Vec::with_capacity(n * D);
-        for t in 0..n {
-            let rows = self.ple_rows(&self.tokens[..pos + t + 1]);
-            assert_eq!(rows.len() * dim, D, "per-layer embedding width");
-            for &r in &rows {
-                let mut out = vec![0f32; dim];
-                quant::decode(table.kind, &self.model.data(table)[r * row..(r + 1) * row], &mut out);
-                emb.extend_from_slice(&out);
-            }
-        }
+        // each token's embedding rows (hashed from it and the tokens before), read from the file in parallel and decoded
+        let rows: Vec<usize> = (0..n).flat_map(|t| self.ple_rows(&self.tokens[..pos + t + 1])).collect();
+        let emb = self.ple_job(rows)?();
+        assert_eq!(emb.len(), n * D, "per-layer embedding width");
         b.mixed.write(0, &emb)?;
         let p = self.layers[il].ple.as_ref().expect("checked by the caller");
         self.mm(b, &p.key, b.mixed.ptr, D, b.wide.ptr, n)?;

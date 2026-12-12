@@ -211,6 +211,11 @@ impl Model {
         let _ = self.maps[t.file].advise_range(memmap2::Advice::WillNeed, t.offset, t.bytes);
     }
 
+    /// Read-ahead off for a tensor read in small random pieces (each page fault then reads one page, not 128 KiB).
+    pub fn advise_random(&self, t: &Tensor) {
+        let _ = self.maps[t.file].advise_range(memmap2::Advice::Random, t.offset, t.bytes);
+    }
+
     pub fn str(&self, key: &str) -> Res<&str> {
         match self.meta.get(key) {
             Some(Value::Str(s)) => Ok(s),
