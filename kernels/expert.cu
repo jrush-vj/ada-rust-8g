@@ -392,50 +392,58 @@ __device__ __forceinline__ void t2_cp4(void * smem, const void * gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(a), "l"(gmem));
 }
 
-template <class Dec, int NMAT, bool DOWN>
+template <class Dec, int NMAT, bool DOWN, int TOK, int ROWS>
 static __device__ __forceinline__ void tc2_grouped(const uint64_t * w0, const uint64_t * s0, const uint64_t * w1, const uint64_t * s1,
                                                    const int * __restrict__ starts, const int * __restrict__ pairs,
                                                    const __half * __restrict__ x, void * out, const float * __restrict__ score,
                                                    int cols, int rows) {
     using namespace nvcuda;
+    constexpr int TPW = TOK / 2;                                       // tokens per warp
+    constexpr int NF = TPW / 16;                                       // 16-token tiles per warp
+    constexpr int RPW = ROWS / 4;                                      // rows per warp
+    constexpr int RF = RPW / 16;                                       // 16-row tiles per warp
     if (starts[blockIdx.x + 1] <= starts[blockIdx.x]) return;
     extern __shared__ __align__(16) unsigned char smem[];
-    uint32_t * raw = (uint32_t *) smem;                                // [2][NMAT][64][4]
-    float * scl = (float *) (raw + 2 * NMAT * 64 * 4);                 // [2][NMAT][64]
-    __half * A = (__half *) (scl + 2 * NMAT * 64);                     // [NMAT][64][T2_LD]
-    __half * B = A + NMAT * 64 * T2_LD;                                // [2][64][T2_LD]
-    typename Dec::grid_t * grid = (typename Dec::grid_t *) (B + 2 * 64 * T2_LD);
-    float * C = (float *) A;                                           // [64 tokens][64 rows], at the end
-    __shared__ int pair[64];
-    const int tid = threadIdx.x, job = blockIdx.x, r0 = blockIdx.y * 64, warp = tid / 32;
-    const int from = starts[job], n = min(64, starts[job + 1] - from), nsb = cols / 256, nk = cols / T2_K;
+    uint32_t * raw = (uint32_t *) smem;                                // [2][NMAT][ROWS][4]
+    float * scl = (float *) (raw + 2 * NMAT * ROWS * 4);               // [2][NMAT][ROWS]
+    __half * A = (__half *) (scl + 2 * NMAT * ROWS);                   // [NMAT][ROWS][T2_LD]
+    __half * B = A + NMAT * ROWS * T2_LD;                              // [2][TOK][T2_LD]
+    typename Dec::grid_t * grid = (typename Dec::grid_t *) (B + 2 * TOK * T2_LD);
+    float * C = (float *) A;                                           // [TOK tokens][ROWS rows], at the end
+    __shared__ int pair[TOK];
+    const int tid = threadIdx.x, job = blockIdx.x, r0 = blockIdx.y * ROWS, warp = tid / 32;
+    const int from = starts[job], n = min(TOK, starts[job + 1] - from), nsb = cols / 256, nk = cols / T2_K;
     for (int i = tid; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
-    if (tid < 64) pair[tid] = pairs[from + min(tid, n - 1)];
+    if (tid < TOK) pair[tid] = pairs[from + min(tid, n - 1)];
     const uint32_t * wm[2] = {(const uint32_t *) w0[job], NMAT == 2 ? (const uint32_t *) w1[job] : nullptr};
     const float * sm[2] = {(const float *) s0[job], NMAT == 2 ? (const float *) s1[job] : nullptr};
     __syncthreads();
 
     auto issue = [&](int ks) {
         const int st = ks % 2, sb = (ks * T2_K) / 256, part = ((ks * T2_K) % 256) / 8;   // part: first word of the slice
-        for (int i = tid; i < NMAT * 128 + 256; i += blockDim.x) {
-            if (i < NMAT * 64) {
-                const int m = i / 64, row = i % 64;
-                t2_cp16(raw + ((st * NMAT + m) * 64 + row) * 4, wm[m] + ((size_t) (r0 + row) * nsb + sb) * 32 + part);
-            } else if (i < NMAT * 128) {
-                const int k = i - NMAT * 64, m = k / 64, row = k % 64;
-                t2_cp4(scl + (st * NMAT + m) * 64 + row, sm[m] + (size_t) (r0 + row) * nsb + sb);
+        for (int i = tid; i < NMAT * 2 * ROWS + TOK * 4; i += blockDim.x) {
+            if (i < NMAT * ROWS) {
+                const int m = i / ROWS, row = i % ROWS;
+                t2_cp16(raw + ((st * NMAT + m) * ROWS + row) * 4, wm[m] + ((size_t) (r0 + row) * nsb + sb) * 32 + part);
+            } else if (i < NMAT * 2 * ROWS) {
+                const int k = i - NMAT * ROWS, m = k / ROWS, row = k % ROWS;
+                t2_cp4(scl + (st * NMAT + m) * ROWS + row, sm[m] + (size_t) (r0 + row) * nsb + sb);
             } else {
-                const int k = i - NMAT * 128, t = k / 4, q = k % 4, p = pair[t];
-                t2_cp16(B + (st * 64 + t) * T2_LD + q * 8, x + (size_t) (DOWN ? p : p / 8) * cols + ks * T2_K + q * 8);
+                const int k = i - NMAT * 2 * ROWS, t = k / 4, q = k % 4, p = pair[t];
+                t2_cp16(B + (st * TOK + t) * T2_LD + q * 8, x + (size_t) (DOWN ? p : p / 8) * cols + ks * T2_K + q * 8);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NMAT][2];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NMAT][RF][NF];
     #pragma unroll
-    for (int m = 0; m < NMAT; ++m) { wmma::fill_fragment(acc[m][0], 0.0f); wmma::fill_fragment(acc[m][1], 0.0f); }
-    const int wr = 16 * (warp / 2), wt = 32 * (warp % 2);
+    for (int m = 0; m < NMAT; ++m)
+        #pragma unroll
+        for (int r = 0; r < RF; ++r)
+            #pragma unroll
+            for (int f = 0; f < NF; ++f) wmma::fill_fragment(acc[m][r][f], 0.0f);
+    const int wr = RPW * (warp / 2), wt = TPW * (warp % 2);
 
     issue(0);
     for (int ks = 0; ks < nk; ++ks) {
@@ -443,63 +451,70 @@ static __device__ __forceinline__ void tc2_grouped(const uint64_t * w0, const ui
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
         if (ks + 1 < nk) issue(ks + 1);
-        // decode: NMAT x 64 rows x 4 words
-        for (int i = tid; i < NMAT * 256; i += blockDim.x) {
-            const int m = i / 256, row = (i / 4) % 64, lw = i % 4;
+        // decode: NMAT x ROWS rows x 4 words
+        for (int i = tid; i < NMAT * ROWS * 4; i += blockDim.x) {
+            const int m = i / (ROWS * 4), row = (i / 4) % ROWS, lw = i % 4;
             float v[8];
-            Dec::decode(raw[((st * NMAT + m) * 64 + row) * 4 + lw], grid, v);
-            const float sc = scl[(st * NMAT + m) * 64 + row];
+            Dec::decode(raw[((st * NMAT + m) * ROWS + row) * 4 + lw], grid, v);
+            const float sc = scl[(st * NMAT + m) * ROWS + row];
             uint4 o;
             o.x = pack_half2(v[0] * sc, v[1] * sc); o.y = pack_half2(v[2] * sc, v[3] * sc);
             o.z = pack_half2(v[4] * sc, v[5] * sc); o.w = pack_half2(v[6] * sc, v[7] * sc);
-            *(uint4 *) (A + (m * 64 + row) * T2_LD + lw * 8) = o;
+            *(uint4 *) (A + (m * ROWS + row) * T2_LD + lw * 8) = o;
         }
         __syncthreads();
         #pragma unroll
         for (int k = 0; k < T2_K; k += 16) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
-            wmma::load_matrix_sync(b[0], B + (st * 64 + wt) * T2_LD + k, T2_LD);
-            wmma::load_matrix_sync(b[1], B + (st * 64 + wt + 16) * T2_LD + k, T2_LD);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[NMAT][RF];
             #pragma unroll
-            for (int m = 0; m < NMAT; ++m) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-                wmma::load_matrix_sync(a, A + (m * 64 + wr) * T2_LD + k, T2_LD);
-                wmma::mma_sync(acc[m][0], a, b[0], acc[m][0]);
-                wmma::mma_sync(acc[m][1], a, b[1], acc[m][1]);
+            for (int m = 0; m < NMAT; ++m)
+                #pragma unroll
+                for (int r = 0; r < RF; ++r) wmma::load_matrix_sync(a[m][r], A + (m * ROWS + wr + 16 * r) * T2_LD + k, T2_LD);
+            #pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, B + (st * TOK + wt + 16 * f) * T2_LD + k, T2_LD);
+                #pragma unroll
+                for (int m = 0; m < NMAT; ++m)
+                    #pragma unroll
+                    for (int r = 0; r < RF; ++r) wmma::mma_sync(acc[m][r][f], a[m][r], b, acc[m][r][f]);
             }
         }
     }
     __syncthreads();
     #pragma unroll
-    for (int f = 0; f < 2; ++f) {
-        if (NMAT == 2) {
-            #pragma unroll
-            for (int i = 0; i < acc[0][f].num_elements; ++i) {
-                const float g = acc[0][f].x[i];
-                acc[0][f].x[i] = g / (1.0f + __expf(-g)) * acc[NMAT - 1][f].x[i];
+    for (int r = 0; r < RF; ++r)
+        #pragma unroll
+        for (int f = 0; f < NF; ++f) {
+            if (NMAT == 2) {
+                #pragma unroll
+                for (int i = 0; i < acc[0][r][f].num_elements; ++i) {
+                    const float g = acc[0][r][f].x[i];
+                    acc[0][r][f].x[i] = g / (1.0f + __expf(-g)) * acc[NMAT - 1][r][f].x[i];
+                }
             }
+            // C[token][row]
+            wmma::store_matrix_sync(C + (wt + 16 * f) * ROWS + wr + 16 * r, acc[0][r][f], ROWS, wmma::mem_col_major);
         }
-        // C[token][row]
-        wmma::store_matrix_sync(C + (wt + 16 * f) * 64 + wr, acc[0][f], 64, wmma::mem_col_major);
-    }
     __syncthreads();
-    for (int i = tid; i < 64 * n; i += blockDim.x) {
-        const int t = i / 64, row = i % 64, p = pair[t];
-        const float v = C[t * 64 + row];
+    for (int i = tid; i < ROWS * n; i += blockDim.x) {
+        const int t = i / ROWS, row = i % ROWS, p = pair[t];
+        const float v = C[t * ROWS + row];
         if (DOWN) ((float *) out)[(size_t) p * rows + r0 + row] = v * score[p];
         else ((__half *) out)[(size_t) p * rows + r0 + row] = __float2half(v);
     }
 }
 
-#define TC2_KERNELS(name, Dec)                                                                                     \
-    extern "C" __global__ void __launch_bounds__(256) tc2_gu_##name(const uint64_t * w0, const uint64_t * s0, const uint64_t * w1, \
+#define TC2_ONE(prefix, name, Dec, TOK, ROWS)                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) prefix##_gu_##name(const uint64_t * w0, const uint64_t * s0, const uint64_t * w1, \
             const uint64_t * s1, const int * starts, const int * pairs, const __half * x, __half * out) {          \
-        tc2_grouped<Dec, 2, false>(w0, s0, w1, s1, starts, pairs, x, out, nullptr, 2048, 512);                    \
+        tc2_grouped<Dec, 2, false, TOK, ROWS>(w0, s0, w1, s1, starts, pairs, x, out, nullptr, 2048, 512);         \
     }                                                                                                              \
-    extern "C" __global__ void __launch_bounds__(256) tc2_down_##name(const uint64_t * w0, const uint64_t * s0,     \
+    extern "C" __global__ void __launch_bounds__(256) prefix##_down_##name(const uint64_t * w0, const uint64_t * s0, \
             const int * starts, const int * pairs, const __half * h, float * out, const float * score) {           \
-        tc2_grouped<Dec, 1, true>(w0, s0, nullptr, nullptr, starts, pairs, h, out, score, 512, 2048);              \
+        tc2_grouped<Dec, 1, true, TOK, ROWS>(w0, s0, nullptr, nullptr, starts, pairs, h, out, score, 512, 2048);   \
     }
+#define TC2_KERNELS(name, Dec) TC2_ONE(tc2, name, Dec, 64, 64) TC2_ONE(tc3, name, Dec, 128, 64) TC2_ONE(tc4, name, Dec, 64, 128)
 
 TC2_KERNELS(iq3_s, Iq3<false>)
 TC2_KERNELS(iq3_xxs, Iq3<true>)

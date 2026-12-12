@@ -452,7 +452,7 @@ extern "C" __global__ void route_topk_b(const float * __restrict__ logits, int *
 // One block of 1024 threads.
 extern "C" __global__ void group_b(const int * __restrict__ ids, int pairs_n, const unsigned long long * __restrict__ experts,
                                    unsigned long long words_bytes, unsigned long long * __restrict__ tables, int jmax,
-                                   int * __restrict__ starts, int * __restrict__ pairs) {
+                                   int * __restrict__ starts, int * __restrict__ pairs, int per) {
     __shared__ int count[256], first_pair[256], first_job[256], fill[256], jobs;
     for (int e = threadIdx.x; e < 256; e += blockDim.x) { count[e] = 0; fill[e] = 0; }
     __syncthreads();
@@ -464,7 +464,7 @@ extern "C" __global__ void group_b(const int * __restrict__ ids, int pairs_n, co
             first_pair[e] = pp;
             first_job[e] = jj;
             pp += count[e];
-            jj += (count[e] + 63) / 64;
+            jj += (count[e] + per - 1) / per;
         }
         jobs = jj;
     }
@@ -474,10 +474,10 @@ extern "C" __global__ void group_b(const int * __restrict__ ids, int pairs_n, co
         pairs[first_pair[e] + atomicAdd(&fill[e], 1)] = p;
     }
     for (int e = threadIdx.x; e < 256; e += blockDim.x) {
-        const int chunks = (count[e] + 63) / 64;
+        const int chunks = (count[e] + per - 1) / per;
         for (int q = 0; q < chunks; ++q) {
             const int job = first_job[e] + q;
-            starts[job] = first_pair[e] + 64 * q;
+            starts[job] = first_pair[e] + per * q;
             #pragma unroll
             for (int m = 0; m < 3; ++m) {
                 tables[(2 * m) * jmax + job] = experts[e * 3 + m];

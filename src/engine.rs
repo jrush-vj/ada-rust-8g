@@ -119,7 +119,7 @@ pub(crate) struct Layer {
     pub expert_tc: [Kernel; 3],
     /// Pipelined prompt kernels (kernels/expert.cu, tc2): gate and up together when they share a type, and down; with
     /// the shared memory each needs.
-    pub expert_tc2: Option<(Kernel, u32, Kernel, u32)>,
+    pub expert_tc2: Option<Tc2>,
 }
 
 /// Working vectors of the token in flight.
@@ -348,7 +348,7 @@ fn zeroed(floats: usize) -> Res<Mem> {
 
 /// Dynamic shared memory of a tc2 kernel with `mats` matrices: packed words and scales (2 stages), the decoded slice(s)
 /// and inputs (2 stages) of 40-half rows, the codebook; the 64 x 64 result reuses the space from the decoded slices on.
-fn tc2_shared(mats: usize, kind: Kind) -> u32 {
+fn tc2_shared(mats: usize, kind: Kind, tok: usize, rows: usize) -> u32 {
     let grid = match kind {
         Kind::Iq3Xxs => 256 * 4,
         Kind::Iq3S => 512 * 4,
@@ -356,8 +356,16 @@ fn tc2_shared(mats: usize, kind: Kind) -> u32 {
         Kind::Iq2Xs => 512 * 8,
         _ => 2048 * 4,
     };
-    let (raw, tiles) = (2 * mats * 64 * 4 * 4 + 2 * mats * 64 * 4, (mats + 2) * 64 * 40 * 2);
-    (raw + (tiles + grid).max(64 * 64 * 4)) as u32
+    let (raw, tiles) = (2 * mats * rows * 4 * 4 + 2 * mats * rows * 4, (mats * rows + 2 * tok) * 40 * 2);
+    (raw + (tiles + grid).max(tok * rows * 4)) as u32
+}
+
+/// The pipelined prompt expert kernels of a layer and their shared memory: [64-token jobs, 128-token jobs].
+pub(crate) struct Tc2 {
+    pub gu: [(Kernel, u32); 2],
+    pub down: [(Kernel, u32); 2],
+    /// 128-row tiles with 64-token jobs: gate/up and down.
+    pub tall: [(Kernel, u32); 2],
 }
 
 fn suffix(kind: Kind) -> Res<&'static str> {
@@ -502,12 +510,12 @@ impl<'g> Engine<'g> {
                 ),
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_tc2: if experts[0].kind == experts[1].kind {
-                    Some((
-                        gpu.kernel(&format!("tc2_gu_{}", suffix(experts[0].kind)?))?,
-                        tc2_shared(2, experts[0].kind),
-                        gpu.kernel(&format!("tc2_down_{}", suffix(experts[2].kind)?))?,
-                        tc2_shared(1, experts[2].kind),
-                    ))
+                    let (a, b) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
+                    Some(Tc2 {
+                        gu: [(gpu.kernel(&format!("tc2_gu_{a}"))?, tc2_shared(2, experts[0].kind, 64, 64)), (gpu.kernel(&format!("tc3_gu_{a}"))?, tc2_shared(2, experts[0].kind, 128, 64))],
+                        down: [(gpu.kernel(&format!("tc2_down_{b}"))?, tc2_shared(1, experts[2].kind, 64, 64)), (gpu.kernel(&format!("tc3_down_{b}"))?, tc2_shared(1, experts[2].kind, 128, 64))],
+                        tall: [(gpu.kernel(&format!("tc4_gu_{a}"))?, tc2_shared(2, experts[0].kind, 64, 128)), (gpu.kernel(&format!("tc4_down_{b}"))?, tc2_shared(1, experts[2].kind, 64, 128))],
+                    })
                 } else {
                     None
                 },

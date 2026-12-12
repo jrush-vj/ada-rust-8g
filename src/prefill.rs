@@ -33,10 +33,10 @@ fn hgemm16() -> bool {
     *ON.get_or_init(|| std::env::var_os("ADA_HGEMM16").is_some())
 }
 
-/// The largest prompt block (ADA_BLOCK, default 4096); `Engine::prompt_block` picks what fits.
+/// The largest prompt block (ADA_BLOCK, default 8192); `Engine::prompt_block` picks what fits.
 pub fn block_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(4096, |v: usize| v.clamp(4, 4096)))
+    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(8192, |v: usize| v.clamp(4, 8192)))
 }
 
 /// Per-token working vectors, one block's worth of each.
@@ -111,12 +111,17 @@ impl Batch {
     }
 
     fn build(context: usize, block: usize, stage: usize, alloc: &mut dyn FnMut(usize) -> Res<Mem>) -> Res<Batch> {
+        // Each token's 8 expert outputs. Never live at the same time as the experts' gate and up outputs (the fallback
+        // kernels'), nor as a mixer's normed copy (the one-token-at-a-time path and the per-layer embeddings), which
+        // therefore share its memory.
+        let parts = alloc(block * (8 * 2048) * 4)?;
+        let half = (block * 4096 * 4) as u64;
         Ok(Batch {
             weights: alloc(2048 * 12288 * 4)?,
             weights_half: alloc(2048 * 12288 * 2)?,
             inputs_half: alloc(block * 8192 * 2)?,
             res: alloc(block * (WIDE) * 4)?,
-            xn: alloc(block * (WIDE) * 4)?,
+            xn: Mem::view(parts.ptr, block * WIDE * 4),
             lo: alloc(block * (260) * 4)?,
             gate: alloc(block * (WIDE) * 4)?,
             mixed: alloc(block * (D) * 4)?,
@@ -130,8 +135,8 @@ impl Batch {
             gates: alloc(block * (64) * 4)?,
             keys: alloc(block * (512) * 4)?,
             logits: alloc(block * (256) * 4)?,
-            g: alloc(block * (8 * 512) * 4)?,
-            u: alloc(block * (8 * 512) * 4)?,
+            g: Mem::view(parts.ptr, block * (8 * 512) * 4),
+            u: Mem::view(parts.ptr + half, block * (8 * 512) * 4),
             h: alloc(block * (8 * 512) * 4)?,
             moe: alloc(block * (D) * 4)?,
             sg: alloc(block * (512) * 4)?,
@@ -143,7 +148,7 @@ impl Batch {
             tables: alloc(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
             // grouping on the GPU: ids, the layer's expert slots, job tables, starts and pairs (see `Jobs`)
             jobs: alloc(Jobs::new(block).bytes)?,
-            parts: alloc(block * (8 * 2048) * 4)?,
+            parts,
             qsa: alloc(Qsa::new(block, context).bytes)?,
             stage: alloc(stage * 512 * 2 * 2)?,
             rstd: alloc(block * HC * 4)?,
@@ -266,7 +271,7 @@ impl Engine<'_> {
             }
             if rows == w.rows {
                 // ADA_HGEMM16=1: FP16 sums, then the result widened to f32
-                if hgemm16() {
+                if hgemm16() && n * rows * 2 <= b.weights.bytes {
                     self.blas.mul_half16(b.weights_half.ptr, rows, cols, b.inputs_half.ptr, b.weights.ptr, n)?;
                     return self.each("f16_to_f32", n * rows, &[Arg::Ptr(b.weights.ptr), Arg::Ptr(out), Arg::I32((n * rows) as i32)]);
                 }
@@ -408,13 +413,17 @@ impl Engine<'_> {
     }
 
     /// A layer's routed experts on the tensor cores: b.mixed -> b.parts (each pair's output times its weight).
-    fn tc_experts(&self, b: &Batch, l: &Layer, j: usize, n: usize, table: &dyn Fn(usize) -> Arg, starts: Arg, pairs: Arg) -> Res<()> {
+    fn tc_experts(&self, b: &Batch, l: &Layer, j: usize, n: usize, table: &dyn Fn(usize) -> Arg, starts: Arg, pairs: Arg, wide: bool) -> Res<()> {
         match &l.expert_tc2 {
-            Some((gu, gu_shared, down, down_shared)) if std::env::var_os("ADA_TC1").is_none() => {
+            Some(k) if std::env::var_os("ADA_TC1").is_none() => {
+                // 64-token jobs: 128-row tiles unless ADA_TALL=0 (each staged input then serves twice the rows)
+                let tall = !wide && std::env::var("ADA_TALL").map_or(true, |v| v != "0");
+                let ((gu, gu_shared), (down, down_shared)) = if tall { (&k.tall[0], &k.tall[1]) } else { (&k.gu[usize::from(wide)], &k.down[usize::from(wide)]) };
+                let rows = if tall { 128 } else { 64 };
                 // inputs in FP16 once; silu(gate) * up in FP16 into b.h's room
                 self.each("rows_to_half", n * D, &[Arg::Ptr(b.mixed.ptr), Arg::I32(D as i32), Arg::I32(D as i32), Arg::Ptr(b.inputs_half.ptr), Arg::I32(n as i32), Arg::I32(D as i32)])?;
-                gu.launch_2d_shared(j as u32, 512 / 64, 256, *gu_shared, &[table(0), table(1), table(2), table(3), starts, pairs, Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.h.ptr)])?;
-                down.launch_2d_shared(j as u32, 2048 / 64, 256, *down_shared, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr)])
+                gu.launch_2d_shared(j as u32, (512 / rows) as u32, 256, *gu_shared, &[table(0), table(1), table(2), table(3), starts, pairs, Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.h.ptr)])?;
+                down.launch_2d_shared(j as u32, (2048 / rows) as u32, 256, *down_shared, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr)])
             }
             _ => {
                 // A 64 x 72 + B 64 x 72 halves, C 64 x 64 floats over them, and the largest codebook (IQ1_M: 2048 words)
@@ -464,6 +473,8 @@ impl Engine<'_> {
             Ok(())
         })?;
         let j = jobs.jmax;
+        // ADA_TOK128=1: 128 tokens to a job (each expert's weights decoded half as often, but fewer blocks run: slower)
+        let per = if self.layers[il].expert_tc2.is_some() && std::env::var_os("ADA_TC1").is_none() && std::env::var_os("ADA_TOK128").is_some() { 128 } else { 64 };
         self.run(
             "group_b",
             1,
@@ -477,13 +488,14 @@ impl Engine<'_> {
                 Arg::I32(j as i32),
                 Arg::Ptr(base + jobs.starts as u64),
                 Arg::Ptr(base + jobs.pairs as u64),
+                Arg::I32(per as i32),
             ],
         )?;
         self.mark("b expert fetch")?;
         let l = &self.layers[il];
         let table = |i: usize| Arg::Ptr(base + (jobs.tables + i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(base + jobs.starts as u64), Arg::Ptr(base + jobs.pairs as u64));
-        self.tc_experts(b, l, j, n, &table, starts, pairs)?;
+        self.tc_experts(b, l, j, n, &table, starts, pairs, per == 128)?;
         GROUPING.with(|g| g.borrow().as_ref().expect("made above").1[il].record(&Stream::main()))
     }
 
@@ -559,7 +571,7 @@ impl Engine<'_> {
         let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(starts_at), Arg::Ptr(pairs_at));
         if tensor_cores() {
-            self.tc_experts(b, l, j, n, &table, starts, pairs)?;
+            self.tc_experts(b, l, j, n, &table, starts, pairs, false)?;
         } else {
             for (m, out) in [(0usize, &b.g), (1, &b.u)] {
                 l.expert_grouped[m].launch_2d(j as u32, 8, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
@@ -575,11 +587,12 @@ impl Engine<'_> {
         self.each("sum8", n * 2048, &[Arg::Ptr(b.parts.ptr), Arg::Ptr(b.moe.ptr), Arg::I32(n as i32)])?;
         self.mark("b expert maths")?;
         let l = &self.layers[il];
-        self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
-        self.mm(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n)?;
+        // b.inputs_half still holds b.mixed in FP16 (the router's product, then the routed experts' conversion)
+        self.mm_from(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n, true)?;
+        self.mm_from(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n, true)?;
+        self.mm_from(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n, true)?;
         self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
-        self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
         self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])
     }
 
@@ -625,6 +638,12 @@ impl Engine<'_> {
     fn run_block(&mut self, b: &Batch, tokens: &[u32], need_last: bool) -> Res<()> {
         let n = tokens.len();
         let pos = self.tokens.len();
+        // this block's per-layer embeddings, unless the previous block started them: read from the file while the
+        // embeddings and layer 0 are prepared and computed
+        if self.layers.iter().any(|l| l.ple.is_some()) && self.ple_ahead.lock().unwrap().as_ref().is_none_or(|a| a.0 != pos || a.1 != n) {
+            let history: Vec<u32> = [&self.tokens[..], tokens].concat();
+            self.start_ple(&history, pos, n)?;
+        }
         let table = self.model.tensor("token_embd.weight")?;
         let row = D / table.kind.block().0 * table.kind.block().1;
         let mut embd = vec![0f32; n * D];
@@ -699,13 +718,8 @@ impl Engine<'_> {
         let next = pos + n;
         if self.feeding.len() > next && self.feeding[..next] == self.tokens[..next] {
             let k = (self.feeding.len() - next).min(self.feed_block);
-            let rows: Vec<usize> = (0..k).flat_map(|t| self.ple_rows(&self.feeding[..next + t + 1])).collect();
-            let job = self.ple_job(rows)?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(job());
-            });
-            *self.ple_ahead.lock().unwrap() = Some((next, k, rx));
+            let history = self.feeding.clone();
+            self.start_ple(&history, next, k)?;
         }
         // sent from page-locked memory without waiting for the GPU (the previous block has finished with it)
         if self.ple_pinned.as_ref().is_none_or(|p| p.len() < emb.len() * 4) {
@@ -754,16 +768,25 @@ impl Engine<'_> {
         done
     }
 
+    /// Starts reading the per-layer embeddings of positions pos .. pos + n (history holds at least those tokens).
+    fn start_ple(&self, history: &[u32], pos: usize, n: usize) -> Res<()> {
+        let rows: Vec<usize> = (0..n).flat_map(|t| self.ple_rows(&history[..pos + t + 1])).collect();
+        let job = self.ple_job(rows)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        *self.ple_ahead.lock().unwrap() = Some((pos, n, rx));
+        Ok(())
+    }
+
     /// The block size for a prompt ending at `end`: the largest of block_size(), 2048, 1024, ... whose buffers the expert
     /// cache can lend (bigger blocks decode each expert's weights for more tokens at once).
     pub fn prompt_block(&self, end: usize) -> usize {
         let ctx = end.next_multiple_of(256).min(self.context);
         let stage = if ctx > self.window { ctx } else { 0 };
-        let mut size = block_size();
-        while size > 256 && Batch::size(ctx, size, stage) > self.cache.lendable() {
-            size /= 2;
-        }
-        size
+        let fits = |size: usize| Batch::size(ctx, size, stage) <= self.cache.lendable();
+        [8192, 7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter().filter(|&s| s <= block_size()).find(|&s| fits(s)).unwrap_or(256)
     }
 
     /// Gives the prompt buffers' memory back to the expert cache.
