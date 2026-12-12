@@ -450,7 +450,27 @@ impl Engine<'_> {
                 let (keys, values) = match host {
                     Some(h) if end > self.window => {
                         let (sk, sv) = (b.stage.ptr, b.stage.ptr + (b.ctx * 512 * 2) as u64);
-                        self.run("kv_stage", end, 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::Ptr(sk), Arg::Ptr(sv), Arg::I32(end as i32)])?;
+                        let historical = end - self.window;
+                        let mut mask = 0;
+                        // Scores are dead once all per-query selection lists exist.
+                        // Never read the list for queries that saw <= TOP blocks.
+                        if selecting && (pos + 1) / QSA_POOL > QSA_TOP && n <= self.window
+                            && std::env::var("ADA_KV_UNION").as_deref() == Ok("1") {
+                            let blocks = historical.div_ceil(QSA_POOL);
+                            let words = blocks.div_ceil(32);
+                            mask = b.qsa.ptr + qs.scores as u64;
+                            let bitmap = Mem::view(mask, words * 4);
+                            bitmap.clear()?;
+                            self.each("kv_mark", n * QSA_TOP, &[Arg::Ptr(list), Arg::Ptr(mask),
+                                Arg::I32(blocks as i32), Arg::I32((n * QSA_TOP) as i32)])?;
+                            if crate::cuda::KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+                                let mut bits = vec![0u32; words];
+                                bitmap.read(&mut bits)?;
+                                let kept: u32 = bits.iter().map(|v| v.count_ones()).sum();
+                                eprintln!("KV union {kept}/{blocks} historical blocks for {n} queries");
+                            }
+                        }
+                        self.run("kv_stage", end, 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::Ptr(sk), Arg::Ptr(sv), Arg::I32(end as i32), Arg::Ptr(mask)])?;
                         (sk, sv)
                     }
                     _ => (keys.ptr, values.ptr),

@@ -420,7 +420,7 @@ const STAGE_BYTES: usize = 4096 * 110;
 const KERNELS: [&str; 87] = [
     "select_tiles", "select_ids",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",

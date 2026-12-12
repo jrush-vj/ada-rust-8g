@@ -141,9 +141,18 @@ extern "C" __global__ void kv_gather(const int * __restrict__ list, int p, int n
 
 // A prompt block ending at `end`: positions 0 .. end - 1 of one layer into FP16 stage buffers ([c][2][256]); the last
 // `window` from the ring, older ones from the host tier. One warp per (cell, head, key or value).
+// Only mark host blocks. The unfinished block for every query lies in the
+// live ring because the prompt block is never larger than the ring.
+extern "C" __global__ void kv_mark(const int *list, unsigned *mask, int past, int n) {
+    GRID_1D(n) {
+        const unsigned j = (unsigned)list[i];
+        if (j < (unsigned)past) atomicOr(mask + (j >> 5), 1u << (j & 31));
+    }
+}
+
 extern "C" __global__ void kv_stage(const __half * __restrict__ ring_k, const __half * __restrict__ ring_v, int window,
                                     const unsigned char * __restrict__ host_k, const unsigned char * __restrict__ host_v,
-                                    __half * __restrict__ stage_k, __half * __restrict__ stage_v, int end) {
+                                    __half * __restrict__ stage_k, __half * __restrict__ stage_v, int end, const unsigned *mask) {
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < end * 4; w += stride) {
         const int cell = w / 4, head = (w / 2) % 2, isv = w % 2;
@@ -152,7 +161,9 @@ extern "C" __global__ void kv_stage(const __half * __restrict__ ring_k, const __
             const __half * src = (isv ? ring_v : ring_k) + ((size_t) (cell % window) * 2 + head) * 256;
             ((uint4 *) dst)[lane] = ((const uint4 *) src)[lane];
         } else {
-            q8_get_row((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane);
+            const unsigned j = cell / QSA_POOL;
+            if (!mask || (mask[j >> 5] & (1u << (j & 31))))
+                q8_get_row((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane);
         }
     }
 }
