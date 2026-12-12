@@ -161,7 +161,14 @@ fn many(gpu: &Gpu, base: &str) -> Res<[Kernel; 4]> {
     Ok([gpu.kernel(&format!("{base}1"))?, gpu.kernel(&format!("{base}2"))?, gpu.kernel(&format!("{base}3"))?, gpu.kernel(&format!("{base}4"))?])
 }
 
+struct Integer {
+    quant: Kernel,
+    run: [Kernel; 4],
+    scratch: Mem,
+}
+
 pub struct Matrix {
+    integer: Option<Integer>,
     data: Data,
     pub cols: usize,
     pub rows: usize,
@@ -178,6 +185,23 @@ impl Matrix {
         let cols = t.shape[0];
         let rows = t.elements() / cols;
         let data = model.data(t);
+        let format = match t.kind {
+            Kind::Q4K => 4, Kind::Q5K => 5, Kind::Q6K => 6,
+            Kind::Q8_0 => 8, Kind::Iq4Xs => 14, _ => 0,
+        };
+        let enabled = match std::env::var("ADA_DP4A").as_deref() {
+            Ok("1") => true,
+            Ok("head") => t.name == "output.weight",
+            Ok("dense") => t.name != "output.weight" && rows >= 512,
+            _ => false,
+        };
+        let integer = if enabled && format != 0 && cols % 256 == 0 {
+            Some(Integer {
+                quant: gpu.kernel("ada_quant8")?,
+                run: many(gpu, &format!("ada_dp{format}_"))?,
+                scratch: Mem::new(4 * (cols / 32) * 40)?,
+            })
+        } else { None };
         Ok(if bytes_form(t.kind).is_some() && cols % 256 == 0 {
             let b = to_bytes(t.kind, data, rows, cols);
             let offsets = if b.offsets.is_empty() { None } else { Some(upload(&b.offsets)?) };
@@ -185,7 +209,7 @@ impl Matrix {
                 // Values were stored as v - 32; back to 0..63.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | ((((v as i32 + 32) as u32) & 15) << (4 * j)))).collect();
                 let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
-                Matrix { data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel(&mv_name("mv_six"))?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")?, expand_half: gpu.kernel("dequant_six_h")? }
+                Matrix { integer, data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel(&mv_name("mv_six"))?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")?, expand_half: gpu.kernel("dequant_six_h")? }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
                 // Eight weights to a word.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
@@ -195,6 +219,7 @@ impl Matrix {
                     None => None,
                 };
                 Matrix {
+                    integer,
                     data: Data::Nibbles { q: upload(&words)?, hi, scales: upload(&b.scales)?, offsets, iq4: t.kind == Kind::Iq4Xs },
                     cols,
                     rows,
@@ -203,16 +228,16 @@ impl Matrix {
                     expand: gpu.kernel("dequant_nib")?, expand_half: gpu.kernel("dequant_nib_h")?,
                 }
             } else {
-                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel(&mv_name("mv_q"))?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")?, expand_half: gpu.kernel("dequant_h")? }
+                Matrix { integer, data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel(&mv_name("mv_q"))?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")?, expand_half: gpu.kernel("dequant_h")? }
             }
         } else if t.kind == Kind::Bf16 && cols % 4 == 0 && std::env::var_os("ADA_BF16_AS_F32").is_none() {
             let w = Mem::new(data.len())?;
             w.write(0, data)?;
-            Matrix { data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")?, expand_half: gpu.kernel("dequant_bf16_h")? }
+            Matrix { integer, data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")?, expand_half: gpu.kernel("dequant_bf16_h")? }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")?, expand_half: gpu.kernel("f32_to_f16")? }
+            Matrix { integer, data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")?, expand_half: gpu.kernel("f32_to_f16")? }
         })
     }
 
@@ -294,11 +319,31 @@ impl Matrix {
         }
     }
 
+    // Only full matrix products use the experimental path. Stacked draft
+    // expert slices keep the reference kernel and its row offsets.
+    fn integer_mul(&self, dp: &Integer, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        let (q, hi, scales, offsets) = match &self.data {
+            Data::Six { q, hi, scales } => (q.ptr, hi.ptr, scales.ptr, 0),
+            Data::Quant { q, scales, .. } => (q.ptr, 0, scales.ptr, 0),
+            Data::Nibbles { q, hi, scales, offsets, .. } =>
+                (q.ptr, hi.as_ref().map_or(0, |m| m.ptr), scales.ptr, offsets.as_ref().map_or(0, |m| m.ptr)),
+            _ => unreachable!(),
+        };
+        let cols = self.cols as i32;
+        dp.quant.launch((n * self.cols / 256) as u32, 256, &[
+            Arg::Ptr(x), Arg::Ptr(dp.scratch.ptr), Arg::I32(cols), Arg::I32(stride as i32), Arg::I32(n as i32),
+        ])?;
+        dp.run[n-1].launch(self.rows.div_ceil(8).min(mv_blocks()) as u32, 256, &[
+            Arg::Ptr(q), Arg::Ptr(hi), Arg::Ptr(scales), Arg::Ptr(offsets), Arg::Ptr(dp.scratch.ptr),
+            Arg::Ptr(out), Arg::I32(cols), Arg::I32(self.rows as i32),
+        ])
+    }
+
     /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once per launch of up to 4.
     pub fn mul_many(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
         assert!((1..=8).contains(&n));
         // Up to 4 inputs a launch, as many as fit in 64 KB of shared memory.
-        let per = (4).min((64 << 10) / (self.cols * 4)).max(1);
+        let per = if self.integer.is_some() { 4 } else { (4).min((64 << 10) / (self.cols * 4)).max(1) };
         let mut done = 0;
         while done < n {
             let k = per.min(n - done);
@@ -309,6 +354,9 @@ impl Matrix {
     }
 
     fn mul_chunk(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        if let Some(dp) = &self.integer {
+            return self.integer_mul(dp, x, stride, out, n);
+        }
         let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
         let shared = (n * self.cols * 4) as u32;
         let run = &self.run_many[n - 1];
@@ -345,6 +393,9 @@ impl Matrix {
 
     /// out = W x, queued.
     pub fn mul(&self, x: u64, out: u64) -> Res<()> {
+        if let Some(dp) = &self.integer {
+            return self.integer_mul(dp, x, self.cols, out, 1);
+        }
         if crate::cuda::KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
             let kind = match &self.data {
                 Data::Quant { .. } => "q8",

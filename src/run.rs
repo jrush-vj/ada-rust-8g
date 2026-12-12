@@ -614,8 +614,8 @@ pub fn mv_bench(path: &str) -> Res<()> {
             Ok(start.elapsed().as_secs_f64() / 50.0 * 1e6)
         };
         let single = time(&|| m.mul(x.ptr, out.ptr))?;
-        let many: Vec<f64> = [1, 2, 4].iter().map(|&n| time(&|| m.mul_many(x.ptr, m.cols, out.ptr, n))).collect::<Res<_>>()?;
-        println!("{name:36} {:?} {}x{}: single {single:7.1} us, n=1 {:7.1}, n=2 {:7.1}, n=4 {:7.1}", t.kind, m.rows, m.cols, many[0], many[1], many[2]);
+        let many: Vec<f64> = [1, 2, 3, 4].iter().map(|&n| time(&|| m.mul_many(x.ptr, m.cols, out.ptr, n))).collect::<Res<_>>()?;
+        println!("{name:36} {:?} {}x{}: single {single:7.1} us, n=1 {:7.1}, n=2 {:7.1}, n=3 {:7.1}, n=4 {:7.1}", t.kind, m.rows, m.cols, many[0], many[1], many[2], many[3]);
     }
     Ok(())
 }
