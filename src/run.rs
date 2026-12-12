@@ -200,7 +200,10 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let mut pending = Vec::new();
     // A character can span tokens: only whole ones are passed on.
+    let trace = std::env::var_os("ADA_MTP_STATS").is_some();
+    let mut token_us = Vec::new();
     let mut say = |t: u32, pending: &mut Vec<u8>| -> bool {
+        if trace { token_us.push(start.elapsed().as_micros() as u64); }
         pending.extend(tokenizer.decode(&[t]));
         let whole = match std::str::from_utf8(pending) {
             Ok(_) => pending.len(),
@@ -214,7 +217,6 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         true
     };
-    let trace = std::env::var_os("ADA_MTP_STATS").is_some();
     let counters = |e: &Engine| {
         let c = &e.cache;
         [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions]
@@ -368,20 +370,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             engine.step(t, None)?;
             break;
         }
-        pending.extend(tokenizer.decode(&[t]));
-        // A character can span tokens: only whole ones are passed on.
-        let whole = match std::str::from_utf8(&pending) {
-            Ok(_) => pending.len(),
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => pending.len(),
-        };
-        if whole > 0 {
-            let text = String::from_utf8_lossy(&pending[..whole]).into_owned();
-            pending.drain(..whole);
-            if !emit(&text) {
-                break;
-            }
-        }
+        if !say(t, &mut pending) { break; }
         if stats.generated < o.max_tokens && engine.tokens.len() + 1 < engine.context {
             if greedy {
                 selected = Some(engine.greedy_step(t)?);
@@ -394,6 +383,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     }
     stats.seconds = start.elapsed().as_secs_f64();
     if trace {
+        eprintln!("ADA_TOKENS {}", serde_json::json!({"offset_us":token_us}));
         let mut delta = counters(engine);
         for (d, before) in delta.iter_mut().zip(initial) { *d -= before; }
         eprintln!("ADA_CACHE {}", serde_json::json!({
