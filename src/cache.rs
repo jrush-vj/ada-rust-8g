@@ -497,22 +497,56 @@ impl Cache {
     /// Copies every expert tensor into page-locked memory (about 12 GB for this model), in parallel.
     pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
         let tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
+        let direct = std::env::var("ADA_DIRECT_PIN").as_deref() == Ok("1");
         let mut starts = Vec::with_capacity(120);
         let mut total = 0;
         for t in &tensors {
-            starts.push(total);
-            total += t.bytes.next_multiple_of(4096);
+            // Preserve alignment of the GGUF payload within its first page.
+            let head = if direct { t.offset % 4096 } else { 0 };
+            starts.push(total + head);
+            total += (head + t.bytes).next_multiple_of(4096);
         }
         let mut host = Pinned::new(total)?;
         let base = host.as_mut_ptr() as usize;
         use rayon::prelude::*;
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let files = if direct && base.is_multiple_of(4096) {
+            model.paths.iter().map(|p| std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_DIRECT).open(p).ok()).collect::<Vec<_>>()
+        } else { vec![] };
+        let loaded = std::sync::atomic::AtomicUsize::new(0);
         (0..120).into_par_iter().for_each(|i| {
-            let d = model.data(tensors[i]);
+            let t = tensors[i];
+            if let Some(Some(f)) = files.get(t.file) {
+                let head = t.offset % 4096;
+                let padded = (head + t.bytes).next_multiple_of(4096);
+                let mut done = 0;
+                while done < head + t.bytes {
+                    let to = base + starts[i] - head + done;
+                    let from = t.offset - head + done;
+                    let bytes = (padded - done).min(8 << 20);
+                    // SAFETY: each worker owns a disjoint, page-rounded part
+                    // of host. No device reads occur before this loop joins.
+                    let got = unsafe { libc::pread(f.as_raw_fd(), to as *mut libc::c_void, bytes, from as libc::off_t) };
+                    if got <= 0 { break; }
+                    done += got as usize;
+                }
+                if done >= head + t.bytes {
+                    loaded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+            // Filesystems and drivers can refuse direct I/O into pinned pages.
+            // Overwrite even a partially read tensor in that case.
+            let d = model.data(t);
             for (k, c) in d.chunks(16 << 20).enumerate() {
                 // SAFETY: each tensor has its own stretch of the allocation.
                 unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (base + starts[i] + k * (16 << 20)) as *mut u8, c.len()) };
             }
         });
+        if direct {
+            eprintln!("direct expert reads: {} of 120 tensors", loaded.into_inner());
+        }
         // per (layer, matrix): device address of the original blocks, then bytes per expert
         let dev = host.device_ptr()?;
         let mut info = vec![0u64; 240];

@@ -647,8 +647,10 @@ impl<'g> Engine<'g> {
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
         let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache })?;
-        for l in &layers {
-            l.experts.iter().for_each(|t| model.prefetch(t));
+        if std::env::var("ADA_DIRECT_PIN").as_deref() != Ok("1") {
+            for l in &layers {
+                l.experts.iter().for_each(|t| model.prefetch(t));
+            }
         }
         gpu.sync()?;
         let mut engine_cache = cache;
