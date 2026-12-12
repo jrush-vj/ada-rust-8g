@@ -90,7 +90,8 @@ impl Batch {
             block: alloc(block * (D) * 4)?,
             wide: alloc(block * (WIDE) * 4)?,
             big: alloc(block * (12288) * 4)?,
-            history: alloc((block + 3) * 8192 * 4)?,
+            // the convolutions' history: 3 earlier rows for DeltaNet, 9 for the per-layer embeddings
+            history: alloc((block + 9) * 8192 * 4)?,
             four: alloc(block * (4096) * 4)?,
             norm: alloc(block * (4096) * 4)?,
             gates: alloc(block * (64) * 4)?,
@@ -374,6 +375,46 @@ impl Engine<'_> {
 
     /// Per-layer embeddings depend on the tokens before each one: done token by token (one layer has them).
     fn ple_block(&mut self, b: &Batch, il: usize, pos: usize, n: usize) -> Res<()> {
+        if std::env::var_os("ADA_PLE_ONE_BY_ONE").is_some() {
+            return self.ple_tokens(b, il, pos, n);
+        }
+        // each token's embedding rows (hashed from it and the tokens before), decoded on the CPU
+        let table = self.model.tensor("per_layer_token_embd.weight")?;
+        let (values, bytes) = table.kind.block();
+        let (dim, row) = (table.shape[0], table.shape[0] / values * bytes);
+        let mut emb = Vec::with_capacity(n * D);
+        for t in 0..n {
+            let rows = self.ple_rows(&self.tokens[..pos + t + 1]);
+            assert_eq!(rows.len() * dim, D, "per-layer embedding width");
+            for &r in &rows {
+                let mut out = vec![0f32; dim];
+                quant::decode(table.kind, &self.model.data(table)[r * row..(r + 1) * row], &mut out);
+                emb.extend_from_slice(&out);
+            }
+        }
+        b.mixed.write(0, &emb)?;
+        let p = self.layers[il].ple.as_ref().expect("checked by the caller");
+        self.mm(b, &p.key, b.mixed.ptr, D, b.wide.ptr, n)?;
+        self.mm(b, &p.value, b.mixed.ptr, D, b.block.ptr, n)?;
+        self.norm(b.wide.ptr, p.norm_key.ptr, b.xn.ptr, n * WIDE, D, WIDE)?;
+        self.norm(b.res.ptr, p.norm_query.ptr, b.gate.ptr, n * WIDE, D, WIDE)?;
+        self.run("ple_gate_b", n * HC, 256, &[Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(b.block.ptr), Arg::Ptr(b.big.ptr), Arg::I32(D as i32)])?;
+        // history: the 9 positions before the block from the ring (position q lives in slot q % 10), then the block
+        for k in 0..9 {
+            let slot = (pos + 10 - 9 + k) % 10;
+            self.each("copy_f32", WIDE, &[Arg::Ptr(at(&p.history, slot * WIDE)), Arg::Ptr(at(&b.history, k * WIDE)), Arg::I32(WIDE as i32)])?;
+        }
+        self.norm(b.big.ptr, p.norm_conv.ptr, at(&b.history, 9 * WIDE), n * WIDE, D, WIDE)?;
+        self.each("conv_dil_b", n * WIDE, &[Arg::Ptr(b.history.ptr), Arg::Ptr(p.conv.ptr), Arg::Ptr(b.wide.ptr), Arg::I32(WIDE as i32), Arg::I32(n as i32)])?;
+        for t in n.saturating_sub(10)..n {
+            let slot = (pos + t) % 10;
+            self.each("copy_f32", WIDE, &[Arg::Ptr(at(&b.history, (9 + t) * WIDE)), Arg::Ptr(at(&p.history, slot * WIDE)), Arg::I32(WIDE as i32)])?;
+        }
+        self.each("add2", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.big.ptr), Arg::Ptr(b.wide.ptr), Arg::I32((n * WIDE) as i32)])
+    }
+
+    /// The same one token at a time (ADA_PLE_ONE_BY_ONE), for comparison.
+    fn ple_tokens(&mut self, b: &Batch, il: usize, pos: usize, n: usize) -> Res<()> {
         let all = std::mem::take(&mut self.tokens);
         let mut done = Ok(());
         for t in 0..n {

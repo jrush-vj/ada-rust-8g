@@ -175,3 +175,35 @@ extern "C" __global__ void attn_apply_old(const float * __restrict__ p, const fl
         if (lane == 0) ((float4 *) (out + (size_t) t * 4096 + h * 256))[c] = acc;
     }
 }
+
+// Per-layer embeddings for a block: block b is stream b % 4 of token b / 4 (value has one row per token).
+extern "C" __global__ void ple_gate_b(const float * __restrict__ key, const float * __restrict__ query,
+                                      const float * __restrict__ value, float * __restrict__ gated, int dim) {
+    __shared__ float partial[32];
+    const size_t base = (size_t) blockIdx.x * dim;
+    const float * v = value + (size_t) (blockIdx.x / 4) * dim;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += key[base + i] * query[base + i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) s += partial[i];
+    s *= rsqrtf((float) dim);
+    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float signed_mag = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+    const float g = 1.0f / (1.0f + expf(-signed_mag));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) gated[base + i] = v[i] * g;
+}
+
+// Dilated causal convolution over a block: hist holds 9 earlier rows then the block's; out[t] = silu(sum of rows
+// t, t+3, t+6, t+9 with the 4 taps).
+extern "C" __global__ void conv_dil_b(const float * __restrict__ hist, const float * __restrict__ w, float * __restrict__ out,
+                                      int width, int count) {
+    GRID_1D(count * width) {
+        const int j = i % width;
+        const float4 k = ((const float4 *) w)[j];
+        const float v = hist[i] * k.x + hist[i + 3 * width] * k.y + hist[i + 6 * width] * k.z + hist[i + 9 * width] * k.w;
+        out[i] = v / (1.0f + expf(-v));
+    }
+}

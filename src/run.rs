@@ -215,11 +215,22 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     engine.reset()?;
     // Two calls, so the second starts from state the first left behind.
     let cut = ids.len() / 2 + 3;
+    let timing = std::env::var_os("ADA_KPROF").is_some();
+    crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let start = Instant::now();
     let mut unused = vec![0f32; engine.vocab];
     feed(&mut engine, &ids[..cut], &mut unused)?;
     feed(&mut engine, &ids[cut..], &mut block)?;
     let fast = start.elapsed().as_secs_f64();
+    if timing {
+        crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (times, busy) = crate::cuda::kernel_times()?;
+        let n = ids.len() as f64;
+        println!("blocks: {:.3} ms per token, GPU kernels {:.3}", fast * 1e3 / n, busy / n);
+        for (name, count, ms) in times.iter().take(22) {
+            println!("  {name:24} {:8.1} launches {:6.3} ms per token", *count as f64, ms / n);
+        }
+    }
     if crate::profile::on() {
         crate::profile::report(ids.len());
     }

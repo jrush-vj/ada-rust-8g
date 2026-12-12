@@ -32,14 +32,14 @@ pub(crate) enum Mix {
 }
 
 pub(crate) struct Ple {
-    key: Matrix,
-    value: Matrix,
-    norm_key: Mem,
-    norm_query: Mem,
-    norm_conv: Mem,
-    conv: Mem,
+    pub key: Matrix,
+    pub value: Matrix,
+    pub norm_key: Mem,
+    pub norm_query: Mem,
+    pub norm_conv: Mem,
+    pub conv: Mem,
     /// The last 10 normalised gated values (the convolution has 4 taps, 3 tokens apart).
-    history: Mem,
+    pub history: Mem,
 }
 
 pub(crate) struct Layer {
@@ -230,7 +230,8 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 43] = [
+const KERNELS: [&str; 45] = [
+    "ple_gate_b", "conv_dil_b",
     "fetch_missing",
     "route_gpu",
     "shared_in",
@@ -505,6 +506,11 @@ impl<'g> Engine<'g> {
 
     pub fn set_residual(&self, v: &[f32]) -> Res<()> {
         self.s.res.write(0, v)
+    }
+
+    /// The embedding-table rows a token reads, from itself and the tokens before it.
+    pub(crate) fn ple_rows(&self, history: &[u32]) -> Vec<usize> {
+        self.ple_hash.rows(history)
     }
 
     pub(crate) fn per_layer_embedding(&self, p: &Ple) -> Res<()> {

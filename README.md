@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 41 to 51 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 422 to 486 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 478 to 513 tok/s | |
+| Decode | 42 to 52 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 434 to 534 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 532 to 569 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -200,6 +200,7 @@ expert types into 3 bytes per word would add about 11% capacity (IQ3_S, 55% of t
 | Blocks of 2048 tokens (the cap was 1024) | expert fetch 1.14 to 0.72 ms per token |
 | Experts on the tensor cores: a block decodes a 64-row strip once into FP16 and multiplies it against up to 64 tokens (WMMA, FP32 sums); `ADA_TC=0` for the FP32 path | expert maths 2.16 to 0.69 ms per token; 243 to 385 tok/s |
 | The next layer's experts fetched on the copy engine while this layer computes (blocks of 256 tokens or more) | 385 to 464 tok/s |
+| Per-layer embeddings for the whole block at once (two matrix products, batched norms and gate, a dilated convolution over the block); `ADA_PLE_ONE_BY_ONE=1` for the old path | about 5%; matches the one-token path to 3e-6 on the FP32 settings |
 
 Accuracy, against llama.cpp on an 812-token prompt (`ada check-llama`, capture from `tools/refdump.cpp`): the KL
 divergence of the next-token distribution is 0.136 for ada's exact FP32 path and 0.148 with tensor cores. The 0.136
