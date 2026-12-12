@@ -232,7 +232,9 @@ static __device__ void grouped(const uint64_t * words, const uint64_t * scales, 
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float xs[GROUP_TILE * 2048];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
-    const int job = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32, nsb = cols / 256;
+    // Each job's rows are split over `tiles` blocks: block x is tile (x % tiles) of job (x / tiles).
+    const int tiles = gridDim.y, job = blockIdx.x, tile = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32, nsb = cols / 256;
+    const int per = rows / tiles, r0 = tile * per, r1 = r0 + per;
     const uint32_t * w = (const uint32_t *) words[job];
     const float * sc = (const float *) scales[job];
     for (int from = starts[job]; from < starts[job + 1]; from += GROUP_TILE) {
@@ -244,7 +246,7 @@ static __device__ void grouped(const uint64_t * words, const uint64_t * scales, 
             ((float4 *) xs)[i] = ((const float4 *) src)[i % (cols / 4)];
         }
         __syncthreads();
-        for (int r = warp; r < rows; r += blockDim.x / 32) {
+        for (int r = r0 + warp; r < r1; r += blockDim.x / 32) {
             float acc[GROUP_TILE] = {0, 0, 0, 0};
             for (int sb = 0; sb < nsb; ++sb) {
                 const uint32_t word = w[((size_t) r * nsb + sb) * 32 + lane];

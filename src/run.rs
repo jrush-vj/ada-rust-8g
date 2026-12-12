@@ -111,6 +111,12 @@ pub fn generate(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], o: &
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    if std::env::var_os("ADA_LAUNCHES").is_some() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (n, ns) = (crate::cuda::LAUNCHES.load(Relaxed), crate::cuda::LAUNCH_NS.load(Relaxed));
+        let tokens = (stats.prompt + stats.generated) as f64;
+        eprintln!("{:.0} launches per token, {:.2} ms of CPU time in them per token", n as f64 / tokens, ns as f64 / 1e6 / tokens);
+    }
     if crate::profile::on() {
         crate::profile::report(stats.prompt + stats.generated);
     }

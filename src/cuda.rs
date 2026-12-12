@@ -141,7 +141,7 @@ impl Ring {
                     o += c.len();
                 }
             }
-            if pieces.len() > 1 && copy_threads() > 1 {
+            if pieces.len() > 1 && copy_threads() > 1 && n > (4 << 20) {
                 use rayon::prelude::*;
                 // SAFETY (inside): every piece goes to its own stretch of the ring.
                 copy_pool().install(|| pieces.par_iter().for_each(|&(c, o)| std::ptr::copy_nonoverlapping(c.as_ptr(), (base + o) as *mut u8, c.len())));
@@ -270,8 +270,25 @@ pub enum Arg {
     F32(f32),
 }
 
+/// Launches made, and the CPU time spent in them (nanoseconds).
+pub static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAUNCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Kernel {
     pub fn launch(&self, blocks: u32, threads: u32, args: &[Arg]) -> Res<()> {
+        self.launch_2d(blocks, 1, threads, args)
+    }
+
+    /// A grid of `x` by `y` blocks.
+    pub fn launch_2d(&self, x: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
+        let started = std::time::Instant::now();
+        let r = self.launch_inner(x, y, threads, args);
+        LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAUNCH_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    fn launch_inner(&self, blocks: u32, y: u32, threads: u32, args: &[Arg]) -> Res<()> {
         assert!(args.len() <= 16, "too many kernel arguments");
         let mut values = [0u64; 16];
         for (v, a) in values.iter_mut().zip(args) {
@@ -290,7 +307,7 @@ impl Kernel {
         // SAFETY: params holds one pointer per kernel parameter, all alive for the call.
         check(
             unsafe {
-                cuLaunchKernel(self.0, blocks, 1, 1, threads, 1, 1, 0, std::ptr::null_mut(), params.as_mut_ptr(), std::ptr::null_mut())
+                cuLaunchKernel(self.0, blocks, y, 1, threads, 1, 1, 0, std::ptr::null_mut(), params.as_mut_ptr(), std::ptr::null_mut())
             },
             "cuLaunchKernel",
         )

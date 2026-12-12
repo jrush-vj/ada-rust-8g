@@ -54,7 +54,6 @@ pub(crate) struct Layer {
     pub shared_down: Matrix,
     pub experts: [Tensor; 3],
     pub expert_run: [Kernel; 3],
-    pub expert_run_block: [Kernel; 3],
     pub expert_grouped: [Kernel; 3],
 }
 
@@ -243,11 +242,6 @@ impl<'g> Engine<'g> {
                     gpu.kernel(&format!("grp_{}", suffix(experts[0].kind)?))?,
                     gpu.kernel(&format!("grp_{}", suffix(experts[1].kind)?))?,
                     gpu.kernel(&format!("grp_{}", suffix(experts[2].kind)?))?,
-                ],
-                expert_run_block: [
-                    gpu.kernel(&format!("inb_ada_{}", suffix(experts[0].kind)?))?,
-                    gpu.kernel(&format!("inb_ada_{}", suffix(experts[1].kind)?))?,
-                    gpu.kernel(&format!("downb_ada_{}", suffix(experts[2].kind)?))?,
                 ],
                 experts,
                 expert_run,

@@ -96,6 +96,10 @@ fn at(m: &Mem, floats: usize) -> u64 {
 impl Engine<'_> {
     /// out[t] = W x[t] for `n` tokens, inputs `stride` floats apart.
     fn mm(&self, b: &Batch, w: &Matrix, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        // A few tokens: read each weight once and skip expanding the matrix.
+        if n <= 8 && std::env::var_os("ADA_NO_MANY").is_none() {
+            return w.mul_many(x, stride, out, n);
+        }
         assert!(w.rows * w.cols * 4 <= b.weights.bytes, "matrix larger than the scratch space");
         let weights = w.expanded(b.weights.ptr)?;
         b.blas.mul(weights, w.rows, w.cols, x, stride, out, n)
@@ -221,10 +225,10 @@ impl Engine<'_> {
         let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(starts_at), Arg::Ptr(pairs_at));
         for (m, out) in [(0usize, &b.g), (1, &b.u)] {
-            l.expert_grouped[m].launch(j as u32, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
+            l.expert_grouped[m].launch_2d(j as u32, 8, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
         }
         self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
-        l.expert_grouped[2].launch(j as u32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
+        l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
         self.each("sum8", n * 2048, &[Arg::Ptr(b.parts.ptr), Arg::Ptr(b.moe.ptr), Arg::I32(n as i32)])?;
         self.mark("b expert maths")?;
         let l = &self.layers[il];

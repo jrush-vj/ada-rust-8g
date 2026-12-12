@@ -327,3 +327,97 @@ extern "C" __global__ void dequant_nib(const unsigned * __restrict__ q, const un
         out[i] = scales[i / 32] * v + (offsets ? offsets[i / 32] : 0.0f);
     }
 }
+
+// ---------------------------------------------------------------------------------------- a few tokens at once
+
+// The same matrices times up to 8 inputs (`stride` floats apart), reading each weight once. out[t * rows + r].
+// Inputs are read from L2 rather than shared memory: 8 of them would not fit.
+#define MANY 8
+
+extern "C" __global__ void mv_f32_n(const float * __restrict__ w, const float * __restrict__ x, int stride, float * __restrict__ out,
+                                    int cols, int rows, int n) {
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const float4 * row = (const float4 *) (w + (size_t) r * cols);
+        float acc[MANY] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = lane; i < cols / 4; i += 32) {
+            const float4 a = row[i];
+            #pragma unroll
+            for (int k = 0; k < MANY; ++k) {
+                if (k < n) {
+                    const float4 b = ((const float4 *) (x + (size_t) k * stride))[i];
+                    acc[k] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MANY; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (k < n && lane == 0) out[(size_t) k * rows + r] = v;
+        }
+    }
+}
+
+extern "C" __global__ void mv_q_n(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
+                                  const float * __restrict__ x, int stride, float * __restrict__ out, int cols, int rows, int bs, int n) {
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const int * row = q + (size_t) r * (cols / 4);
+        float acc[MANY] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = lane; i < cols / 4; i += 32) {
+            const int a = row[i];
+            const float s = scales[(size_t) r * per_row + (i >> shift)];
+            const float o = offsets ? offsets[(size_t) r * per_row + (i >> shift)] : 0.0f;
+            const float w0 = s * (float) (int8_t) a + o, w1 = s * (float) (int8_t) (a >> 8) + o;
+            const float w2 = s * (float) (int8_t) (a >> 16) + o, w3 = s * (float) (a >> 24) + o;
+            #pragma unroll
+            for (int k = 0; k < MANY; ++k) {
+                if (k < n) {
+                    const float4 b = ((const float4 *) (x + (size_t) k * stride))[i];
+                    acc[k] += w0 * b.x + w1 * b.y + w2 * b.z + w3 * b.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MANY; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (k < n && lane == 0) out[(size_t) k * rows + r] = v;
+        }
+    }
+}
+
+extern "C" __global__ void mv_nib_n(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const float * __restrict__ scales,
+                                    const float * __restrict__ offsets, const float * __restrict__ x, int stride, float * __restrict__ out,
+                                    int cols, int rows, int iq4, int n) {
+    __shared__ float levels[16];
+    if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const unsigned * row = q + (size_t) r * (cols / 8);
+        float acc[MANY] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = lane; i < cols / 8; i += 32) {
+            const unsigned w = row[i], h = hi ? hi[(size_t) r * (cols / 8) + i] : 0u;
+            const float s = scales[(size_t) r * (cols / 32) + (i >> 2)];
+            const float o = offsets ? offsets[(size_t) r * (cols / 32) + (i >> 2)] : 0.0f;
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned nib = (w >> (4 * j)) & 15u;
+                v[j] = s * (iq4 ? levels[nib] : small_float(nib | (((h >> j) & 1u) << 4))) + o;
+            }
+            #pragma unroll
+            for (int k = 0; k < MANY; ++k) {
+                if (k < n) {
+                    const float4 a = ((const float4 *) (x + (size_t) k * stride))[2 * i], b = ((const float4 *) (x + (size_t) k * stride))[2 * i + 1];
+                    acc[k] += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MANY; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (k < n && lane == 0) out[(size_t) k * rows + r] = v;
+        }
+    }
+}

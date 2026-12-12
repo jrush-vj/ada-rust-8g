@@ -146,6 +146,8 @@ pub struct Matrix {
     pub cols: usize,
     pub rows: usize,
     run: Kernel,
+    /// The same for up to 8 inputs at once.
+    run_many: Kernel,
     expand: Kernel,
 }
 
@@ -170,15 +172,16 @@ impl Matrix {
                     cols,
                     rows,
                     run: gpu.kernel("mv_nib")?,
+                    run_many: gpu.kernel("mv_nib_n")?,
                     expand: gpu.kernel("dequant_nib")?,
                 }
             } else {
-                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, expand: gpu.kernel("dequant")? }
+                Matrix { data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel("mv_q")?, run_many: gpu.kernel("mv_q_n")?, expand: gpu.kernel("dequant")? }
             }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, expand: gpu.kernel("copy_f32")? }
+            Matrix { data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: gpu.kernel("mv_f32_n")?, expand: gpu.kernel("copy_f32")? }
         })
     }
 
@@ -208,6 +211,38 @@ impl Matrix {
             )?,
         }
         Ok(scratch)
+    }
+
+    /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once.
+    pub fn mul_many(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+        assert!((1..=8).contains(&n));
+        let blocks = self.rows.div_ceil(8).min(192) as u32;
+        let (cols, rows, s, count) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32), Arg::I32(stride as i32), Arg::I32(n as i32));
+        match &self.data {
+            Data::Quant { q, scales, offsets, bs } => self.run_many.launch(
+                blocks,
+                256,
+                &[Arg::Ptr(q.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, Arg::I32(*bs as i32), count],
+            ),
+            Data::Nibbles { q, hi, scales, offsets, iq4 } => self.run_many.launch(
+                blocks,
+                256,
+                &[
+                    Arg::Ptr(q.ptr),
+                    Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
+                    Arg::Ptr(scales.ptr),
+                    Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)),
+                    Arg::Ptr(x),
+                    s,
+                    Arg::Ptr(out),
+                    cols,
+                    rows,
+                    Arg::I32(i32::from(*iq4)),
+                    count,
+                ],
+            ),
+            Data::Full(w) => self.run_many.launch(blocks, 256, &[Arg::Ptr(w.ptr), Arg::Ptr(x), s, Arg::Ptr(out), cols, rows, count]),
+        }
     }
 
     /// out = W x, queued.
