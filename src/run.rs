@@ -36,7 +36,7 @@ impl Sampler {
     }
 
     pub fn pick(&mut self, logits: &[f32], o: &Options) -> u32 {
-        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0);
+        let best = crate::select::best(logits);
         if o.temperature <= 0.0 {
             return best as u32;
         }

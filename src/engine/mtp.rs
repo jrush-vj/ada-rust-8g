@@ -187,7 +187,7 @@ impl Engine<'_> {
                 id[0]
             } else {
                 self.s.logits.read(&mut logits)?;
-                (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0) as u32
+                crate::select::best(&logits) as u32
             };
             drafts.push(best);
             if best == self.eos {

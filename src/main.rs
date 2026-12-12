@@ -16,6 +16,7 @@ mod probe;
 mod profile;
 mod quant;
 mod run;
+mod select;
 mod server;
 mod spec;
 mod tokenizer;
