@@ -55,6 +55,7 @@ pub(crate) struct Layer {
     pub experts: [Tensor; 3],
     pub expert_run: [Kernel; 3],
     pub expert_run_block: [Kernel; 3],
+    pub expert_grouped: [Kernel; 3],
 }
 
 /// Working vectors of the token in flight.
@@ -164,10 +165,10 @@ fn suffix(kind: Kind) -> Res<&'static str> {
     })
 }
 
-const KERNELS: [&str; 33] = [
+const KERNELS: [&str; 34] = [
     "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "l2norm_b", "delta_step_b", "rope_b", "attn_scores_b", "attn_softmax_b", "attn_apply_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
-    "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2",
+    "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2", "sum8",
 ];
 
 impl<'g> Engine<'g> {
@@ -238,6 +239,11 @@ impl<'g> Engine<'g> {
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
                 shared_up: matrix(&n("ffn_up_shexp.weight"))?,
                 shared_down: matrix(&n("ffn_down_shexp.weight"))?,
+                expert_grouped: [
+                    gpu.kernel(&format!("grp_{}", suffix(experts[0].kind)?))?,
+                    gpu.kernel(&format!("grp_{}", suffix(experts[1].kind)?))?,
+                    gpu.kernel(&format!("grp_{}", suffix(experts[2].kind)?))?,
+                ],
                 expert_run_block: [
                     gpu.kernel(&format!("inb_ada_{}", suffix(experts[0].kind)?))?,
                     gpu.kernel(&format!("inb_ada_{}", suffix(experts[1].kind)?))?,

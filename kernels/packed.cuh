@@ -41,6 +41,16 @@ struct Iq3 {
         const uint32_t k = w >> 26;
         return s * (XXS ? (0.5f + k) * 0.5f : (float) (1 + 2 * k));
     }
+    // The 8 weights of a word, scale included.
+    static __device__ __forceinline__ void decode(uint32_t w, const grid_t * grid, float * v) {
+        const uint32_t a = grid[w & 511], b = grid[(w >> 9) & 511], k = w >> 26;
+        const float f = XXS ? (0.5f + k) * 0.5f : (float) (1 + 2 * k);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = flip(f * (float) ((a >> (8 * j)) & 255), (w >> (18 + j)) & 1);
+            v[j + 4] = flip(f * (float) ((b >> (8 * j)) & 255), (w >> (22 + j)) & 1);
+        }
+    }
 };
 
 // IQ2: word = grid (10 bits) | signs (8) | scale (4); each grid entry gives eight magnitudes.
@@ -56,6 +66,15 @@ struct Iq2 {
         const uint2 g = grid[w & 1023];
         const float s = dot4(g.x, w >> 10, x) + dot4(g.y, w >> 14, x + 4);
         return s * ((0.5f + ((w >> 18) & 15)) * 0.25f);
+    }
+    static __device__ __forceinline__ void decode(uint32_t w, const grid_t * grid, float * v) {
+        const uint2 g = grid[w & 1023];
+        const float f = (0.5f + ((w >> 18) & 15)) * 0.25f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = flip(f * (float) ((g.x >> (8 * j)) & 255), (w >> (10 + j)) & 1);
+            v[j + 4] = flip(f * (float) ((g.y >> (8 * j)) & 255), (w >> (14 + j)) & 1);
+        }
     }
 };
 
@@ -75,6 +94,16 @@ struct Iq1m {
             s += ((float) (int8_t) (hi >> (8 * j)) + delta) * x[j + 4];
         }
         return s * (float) (2 * ((w >> 12) & 7) + 1);
+    }
+    static __device__ __forceinline__ void decode(uint32_t w, const grid_t * grid, float * v) {
+        const uint32_t g = grid[w & 2047];
+        const uint32_t lo = g & 0x0f0f0f0fu, hi = (g >> 4) & 0x0f0f0f0fu;
+        const float delta = (w & 2048) ? -1.0f - IQ1M_DELTA : -1.0f + IQ1M_DELTA, f = (float) (2 * ((w >> 12) & 7) + 1);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = f * ((float) (int8_t) (lo >> (8 * j)) + delta);
+            v[j + 4] = f * ((float) (int8_t) (hi >> (8 * j)) + delta);
+        }
     }
 };
 
@@ -187,3 +216,82 @@ PACKED_KERNELS(ada_iq2_xxs, Iq2<0>)
 PACKED_KERNELS(ada_iq2_xs, Iq2<1>)
 PACKED_KERNELS(ada_iq2_s, Iq2<2>)
 PACKED_KERNELS(ada_iq1_m, Iq1m)
+
+// ---------------------------------------------------------------------------------------- experts grouped by token
+
+// Prompt processing: one block per expert (job), multiplying its matrix by every token routed to it, so the weights are
+// read once per block of tokens instead of once per token. A pair is token * 8 + slot.
+//   gate/up: x[t] = input of token t (2048), out[pair] (512 values)
+//   down:    x = h[pair] (512), out[pair] (2048 values) scaled by score[pair]; `sum8` then adds a token's 8 slots.
+#define GROUP_TILE 4
+
+template <class Dec>
+static __device__ void grouped(const uint64_t * words, const uint64_t * scales, const int * __restrict__ starts,
+                               const int * __restrict__ pairs, const float * __restrict__ x, int by_pair,
+                               float * __restrict__ out, const float * __restrict__ score, int cols, int rows) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float xs[GROUP_TILE * 2048];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    const int job = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32, nsb = cols / 256;
+    const uint32_t * w = (const uint32_t *) words[job];
+    const float * sc = (const float *) scales[job];
+    for (int from = starts[job]; from < starts[job + 1]; from += GROUP_TILE) {
+        const int n = min(GROUP_TILE, starts[job + 1] - from);
+        __syncthreads();
+        for (int i = threadIdx.x; i < n * cols / 4; i += blockDim.x) {
+            const int k = i / (cols / 4), p = pairs[from + k];
+            const float * src = x + (size_t) (by_pair ? p : p / 8) * cols;
+            ((float4 *) xs)[i] = ((const float4 *) src)[i % (cols / 4)];
+        }
+        __syncthreads();
+        for (int r = warp; r < rows; r += blockDim.x / 32) {
+            float acc[GROUP_TILE] = {0, 0, 0, 0};
+            for (int sb = 0; sb < nsb; ++sb) {
+                const uint32_t word = w[((size_t) r * nsb + sb) * 32 + lane];
+                const float s = sc[(size_t) r * nsb + sb];
+                float v[8];
+                Dec::decode(word, grid, v);
+                #pragma unroll
+                for (int k = 0; k < GROUP_TILE; ++k) {
+                    if (k < n) {
+                        const float4 * x4 = (const float4 *) (xs + k * cols + 256 * sb + 8 * lane);
+                        const float4 a = x4[0], b = x4[1];
+                        acc[k] += s * (v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < GROUP_TILE; ++k) {
+                const float v = warp_sum(acc[k]);
+                if (k < n && lane == 0) {
+                    const int p = pairs[from + k];
+                    out[(size_t) p * rows + r] = score ? v * score[p] : v;
+                }
+            }
+        }
+    }
+}
+
+#define GROUPED(name, Dec)                                                                                         \
+    extern "C" __global__ void grp_##name(const uint64_t * w, const uint64_t * sc, const int * starts, const int * pairs, \
+                                          const float * x, int by_pair, float * out, const float * score, int cols, int rows) { \
+        grouped<Dec>(w, sc, starts, pairs, x, by_pair, out, score, cols, rows);                                    \
+    }
+
+GROUPED(iq3_s, Iq3<false>)
+GROUPED(iq3_xxs, Iq3<true>)
+GROUPED(iq2_xxs, Iq2<0>)
+GROUPED(iq2_xs, Iq2<1>)
+GROUPED(iq2_s, Iq2<2>)
+GROUPED(iq1_m, Iq1m)
+
+// out[t] = sum of the 8 slots of token t
+extern "C" __global__ void sum8(const float * __restrict__ parts, float * __restrict__ out, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count * 2048; i += gridDim.x * blockDim.x) {
+        const int t = i / 2048, r = i % 2048;
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) s += parts[((size_t) t * 8 + k) * 2048 + r];
+        out[i] = s;
+    }
+}

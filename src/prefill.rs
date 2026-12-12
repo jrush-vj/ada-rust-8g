@@ -9,9 +9,11 @@ use crate::quant;
 use crate::weights::Matrix;
 
 /// Tokens per block. Bigger blocks share each fetched expert among more tokens; ADA_BLOCK overrides.
+const ATTN_SLICE: usize = 128;
+
 pub fn block_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(512, |v: usize| v.clamp(4, 1024)))
+    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(1024, |v: usize| v.clamp(4, 1024)))
 }
 
 /// Per-token working vectors, one block's worth of each.
@@ -44,6 +46,8 @@ pub struct Batch {
     pick: Mem,
     scores: Mem,
     tables: Mem,
+    /// Each token's 8 expert outputs before they are added up.
+    parts: Mem,
 }
 
 impl Batch {
@@ -66,7 +70,8 @@ impl Batch {
             norm: f(4096)?,
             gates: f(64)?,
             keys: f(512)?,
-            attn: f(16 * context)?,
+            // scores for one slice of queries at a time
+            attn: Mem::new(ATTN_SLICE * 16 * context * 4)?,
             logits: f(256)?,
             g: f(8 * 512)?,
             u: f(8 * 512)?,
@@ -77,7 +82,9 @@ impl Batch {
             sd: f(D)?,
             pick: f(1)?,
             scores: f(8)?,
-            tables: Mem::new(block * 48 * 8)?,
+            // job tables (at most 256 jobs), starts, and a pair per token and slot
+            tables: Mem::new(7 * (256 + block * 8) * 8 + block * 8 * 4 + 64)?,
+            parts: f(8 * 2048)?,
         })
     }
 }
@@ -144,10 +151,15 @@ impl Engine<'_> {
                 self.mm(b, v, b.mixed.ptr, D, at(values, pos * 512), n)?;
                 self.each("rope_b", n * 16 * 32, &[Arg::Ptr(b.wide.ptr), Arg::I32(16 * n as i32), Arg::I32(512), Arg::I32(16), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
                 self.each("rope_b", n * 2 * 32, &[Arg::Ptr(at(keys, pos * 512)), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), Arg::I32(pos as i32), Arg::F32(ROPE_BASE)])?;
-                let (p, cap) = (Arg::I32(pos as i32), Arg::I32(self.context as i32));
-                self.run("attn_scores_b", (n * 16 * (pos + n)).div_ceil(8).min(768), 256, &[Arg::Ptr(b.wide.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(b.attn.ptr), p, cap, count])?;
-                self.run("attn_softmax_b", n * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap])?;
-                self.run("attn_apply_b", (n * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(b.norm.ptr), p, cap, count])?;
+                let cap = Arg::I32(self.context as i32);
+                // The queries in slices, so the score buffer does not grow with the block.
+                for from in (0..n).step_by(ATTN_SLICE) {
+                    let m = ATTN_SLICE.min(n - from);
+                    let (p, c) = (Arg::I32((pos + from) as i32), Arg::I32(m as i32));
+                    self.run("attn_scores_b", (m * 16 * (pos + from + m)).div_ceil(8).min(768), 256, &[Arg::Ptr(at(&b.wide, from * 8192)), Arg::Ptr(keys.ptr), Arg::Ptr(b.attn.ptr), p, cap, c])?;
+                    self.run("attn_softmax_b", m * 16, 256, &[Arg::Ptr(b.attn.ptr), p, cap])?;
+                    self.run("attn_apply_b", (m * 16 * 64).div_ceil(8).min(768), 256, &[Arg::Ptr(b.attn.ptr), Arg::Ptr(values.ptr), Arg::Ptr(at(&b.norm, from * 4096)), p, cap, c])?;
+                }
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(b.four.ptr), Arg::I32(4096), Arg::I32(4096), count])?;
                 self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n)
             }
@@ -159,35 +171,61 @@ impl Engine<'_> {
         let mut logits = vec![0f32; n * 256];
         b.logits.read(&mut logits)?;
         self.mark("b router")?;
-        let block = block_size();
-        let mut tables = vec![0u64; block * 48];
+        // Tokens grouped by expert: each expert used in the block becomes one job.
+        let mut job_of = [usize::MAX; 256];
+        let mut jobs: Vec<([u64; 3], Vec<i32>)> = Vec::new();
         let mut scores = vec![0f32; n * 8];
         // Nothing handed out for this block may be evicted before its kernels have run.
         self.cache.begin();
+        let mut routes = Vec::with_capacity(n);
         for (t, row) in logits.chunks_exact(256).enumerate() {
             let (ids, s) = crate::moe::route(row);
             scores[t * 8..][..8].copy_from_slice(&s);
-            let l = &self.layers[il];
-            let slots = self.cache.get_layer(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &ids)?;
-            for (m, row) in slots.iter().enumerate() {
-                for (i, &p) in row.iter().enumerate() {
-                    // six tables of block x 8: words then scales of gate, up, down
-                    tables[(2 * m) * block * 8 + t * 8 + i] = p;
-                    tables[(2 * m + 1) * block * 8 + t * 8 + i] = p + WORDS_BYTES as u64;
+            routes.push(ids);
+        }
+        let l = &self.layers[il];
+        let slots = self.cache.get_block(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &routes)?;
+        for (t, (ids, slots)) in routes.iter().zip(&slots).enumerate() {
+            for (k, &e) in ids.iter().enumerate() {
+                if job_of[e] == usize::MAX {
+                    job_of[e] = jobs.len();
+                    jobs.push(([slots[0][k], slots[1][k], slots[2][k]], Vec::new()));
                 }
+                jobs[job_of[e]].1.push((t * 8 + k) as i32);
             }
         }
         self.mark("b expert fetch")?;
+        // A popular expert's tokens are split into chunks, so that no single block of the GPU gets most of the work.
+        let chunk = std::env::var("ADA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+        let jobs: Vec<([u64; 3], Vec<i32>)> = jobs.into_iter().flat_map(|(p, list)| list.chunks(chunk).map(|c| (p, c.to_vec())).collect::<Vec<_>>()).collect();
+        // Tables: words and scales of each matrix (3 x 2 x J), job starts (J + 1), then the pairs.
+        let j = jobs.len();
+        let mut tables = vec![0u64; 6 * j];
+        let mut starts = vec![0i32; j + 1];
+        let mut pairs = Vec::with_capacity(n * 8);
+        for (i, (ptrs, list)) in jobs.iter().enumerate() {
+            for m in 0..3 {
+                tables[2 * m * j + i] = ptrs[m];
+                tables[(2 * m + 1) * j + i] = ptrs[m] + WORDS_BYTES as u64;
+            }
+            pairs.extend_from_slice(list);
+            starts[i + 1] = pairs.len() as i32;
+        }
         b.tables.write(0, &tables)?;
+        let starts_at = b.tables.ptr + (6 * j * 8) as u64;
+        b.tables.write(6 * j * 8, &starts)?;
+        let pairs_at = starts_at + ((j + 1) * 4).next_multiple_of(16) as u64;
+        b.tables.write((pairs_at - b.tables.ptr) as usize, &pairs)?;
         b.scores.write(0, &scores)?;
         let l = &self.layers[il];
-        let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * block * 8 * 8) as u64);
-        let count = Arg::I32(n as i32);
+        let table = |i: usize| Arg::Ptr(b.tables.ptr + (i * j * 8) as u64);
+        let (starts, pairs) = (Arg::Ptr(starts_at), Arg::Ptr(pairs_at));
         for (m, out) in [(0usize, &b.g), (1, &b.u)] {
-            l.expert_run_block[m].launch(768, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(b.mixed.ptr), Arg::Ptr(out.ptr), count])?;
+            l.expert_grouped[m].launch(j as u32, 256, &[table(2 * m), table(2 * m + 1), starts, pairs, Arg::Ptr(b.mixed.ptr), Arg::I32(0), Arg::Ptr(out.ptr), Arg::Ptr(0), Arg::I32(2048), Arg::I32(512)])?;
         }
         self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
-        l.expert_run_block[2].launch(768, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(b.scores.ptr), Arg::Ptr(b.moe.ptr), count])?;
+        l.expert_grouped[2].launch(j as u32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
+        self.each("sum8", n * 2048, &[Arg::Ptr(b.parts.ptr), Arg::Ptr(b.moe.ptr), Arg::I32(n as i32)])?;
         self.mark("b expert maths")?;
         let l = &self.layers[il];
         self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
@@ -195,7 +233,7 @@ impl Engine<'_> {
         self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
         self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
-        self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), count])
+        self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])
     }
 
     /// Feeds up to `block_size()` tokens at once. With `out`, also produces the scores that follow the last one.

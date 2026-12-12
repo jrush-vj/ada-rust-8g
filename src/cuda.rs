@@ -99,6 +99,16 @@ impl Gpu {
     }
 }
 
+fn copy_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(copy_threads()).build().expect("thread pool"))
+}
+
+fn copy_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ADA_COPY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 16))
+}
+
 /// Page-locked memory written in turn, for copies to the GPU that do not make the CPU wait.
 pub struct Ring {
     host: Pinned,
@@ -121,10 +131,24 @@ impl Ring {
         let at = self.at;
         // SAFETY: `at + n` is inside the allocation, and nothing queued still reads this stretch (see `send`).
         unsafe {
-            let mut to = self.host.ptr.cast::<u8>().add(at);
+            // Copied out of the page cache by several cores in 128 KiB pieces: one core cannot keep PCIe busy.
+            let base = self.host.ptr.cast::<u8>().add(at) as usize;
+            let mut pieces = Vec::new();
+            let mut o = 0;
             for p in parts {
-                std::ptr::copy_nonoverlapping(p.as_ptr(), to, p.len());
-                to = to.add(p.len());
+                for c in p.chunks(128 << 10) {
+                    pieces.push((c, o));
+                    o += c.len();
+                }
+            }
+            if pieces.len() > 1 && copy_threads() > 1 {
+                use rayon::prelude::*;
+                // SAFETY (inside): every piece goes to its own stretch of the ring.
+                copy_pool().install(|| pieces.par_iter().for_each(|&(c, o)| std::ptr::copy_nonoverlapping(c.as_ptr(), (base + o) as *mut u8, c.len())));
+            } else {
+                for &(c, o) in &pieces {
+                    std::ptr::copy_nonoverlapping(c.as_ptr(), (base + o) as *mut u8, c.len());
+                }
             }
             check(cuMemcpyHtoDAsync_v2(dst, self.host.ptr.cast::<u8>().add(at).cast(), n, std::ptr::null_mut()), "cuMemcpyHtoDAsync")?;
         }
