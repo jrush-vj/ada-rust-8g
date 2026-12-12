@@ -136,14 +136,14 @@ static __device__ void packed_in(const uint64_t * words, const uint64_t * scales
 // type in every layer of this model; a warp does one row of both.
 template <class Dec>
 static __device__ void packed_gateup(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw, const uint64_t * us,
-                                     const float * __restrict__ x, float * __restrict__ h) {
+                                     const float * __restrict__ x, float * __restrict__ h, int n = EXPERTS) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float xs[2048];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
     share(xs, x, 2048);
     __syncthreads();
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
-    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < EXPERTS * 512; row += stride) {
+    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
         const int e = row / 512, r = row % 512;
         const float g = warp_sum(packed_row<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, grid, 8, lane));
         const float u = warp_sum(packed_row<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, grid, 8, lane));
@@ -154,7 +154,8 @@ static __device__ void packed_gateup(const uint64_t * gw, const uint64_t * gs, c
 // out[r] = sum_e score[e] * dot(W_down[e][r], h[e])
 template <class Dec>
 static __device__ void packed_down(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
-                                   const float * __restrict__ u, const float * __restrict__ score, float * __restrict__ out, int inner, int rows) {
+                                   const float * __restrict__ u, const float * __restrict__ score, float * __restrict__ out, int inner, int rows,
+                                   int n = EXPERTS) {
     __shared__ typename Dec::grid_t grid[Dec::GRID];
     __shared__ __align__(16) float hs[EXPERTS * 512];
     for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
@@ -162,7 +163,7 @@ static __device__ void packed_down(const uint64_t * words, const uint64_t * scal
     if (u) {
         for (int i = threadIdx.x; i < EXPERTS * inner; i += blockDim.x) hs[i] = h[i] / (1.0f + expf(-h[i])) * u[i];
     } else {
-        share(hs, h, EXPERTS * inner);
+        share(hs, h, n * inner);
     }
     __syncthreads();
     const int nsb = inner / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
@@ -170,6 +171,7 @@ static __device__ void packed_down(const uint64_t * words, const uint64_t * scal
         float acc = 0.0f;
         #pragma unroll
         for (int e = 0; e < EXPERTS; ++e) {
+            if (e >= n) break;
             acc += score[e] * packed_row<Dec>((const uint32_t *) words[e] + (size_t) r * nsb * 32,
                                               (const float *) scales[e] + (size_t) r * nsb, hs + e * inner, grid, nsb, lane);
         }
@@ -236,6 +238,15 @@ static __device__ void packed_down_b(const uint64_t * words, const uint64_t * sc
     extern "C" __global__ void down_##name(const uint64_t * w, const uint64_t * sc, const float * h,              \
                                            const float * u, const float * s, float * out, int inner, int rows) {                    \
         packed_down<Dec>(w, sc, h, u, s, out, inner, rows);                                                           \
+    }                                                                                                              \
+    /* the same for the first n entries only */                                                                    \
+    extern "C" __global__ void gun_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
+                                          const uint64_t * us, const float * x, float * h, int n) {               \
+        packed_gateup<Dec>(gw, gs, uw, us, x, h, n);                                                              \
+    }                                                                                                              \
+    extern "C" __global__ void downn_##name(const uint64_t * w, const uint64_t * sc, const float * h,             \
+                                            const float * u, const float * s, float * out, int inner, int rows, int n) { \
+        packed_down<Dec>(w, sc, h, u, s, out, inner, rows, n);                                                     \
     }
 
 PACKED_KERNELS(ada_iq3_s, Iq3<false>)

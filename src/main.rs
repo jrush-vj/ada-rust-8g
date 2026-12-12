@@ -1,6 +1,7 @@
 mod blas;
 mod cache;
 mod commands;
+mod cpu;
 mod cuda;
 mod dense;
 mod engine;

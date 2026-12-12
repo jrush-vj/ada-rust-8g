@@ -10,9 +10,9 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 46 to 51 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 627 to 857 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 847 to 1010 tok/s | |
+| Decode | 48 to 54 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 606 to 857 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 834 to 1010 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -224,6 +224,23 @@ expert hand-off) on a 2960-token prompt:
 
 KL divergence against llama.cpp on the 812-token capture stays 0.08 to 0.15 (0.136 for the exact FP32 path), top five
 in the same order. Splitting the mixers' long 8192 dimension over more blocks did not help and was taken out of use.
+
+## Decode: cached experts first, uncached ones as they arrive (2026-12-13)
+
+A kernel profile of decoding (`ADA_KPROF=1 ada run`) shows the GPU busy for about 16.4 of 22 ms per token. Leaving
+out the uncached experts altogether (`ADA_DEBUG_SKIP_MISSES`, a timing experiment with wrong output) gives 53 instead
+of 45.8 tok/s: the misses' PCIe transfers cost about 2.9 ms per token.
+
+Now a layer's uncached expert matrices are copied in on a side stream (`Cache::get_layer_split`) while the main
+stream computes the cached experts; the main stream then waits for the copies and computes only the missing ones
+(`gun_*` / `downn_*`: the first n entries of the table), into a second sum that `combine_moe` adds. The first try ran
+both launches over all 8 entries, repeating one with no weight, and the extra work ate the whole gain; with only the
+entries needed it is 45.4 to 48.3 tok/s on the code prompt, with the same text. `ADA_NO_SPLIT=1` for the old way.
+
+Experts on the CPU were measured too (`ada cpu-bench`, `src/cpu.rs`: AVX2 integer dot products straight from the IQ
+blocks, exact to 1e-7 of an f64 sum over the same 8-bit input): 2.7 GB/s on one core, 11 GB/s on six P-cores, about
+110 us per expert. That is no faster than PCIe (12.7 GB/s), so they are not used yet; splitting the misses between the
+CPU and PCIe could save about 1 ms more per token.
 
 ## A GPU crash worth knowing about
 

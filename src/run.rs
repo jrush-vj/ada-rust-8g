@@ -461,3 +461,97 @@ pub fn verify(path: &str, dir: &str) -> Res<()> {
     }
     Ok(())
 }
+
+/// Speed and accuracy of experts computed on the CPU (src/cpu.rs) for a few layers.
+pub fn cpu_bench(path: &str) -> Res<()> {
+    let model = Model::open(path)?;
+    let mut seed = 12345u64;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+    };
+    let x: Vec<f32> = (0..2048).map(|_| rand()).collect();
+    let q = crate::cpu::quantize(&x);
+    // each format alone, against f64 sums over the rounded input itself: only the kernel's own error remains
+    let xr: Vec<f64> = (0..2048).map(|i| q.q[i] as f64 * q.d[i / 256] as f64).collect();
+    let mut seen = std::collections::HashSet::new();
+    for layer in 0..40 {
+        for m in ["gate", "up", "down"] {
+            let t = model.tensor(&format!("blk.{layer}.ffn_{m}_exps.weight"))?;
+            if t.shape[0] != 2048 || !seen.insert(t.kind) || !crate::cpu::integer(t.kind) {
+                continue;
+            }
+            let size = t.bytes / t.shape[2];
+            let data = &model.data(t)[size..][..size];
+            let mut out = vec![0f32; t.shape[1]];
+            let start = Instant::now();
+            crate::cpu::rows(t.kind, data, 2048, &q, 0, &mut out);
+            let took = start.elapsed().as_secs_f64();
+            let mut w = vec![0f32; t.shape[1] * 2048];
+            crate::quant::decode(t.kind, data, &mut w);
+            let (mut diff, mut norm) = (0f64, 0f64);
+            for (r, o) in w.chunks_exact(2048).zip(&out) {
+                let want: f64 = r.iter().zip(&xr).map(|(&a, &b)| a as f64 * b).sum();
+                diff += (*o as f64 - want).powi(2);
+                norm += want * want;
+            }
+            println!("{:?} (layer {layer} {m}): error {:.1e}, one thread {:.2} GB/s", t.kind, (diff / norm).sqrt(), size as f64 / took / 1e9);
+        }
+    }
+    for threads in [1usize, 4, 6, 8, 12] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+        let (mut total, mut bytes, mut count) = (0f64, 0usize, 0usize);
+        let mut worst = 0f64;
+        for layer in [0usize, 5, 10, 20, 30, 39] {
+            let t: Vec<&crate::gguf::Tensor> = ["gate", "up", "down"].iter().map(|m| model.tensor(&format!("blk.{layer}.ffn_{m}_exps.weight"))).collect::<Res<_>>()?;
+            for e in [3usize, 77, 200] {
+                let slice = |t: &crate::gguf::Tensor| {
+                    let size = t.bytes / t.shape[2];
+                    &model.data(t)[e * size..][..size]
+                };
+                let mats = [(t[0].kind, slice(t[0])), (t[1].kind, slice(t[1])), (t[2].kind, slice(t[2]))];
+                let mut out = vec![0f32; 2048];
+                crate::cpu::expert(&pool, mats, &q, &mut out);
+                let start = Instant::now();
+                for _ in 0..5 {
+                    crate::cpu::expert(&pool, mats, &q, &mut out);
+                }
+                total += start.elapsed().as_secs_f64() / 5.0;
+                bytes += mats.iter().map(|m| m.1.len()).sum::<usize>();
+                count += 1;
+                if threads == 1 {
+                    // f64 reference from decoded weights and the unrounded input
+                    let dec = |(k, d): (crate::quant::Kind, &[u8]), n: usize| {
+                        let mut w = vec![0f32; n];
+                        crate::quant::decode(k, d, &mut w);
+                        w
+                    };
+                    let (gw, uw, dw) = (dec(mats[0], 512 * 2048), dec(mats[1], 512 * 2048), dec(mats[2], 2048 * 512));
+                    let mv = |w: &[f32], v: &[f64], cols: usize| -> Vec<f64> { w.chunks_exact(cols).map(|r| r.iter().zip(v).map(|(&a, &b)| a as f64 * b).sum()).collect() };
+                    let xv: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+                    let (g, u) = (mv(&gw, &xv, 2048), mv(&uw, &xv, 2048));
+                    let h: Vec<f64> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+                    let want = mv(&dw, &h, 512);
+                    let (mut diff, mut norm) = (0f64, 0f64);
+                    for (a, b) in out.iter().zip(&want) {
+                        diff += (*a as f64 - b).powi(2);
+                        norm += b * b;
+                    }
+                    worst = worst.max((diff / norm).sqrt());
+                    if layer == 0 && e == 3 {
+                        println!("types: gate {:?}, up {:?}, down {:?}", mats[0].0, mats[1].0, mats[2].0);
+                    }
+                }
+            }
+        }
+        println!(
+            "{threads:2} threads: {:.1} us per expert ({:.1} GB/s){}",
+            total / count as f64 * 1e6,
+            bytes as f64 / total / 1e9,
+            if threads == 1 { format!(", worst relative error vs exact {worst:.1e}") } else { String::new() }
+        );
+    }
+    Ok(())
+}

@@ -15,6 +15,10 @@ const SLOT: usize = WORDS_BYTES + 4096 * 4;
 const RAW_MAX: usize = 4096 * 110;
 /// Misses sent in one transfer.
 const STAGED: usize = 64;
+/// The lanes transfers go through.
+const MAIN: u8 = 0;
+const AHEAD: u8 = 1;
+const MISS: u8 = 2;
 
 /// Where one stream's transfers go through: room for the raw blocks of the misses, and the table of their slots.
 struct Lane {
@@ -37,6 +41,9 @@ pub struct Cache {
     main: Lane,
     ahead: Lane,
     ahead_done: Event,
+    /// One token's misses of a layer, beside the main stream while it works on the experts that were cached.
+    miss: Lane,
+    miss_done: Event,
     pub prefetched: u64,
     /// A page-locked copy of every expert tensor, and where each (layer, matrix) starts in it: misses are copied by
     /// the GPU alone.
@@ -83,6 +90,8 @@ impl Cache {
             main: Lane::new(Stream::main())?,
             ahead: Lane::new(Stream::side()?)?,
             ahead_done: Event::new()?,
+            miss: Lane::new(Stream::side()?)?,
+            miss_done: Event::new()?,
             prefetched: 0,
             source: None,
             repack,
@@ -167,7 +176,7 @@ impl Cache {
             misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
         }
         let n = misses.len();
-        self.transfer(gpu, false, misses)?;
+        self.transfer(gpu, MAIN, misses)?;
         gpu.sync()?;
         Ok(n)
     }
@@ -327,15 +336,41 @@ impl Cache {
     pub fn get_layer(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8]) -> Res<[[u64; 8]; 3]> {
         let mut misses = Vec::new();
         let out = self.lookup(model, layer, tensors, ids, &mut misses)?;
-        self.transfer(gpu, false, misses)?;
+        self.transfer(gpu, MAIN, misses)?;
         Ok(out)
+    }
+
+    /// As `get_layer`, but what is missing comes in beside the main stream: returns the slots and a mask of the
+    /// entries (of 8) with a matrix still on its way. The main stream must `wait_misses` before reading those.
+    pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8]) -> Res<([[u64; 8]; 3], u8)> {
+        let mut misses = Vec::new();
+        let out = self.lookup(model, layer, tensors, ids, &mut misses)?;
+        if misses.is_empty() {
+            return Ok((out, 0));
+        }
+        let mut mask = 0u8;
+        for m in &misses {
+            for i in 0..8 {
+                if (0..3).any(|k| out[k][i] == m.3) {
+                    mask |= 1 << i;
+                }
+            }
+        }
+        self.transfer(gpu, MISS, misses)?;
+        self.miss_done.record(&self.miss.stream)?;
+        Ok((out, mask))
+    }
+
+    /// Makes the main stream wait for the last `get_layer_split`'s transfers.
+    pub fn wait_misses(&self) -> Res<()> {
+        self.miss_done.wait_in(&Stream::main())
     }
 
     /// The same for many tokens at once (prompt processing): every miss of the layer is fetched in a few large transfers.
     pub fn get_block(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], routes: &[[usize; 8]]) -> Res<Vec<[[u64; 8]; 3]>> {
         let mut misses = Vec::new();
         let out = routes.iter().map(|ids| self.lookup(model, layer, tensors, ids, &mut misses)).collect::<Res<Vec<_>>>()?;
-        self.transfer(gpu, false, misses)?;
+        self.transfer(gpu, MAIN, misses)?;
         Ok(out)
     }
 
@@ -354,7 +389,7 @@ impl Cache {
                 self.often[(layer * 3 + m) * 256 + e] -= 1;
             }
         }
-        self.transfer(gpu, false, misses)?;
+        self.transfer(gpu, MAIN, misses)?;
         Ok(out)
     }
 
@@ -423,7 +458,7 @@ impl Cache {
             return Ok(());
         }
         self.prefetched += misses.len() as u64;
-        self.transfer(gpu, true, misses)?;
+        self.transfer(gpu, AHEAD, misses)?;
         self.ahead_done.record(&self.ahead.stream)
     }
 
@@ -456,8 +491,12 @@ impl Cache {
     }
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
-    fn transfer(&mut self, gpu: &Gpu, ahead: bool, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
-        let lane = if ahead { &mut self.ahead } else { &mut self.main };
+    fn transfer(&mut self, gpu: &Gpu, which: u8, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
+        let lane = match which {
+            MAIN => &mut self.main,
+            AHEAD => &mut self.ahead,
+            _ => &mut self.miss,
+        };
         // Grouped by type and size, so that each group is one launch of its repacker.
         misses.sort_by_key(|m| (m.0.id(), m.2));
         for part in misses.chunks(STAGED) {

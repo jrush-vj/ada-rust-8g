@@ -438,10 +438,11 @@ extern "C" __global__ void rms_gate(const float * __restrict__ x, const float * 
 
 // The expert half's end: block = routed + shared * sigmoid(pick), added into every stream with its weight.
 extern "C" __global__ void combine_moe(float * __restrict__ res, const float * __restrict__ routed, const float * __restrict__ shared,
-                                       const float * __restrict__ pick, const float * __restrict__ inject, float * __restrict__ block) {
+                                       const float * __restrict__ pick, const float * __restrict__ inject, float * __restrict__ block,
+                                       const float * __restrict__ routed2) {
     GRID_1D(8192) {
         const int j = i % 2048;
-        const float v = routed[j] + shared[j] / (1.0f + expf(-pick[0]));
+        const float v = routed[j] + (routed2 ? routed2[j] : 0.0f) + shared[j] / (1.0f + expf(-pick[0]));
         res[i] += v * 2.0f / (1.0f + expf(-inject[i / 2048]));
         if (i < 2048) block[i] = v;
     }

@@ -56,6 +56,8 @@ pub(crate) struct Layer {
     pub expert_run: [Kernel; 3],
     /// Gate and up together, when they have the same type.
     pub expert_gateup: Option<Kernel>,
+    /// The same two for the first n of the 8 entries (gate+up when they share a type, else None; down).
+    pub expert_few: (Option<Kernel>, Kernel),
     /// For routing on the GPU: gate+up and down kernels that read uncached experts from host memory, and the bytes of
     /// one 256-weight block of each (gate/up, down).
     pub expert_mixed: Option<(Kernel, Kernel, usize, usize)>,
@@ -75,6 +77,8 @@ struct Scratch {
     mixed: Mem,
     block: Mem,
     a: Mem,
+    /// The routed experts that were not cached, when they run apart from the others.
+    a2: Mem,
     b: Mem,
     c: Mem,
     d: Mem,
@@ -167,6 +171,12 @@ impl PleHash {
 fn guess_size() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| std::env::var("ADA_AHEAD").ok().and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
+}
+
+/// Cached experts computed while the uncached ones come in, unless ADA_NO_SPLIT is set.
+fn split_misses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ADA_NO_SPLIT").is_none())
 }
 
 /// Blocks for the experts' input and down products (ADA_EXPERT_BLOCKS=in,down).
@@ -324,6 +334,10 @@ impl<'g> Engine<'g> {
                 } else {
                     None
                 },
+                expert_few: (
+                    if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gun_ada_{}", suffix(experts[0].kind)?))?) } else { None },
+                    gpu.kernel(&format!("downn_ada_{}", suffix(experts[2].kind)?))?,
+                ),
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_tc: [
                     gpu.kernel(&format!("tc_in_{}", suffix(experts[0].kind)?))?,
@@ -352,6 +366,7 @@ impl<'g> Engine<'g> {
             mixed: f(D)?,
             block: f(D)?,
             a: f(D)?,
+            a2: f(D)?,
             b: f(D)?,
             c: f(D)?,
             d: f(64)?,
@@ -360,8 +375,8 @@ impl<'g> Engine<'g> {
             logits8: f(512)?,
             experts_g: f(8 * 512)?,
             experts_u: f(8 * 512)?,
-            scores: f(8)?,
-            tables: Mem::new(6 * 64)?,
+            scores: f(16)?,
+            tables: Mem::new(2 * 6 * 64)?,
             xt: Mem::new(72 * 8)?,
             ids: Mem::new(LAYERS * 8 * 4)?,
             staging: Mem::new(24 * STAGE_BYTES)?,
@@ -634,38 +649,73 @@ impl<'g> Engine<'g> {
         }
         let l = &self.layers[il];
         self.chosen = ids;
-        let mut tables = [0u64; 48];
         self.cache.begin();
-        let slots = self.cache.get_layer(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &ids)?;
-        for (m, row) in slots.iter().enumerate() {
-            for (i, &p) in row.iter().enumerate() {
-                tables[m * 16 + i] = p;
-                tables[m * 16 + 8 + i] = p + WORDS_BYTES as u64;
-            }
-        }
+        let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
+        // Uncached experts come in beside the main stream, which meanwhile works on the cached ones; then on those.
+        let (slots, missed) = if split_misses() {
+            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids)?
+        } else {
+            (self.cache.get_layer(self.gpu, self.model, il, tensors, &ids)?, 0)
+        };
         self.mark("expert fetch")?;
-        let s = &self.s;
-        self.ring.send(self.gpu, s.tables.ptr, &tables)?;
-        self.ring.send(self.gpu, s.scores.ptr, &scores)?;
-        let table = |i: usize| Arg::Ptr(s.tables.ptr + (i * 64) as u64);
-        match &l.expert_gateup {
-            // h = silu(gate) * up straight from one kernel; down reads it as is.
-            Some(k) => {
-                k.launch(expert_blocks().0, 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
-                l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+        let all = missed == 0 || missed == 0xff;
+        if missed == 0xff {
+            self.cache.wait_misses()?;
+        }
+        // One launch per group: entries outside the group repeat one of its own with no weight (read again from L2).
+        let mut groups: Vec<(u8, usize)> = if all { vec![(0xff, 0)] } else { vec![(!missed, 0), (missed, 1)] };
+        // timing experiment only (wrong output): the uncached experts left out
+        if std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_some() && !all {
+            groups.truncate(1);
+        }
+        for (n, &(group, part)) in groups.iter().enumerate() {
+            if n == 1 {
+                self.cache.wait_misses()?;
             }
-            None => {
-                for (m, out) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
-                    l.expert_run[m].launch(expert_blocks().0, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(out.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
+            // the group's entries first; a kernel for n entries reads no others
+            let members: Vec<usize> = (0..8).filter(|&i| group & (1 << i) != 0).collect();
+            let count = members.len();
+            let mut tables = [0u64; 48];
+            let mut weights = [0f32; 8];
+            for i in 0..8 {
+                let from = members[i.min(count - 1)];
+                weights[i] = if i < count { scores[from] } else { 0.0 };
+                for m in 0..3 {
+                    tables[m * 16 + i] = slots[m][from];
+                    tables[m * 16 + 8 + i] = slots[m][from] + WORDS_BYTES as u64;
                 }
-                l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+            }
+            let (s, l) = (&self.s, &self.layers[il]);
+            let (tables_at, scores_at, out) = (s.tables.ptr + (part * 6 * 64) as u64, s.scores.ptr + (part * 32) as u64, if part == 0 { &s.a } else { &s.a2 });
+            self.ring.send(self.gpu, tables_at, &tables)?;
+            self.ring.send(self.gpu, scores_at, &weights)?;
+            let table = |i: usize| Arg::Ptr(tables_at + (i * 64) as u64);
+            match (&l.expert_gateup, &l.expert_few.0) {
+                // fewer than 8: only those read (blocks in proportion)
+                (_, Some(gu)) if count < 8 => {
+                    let blocks = |b: u32| (b * count as u32).div_ceil(8).max(36);
+                    gu.launch(blocks(expert_blocks().0), 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr), Arg::I32(count as i32)])?;
+                    l.expert_few.1.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32)])?;
+                }
+                // h = silu(gate) * up straight from one kernel; down reads it as is.
+                (Some(k), _) => {
+                    k.launch(expert_blocks().0, 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
+                    l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                }
+                (None, _) => {
+                    for (m, o) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
+                        l.expert_run[m].launch(expert_blocks().0, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(o.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
+                    }
+                    l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                }
             }
         }
         self.mark("expert maths")?;
         let s = &self.s;
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
+        let second = if all || std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_some() { 0 } else { s.a2.ptr };
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
-        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)])
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second)])
     }
 
     /// The first half of a layer: per-layer embedding, mixer, DeltaNet or attention.
@@ -733,7 +783,7 @@ impl<'g> Engine<'g> {
         }
         gu.launch(expert_blocks().0, 256, &[Arg::Ptr(s.xt.ptr), Arg::I32(*blk as i32), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
         down.launch(expert_blocks().1, 256, &[Arg::Ptr(s.xt.ptr + 48 * 8), Arg::I32(*blk_down as i32), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr)])?;
-        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)])
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0)])
     }
 
     /// After a token routed on the GPU (the GPU has finished it): the cache learns what was used and loads what was missing.
