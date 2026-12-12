@@ -6,9 +6,8 @@
 // offset) per `bs` of them: w = scale * q + offset. out[r] = dot(W[r], x).
 extern "C" __global__ void mv_q(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
                                 const float * __restrict__ x, float * __restrict__ out, int cols, int rows, int bs) {
-    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
-    share(xs, x, cols);
-    __syncthreads();
+    // the input straight from L1/L2: copying it into shared memory first cost as much as the weights for short matrices
+    const float * __restrict__ xs = x;
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3;
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
         const int * row = q + (size_t) r * (cols / 4);
@@ -16,6 +15,7 @@ extern "C" __global__ void mv_q(const int * __restrict__ q, const float * __rest
         float sum = 0.0f;
         if (offsets) {
             const float * o = offsets + (size_t) r * per_row;
+            #pragma unroll 4
             for (int i = lane; i < cols / 4; i += 32) {
                 const int a = row[i];
                 const float4 b = ((const float4 *) xs)[i];
@@ -24,6 +24,7 @@ extern "C" __global__ void mv_q(const int * __restrict__ q, const float * __rest
                 sum += s[i >> shift] * dot + o[i >> shift] * (b.x + b.y + b.z + b.w);
             }
         } else {
+            #pragma unroll 4
             for (int i = lane; i < cols / 4; i += 32) {
                 const int a = row[i];
                 const float4 b = ((const float4 *) xs)[i];
@@ -295,6 +296,7 @@ static __device__ void mv_nib_impl(const unsigned * __restrict__ q, const unsign
         const float * s = scales + (size_t) r * (cols / 32);
         const float * o = offsets ? offsets + (size_t) r * (cols / 32) : nullptr;
         float sum = 0.0f;
+        #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             const unsigned w = row[i], h = high ? high[i] : 0u;
             const float4 a = ((const float4 *) xs)[2 * i], b = ((const float4 *) xs)[2 * i + 1];
@@ -308,10 +310,9 @@ static __device__ void mv_nib_impl(const unsigned * __restrict__ q, const unsign
 
 extern "C" __global__ void mv_nib(const unsigned * q, const unsigned char * hi, const float * scales, const float * offsets,
                                   const float * x, float * out, int cols, int rows, int iq4) {
-    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
+    const float * __restrict__ xs = x;
     __shared__ float levels[16];
     if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
-    share(xs, x, cols);
     __syncthreads();
     if (iq4) mv_nib_impl<true>(q, hi, scales, offsets, xs, levels, out, cols, rows);
     else mv_nib_impl<false>(q, hi, scales, offsets, xs, levels, out, cols, rows);
@@ -348,13 +349,13 @@ static __device__ __forceinline__ void six_values(unsigned w, unsigned h, float 
 
 extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
                                   const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
-    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
-    share(xs, x, cols);
-    __syncthreads();
+    // the input straight from L1/L2: copying it into shared memory first cost as much as the weights for short matrices
+    const float * __restrict__ xs = x;
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
         const size_t words = (size_t) r * (cols / 8);
         float sum = 0.0f;
+        #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             float v[8];
             six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);
@@ -573,13 +574,13 @@ extern "C" __global__ void shared_in(const float * __restrict__ x, const int * _
 static __device__ __forceinline__ float bf(unsigned short v) { return __uint_as_float((unsigned) v << 16); }
 
 extern "C" __global__ void mv_bf16(const uint2 * __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
-    extern __shared__ __align__(16) float xs[];   // sized to the matrix's columns at launch
-    share(xs, x, cols);
-    __syncthreads();
+    // the input straight from L1/L2: copying it into shared memory first cost as much as the weights for short matrices
+    const float * __restrict__ xs = x;
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
         const uint2 * row = w + (size_t) r * (cols / 4);
         float sum = 0.0f;
+        #pragma unroll 4
         for (int i = lane; i < cols / 4; i += 32) {
             const uint2 a = row[i];
             const float4 b = ((const float4 *) xs)[i];
@@ -647,6 +648,7 @@ static __device__ void mvn_nib(const unsigned * __restrict__ q, const unsigned c
         const unsigned * row = q + (size_t) r * (cols / 8);
         const unsigned char * high = hi ? hi + (size_t) r * (cols / 8) : nullptr;
         float acc[N] = {};
+        #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             const unsigned w = row[i], h = high ? high[i] : 0u;
             const float s = scales[(size_t) r * (cols / 32) + (i >> 2)];
@@ -675,6 +677,7 @@ static __device__ void mvn_six(const unsigned * __restrict__ q, const unsigned s
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
         const size_t words = (size_t) r * (cols / 8);
         float acc[N] = {};
+        #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             float v[8];
             six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);

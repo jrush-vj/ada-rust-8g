@@ -223,7 +223,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let (gpu, model) = (Gpu::new()?, Model::open(need()?)?);
             for packed in [false, true] {
                 println!("{} layout:", if packed { "packed" } else { "ggml" });
-                expert::profile(&gpu, &model, 7, packed)?;
+                expert::profile(&gpu, &model, std::env::var("ADA_PROFILE_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(7), packed)?;
             }
             Ok(())
         }

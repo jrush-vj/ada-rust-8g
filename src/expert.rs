@@ -75,7 +75,9 @@ impl Matrix {
                 mem.write(i * slice, &data[e * slice..(e + 1) * slice])?;
                 pointers[i] = mem.ptr + (i * slice) as u64;
             }
-            (mem, None, format!("{prefix}_{}", kernel_suffix(t.kind)?))
+            // ADA_RAW2: the engine's own kernels for the file's blocks (kernels/raw.cuh) instead of ggml's decoders
+            let raw = if std::env::var_os("ADA_RAW2").is_some() { "raw_" } else { "" };
+            (mem, None, format!("{prefix}_{raw}{}", kernel_suffix(t.kind)?))
         };
         table.write(0, &pointers)?;
         let run = gpu.kernel(&kernel)?;

@@ -252,6 +252,31 @@ Now read-ahead is off for that tensor (`MADV_RANDOM`), the rows are read on sepa
 starts as soon as the token is known (`embed`), so it overlaps layer 0. The wait at layer 1 fell to about 50 us:
 decode 48.3 to 51 tok/s on the code prompt. Prompt blocks read all their rows in parallel the same way.
 
+## Experts in the file's own blocks: measured, not adopted (2026-12-13)
+
+The packed slot layout spends 4.1 bits per weight; the file's IQ blocks average 2.9 (2.1 for IQ2_XXS), so keeping
+experts as they are in the file would hold about 40% more of them in the same VRAM. `kernels/raw.cuh` reads the
+blocks directly (lane j decodes weights 8j..8j+7 of each super-block from the bytes that hold them, codebooks in
+shared memory); `ADA_RAW2=1 ada verify` checks all 40 layers (error at most 2.2e-7) and `ada profile` /
+`ada bench` time them:
+
+| | packed | file's blocks |
+|---|---|---|
+| expert bytes read per token (8 x 3 matrices x 40 layers) | 519 MB | 378 MB |
+| time per token (`ada bench`) | 3.44 to 3.68 ms | 3.85 ms |
+| gate, 8 experts, IQ2_XXS layer 0 | 19.7 us | 21.7 us |
+
+The packed kernels run at the memory's speed (about 215 GB/s); the direct ones are bound by decoding (more loads and
+bit work per 8 weights) at about 100 GB/s, so they are slower for every format, even where they read half the bytes.
+With codebooks pre-converted to floats they were slower still (bank conflicts). The extra capacity would save about
+0.65 ms of misses per token and the slower kernels would cost about 0.35 ms: not worth a second slot size in the
+cache.
+
+Also measured: the matrix-vector kernels now read their input from L1/L2 rather than copying it into shared memory
+in every block (that copy was as large as the weights for 2048-row matrices), with loops unrolled by 4: decode
+51.0 to 51.5 tok/s. Fetching guessed experts ahead (`ADA_AHEAD`) raises hits to 88 to 91.5% but lowers speed (the
+unused fetches take PCIe time from the real misses).
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing
