@@ -319,6 +319,28 @@ two pieces). Replies can differ in wording from a single-piece read (FP16 roundi
 Short follow-ups one token at a time instead of as a block (`ADA_STEP_BELOW`, `bench/followup_test.py`): no gain;
 a block of 20 to 60 tokens takes 250 to 350 ms to the first token, and stepping was slower beyond 4 tokens.
 
+## nvdriver and clock unlocks (2026-12-13)
+
+[nvdriver](https://github.com/nvdriver/nvdriver) (a clean-room Rust replacement for NVIDIA's kernel driver; PR #341 is
+its RTX 4060 Laptop milestone) offers, for RTX 40 cards: memory and core clock offsets, `disable_cuda_p2`, and a
+full-rate FP32-accumulate tensor unlock. Its own RTX 4070 Laptop field report found the tensor unlock refused on
+laptop silicon (hardware-protected registers), no measurable gain from `disable_cuda_p2`, about 184 MiB less usable
+VRAM, and slightly faster kernel launches; it targets the 580 userspace (this machine runs 620.85.02).
+
+The clock offsets need no new driver: the stock 620.85.02 driver exposes them through NVML (memory -2000 to +6000
+MHz, core -1000 to +1000). Measured with greedy decoding (text identical at every step, no Xid, at most 74 C):
+
+| Memory offset | 55 W cap: decode | with nvidia-powerd: decode, 1.5k prompt |
+|---|---|---|
+| 0 | 51.7 tok/s | 53.1 tok/s, 640 tok/s |
+| +1000 MHz (8501) | 52.6 | |
+| +1500 MHz (8751) | 52.9 | |
+| +2000 MHz (9001) | 53.1 | 52.8 tok/s, 620 tok/s |
+
+At most 2.7%, and nothing once nvidia-powerd is running: decode is not bound by memory bandwidth alone here. The
+offset was set back to 0. Replacing the kernel driver would cost VRAM (fewer cached experts) for launch latency
+worth about 1%, so it was not installed.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing
