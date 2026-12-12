@@ -520,6 +520,78 @@ fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<(
     Ok(())
 }
 
+/// Run two continuations with identical committed tokens and different rejected
+/// suffixes. Keep kernel shapes fixed so any change in logits is observable.
+pub fn check_replay(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
+    let m = engine.mtp.as_ref().ok_or("set ADA_MTP=1 and ADA_TIERED_MTP=1")?;
+    let n = engine.vocab;
+    let mut ties = vec![f32::NEG_INFINITY; 4*n];
+    ties[n+3] = 0.;
+    ties[2*n-1] = -0.;
+    ties[2*n+256] = f32::NAN;
+    ties[3*n-1] = f32::NAN;
+    ties[3*n+1] = 8.;
+    ties[4*n-2] = 8.;
+    m.logitsk.write(0, &ties)?;
+    let mut ids = [0u32; 4];
+    engine.argmax(m.logitsk.ptr, &mut ids)?;
+    for (row, &id) in ties.chunks_exact(n).zip(&ids) {
+        if crate::select::reference(row) != id as usize {
+            return Err(format!("GPU argmax order mismatch: {ids:?}").into());
+        }
+    }
+    println!("GPU tie, signed zero, NaN and infinity cases passed: {ids:?}");
+    let start = engine.window - 2;
+    if start + 32 > context() {
+        return Err("use ADA_CONTEXT=8192 ADA_BLOCK=1024 ADA_WINDOW=2560".into());
+    }
+    let tokenizer = Tokenizer::load(&model)?;
+    let mut prompt = tokenizer.encode(&" river stone garden".repeat(start))?;
+    prompt.truncate(start);
+    let mut logits = vec![0.; n];
+    feed(&mut engine, &prompt, &mut logits)?;
+    let snapshot = engine.snapshot()?;
+    let mut reference = Vec::new();
+    let mut scores = Vec::new();
+    for pass in 0..2 {
+        engine.restore(&snapshot)?;
+        for (i, kept) in [1, 2, 3, 1, 3, 1, 2, 1, 1, 1].into_iter().enumerate() {
+            let pos = engine.tokens.len();
+            engine.mtp_ring(pos, 0, 4, false)?;
+            let mut tokens = [512 + i as u32, 123, 456, 789];
+            let drafts = engine.mtp_drafts(tokens[0], 3, pass == 1)?;
+            if pass == 1 {
+                for t in &mut tokens[kept..] { *t += 2000; }
+            }
+            engine.mtp_check(&tokens, &mut scores, None)?;
+            let prefix = &scores[..kept*n];
+            if !prefix.iter().all(|v| v.is_finite()) {
+                return Err("nonfinite verification scores".into());
+            }
+            if pass == 0 {
+                reference.push((drafts, prefix.to_vec()));
+            } else {
+                let (expected, baseline) = &reference[i];
+                let errors = prefix.iter().zip(baseline).filter(|(x,y)| x.to_bits() != y.to_bits()).count();
+                println!("pos {pos} keep {kept}, changed logits {errors}/{}, drafts {drafts:?} vs {expected:?}", prefix.len());
+                if errors != 0 || drafts != *expected {
+                    return Err("replay differed after rejected suffix or argmax change".into());
+                }
+            }
+            engine.mtp_back(kept, 4)?;
+            let hk = engine.mtp.as_ref().unwrap().hk.ptr;
+            for (j, &t) in tokens[1..kept].iter().enumerate() {
+                engine.mtp_fill(t, hk + (j*8192*4) as u64, pos + 1 + j)?;
+            }
+            engine.mtp_set_h(hk + ((kept-1)*8192*4) as u64)?;
+        }
+    }
+    Ok(())
+}
+
 /// The block path must leave the same state and give the same scores as one token at a time.
 pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     let gpu = Gpu::new()?;
