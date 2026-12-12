@@ -911,3 +911,117 @@ extern "C" __global__ void l2_prefetch(const char * __restrict__ p, unsigned lon
     }
     if (acc == 0x9e3779b9u && sink) *sink = (int) acc;
 }
+
+// ---------------------------------------------------------------------------------------- mixers for a few tokens
+// mix_down / mix_up for n tokens (1 to 4) at once, each weight read once: MTP's checks. res and xn rows are 8192 apart;
+// lo_part[(t * 4 + s) * rows + r] the partial sums; lo[t * 260 + 256 + s] the streams' scatter weights (as the block
+// path keeps them), mixed[t * 2048 + j].
+#define MIXN 4
+extern "C" __global__ void mix_down_n(const float * __restrict__ res, const float * __restrict__ w, const int * __restrict__ q,
+                                      const float * __restrict__ scales, float * __restrict__ xn_out, float * __restrict__ lo_part,
+                                      int rows, float eps, int n) {
+    __shared__ __align__(16) float xm[MIXN][2048];
+    __shared__ float sums[MIXN][8];
+    const int s = blockIdx.x % 4, group = blockIdx.x / 4, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    for (int t = 0; t < n; ++t) {
+        float part = 0.0f;
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const float v = res[(size_t) t * 8192 + s * 2048 + i];
+            xm[t][i] = v;
+            part += v * v;
+        }
+        part = warp_sum(part);
+        if (lane == 0) sums[t][warp] = part;
+    }
+    __syncthreads();
+    for (int t = 0; t < n; ++t) {
+        float tot = 0.0f;
+        for (int i = 0; i < (int) blockDim.x / 32; ++i) tot += sums[t][i];
+        const float k = rsqrtf(tot / 2048.0f + eps);
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const float v = xm[t][i] * k * w[s * 2048 + i];
+            xm[t][i] = v;
+            if (group == 0) xn_out[(size_t) t * 8192 + s * 2048 + i] = v;
+        }
+    }
+    __syncthreads();
+    const int r = group * (blockDim.x / 32) + warp;
+    if (r >= rows) return;
+    const int * row = q + (size_t) r * 2048 + s * 512;
+    const float * sc = scales + (size_t) r * 256 + s * 64;
+    float sum[MIXN] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 4
+    for (int i = lane; i < 512; i += 32) {
+        const int a = row[i];
+        const float c = sc[i >> 3];
+        const float w0 = (float) (int8_t) a * c, w1 = (float) (int8_t) (a >> 8) * c, w2 = (float) (int8_t) (a >> 16) * c, w3 = (float) (a >> 24) * c;
+        #pragma unroll
+        for (int t = 0; t < MIXN; ++t) {
+            if (t < n) {
+                const float4 b = ((const float4 *) xm[t])[i];
+                sum[t] += w0 * b.x + w1 * b.y + w2 * b.z + w3 * b.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MIXN; ++t) {
+        if (t < n) {
+            const float v = warp_sum(sum[t]);
+            if (lane == 0) lo_part[((size_t) t * 4 + s) * rows + r] = v;
+        }
+    }
+}
+
+extern "C" __global__ void mix_up_n(const float * __restrict__ lo_part, const int * __restrict__ q, const float * __restrict__ scales,
+                                    const float * __restrict__ xn, float * __restrict__ mixed, float * __restrict__ lo, int n) {
+    __shared__ __align__(16) float ls[MIXN][256];
+    for (int i = threadIdx.x; i < n * 256; i += blockDim.x) {
+        const int t = i / 256, k = i % 256;
+        const float * p = lo_part + (size_t) t * 4 * 260;
+        const float v = (p[k] + p[260 + k] + p[520 + k] + p[780 + k]) * 0.25f;
+        ls[t][k] = v / (1.0f + expf(-v));
+    }
+    if (blockIdx.x == 0 && threadIdx.x < 4 * n) {
+        const int t = threadIdx.x / 4, k = 256 + threadIdx.x % 4;
+        const float * p = lo_part + (size_t) t * 4 * 260;
+        lo[t * 260 + k] = (p[k] + p[260 + k] + p[520 + k] + p[780 + k]) * 0.25f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; j < 2048; j += step) {
+        float g[MIXN][4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const size_t r = (size_t) s * 2048 + j;
+            const int * row = q + r * 64;
+            const float * sc = scales + r * 8;
+            float sum[MIXN] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int i = lane; i < 64; i += 32) {
+                const int a = row[i];
+                const float c = sc[i >> 3];
+                const float w0 = (float) (int8_t) a * c, w1 = (float) (int8_t) (a >> 8) * c, w2 = (float) (int8_t) (a >> 16) * c, w3 = (float) (a >> 24) * c;
+                #pragma unroll
+                for (int t = 0; t < MIXN; ++t) {
+                    if (t < n) {
+                        const float4 b = ((const float4 *) ls[t])[i];
+                        sum[t] += w0 * b.x + w1 * b.y + w2 * b.z + w3 * b.w;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < MIXN; ++t) g[t][s] = t < n ? warp_sum(sum[t]) : 0.0f;
+        }
+        if (lane < n) {
+            float m = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                float gv = g[0][s];
+                #pragma unroll
+                for (int t = 1; t < MIXN; ++t) if (lane == t) gv = g[t][s];
+                m += xn[(size_t) lane * 8192 + s * 2048 + j] / (1.0f + expf(-gv));
+            }
+            mixed[(size_t) lane * 2048 + j] = m * 0.25f;
+        }
+    }
+}

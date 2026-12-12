@@ -192,7 +192,77 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     let timing = std::env::var_os("ADA_KPROF").is_some();
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let mut pending = Vec::new();
-    while stats.generated < o.max_tokens {
+    // A character can span tokens: only whole ones are passed on.
+    let mut say = |t: u32, pending: &mut Vec<u8>| -> bool {
+        pending.extend(tokenizer.decode(&[t]));
+        let whole = match std::str::from_utf8(pending) {
+            Ok(_) => pending.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => pending.len(),
+        };
+        if whole > 0 {
+            let text = String::from_utf8_lossy(&pending[..whole]).into_owned();
+            pending.drain(..whole);
+            return emit(&text);
+        }
+        true
+    };
+    if engine.mtp.is_some() {
+        // MTP: draft the token after `next`, check both in one pass of the main model, keep the draft when the main
+        // model picks it (see engine/mtp.rs)
+        let mut two = [Vec::new(), Vec::new()];
+        let mut times = [0f64; 3];
+        let (mut steps, loop_start) = (0usize, Instant::now());
+        let mut next = sampler.pick(&logits, o);
+        'gen: while stats.generated < o.max_tokens {
+            stats.generated += 1;
+            if next == engine.eos() {
+                engine.step(next, None)?;
+                break;
+            }
+            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + 3 >= engine.context {
+                break;
+            }
+            let t0 = Instant::now();
+            let draft = engine.mtp_draft(next)?;
+            let t1 = Instant::now();
+            engine.mtp_check(next, draft, &mut two)?;
+            let t2 = Instant::now();
+            times[0] += (t1 - t0).as_secs_f64();
+            steps += 1;
+            times[1] += (t2 - t1).as_secs_f64();
+            let pos = engine.tokens.len() - 2;
+            let h2 = engine.mtp.as_ref().expect("on").h2.ptr;
+            let x = sampler.pick(&two[0], o);
+            if x == draft && draft != engine.eos() {
+                // the draft stands: its h fills the draft layer's cache at its position, and the next token comes from
+                // the second position's scores
+                if let Some(m) = engine.mtp.as_mut() {
+                    m.accepted += 1;
+                }
+                engine.mtp_fill(draft, h2, pos + 1)?;
+                engine.mtp_set_h(h2 + (8192 * 4) as u64)?;
+                stats.generated += 1;
+                if !say(draft, &mut pending) || stats.generated >= o.max_tokens {
+                    break 'gen;
+                }
+                next = sampler.pick(&two[1], o);
+            } else {
+                engine.mtp_reject()?;
+                engine.mtp_set_h(h2)?;
+                next = x;
+            }
+            times[2] += t2.elapsed().as_secs_f64();
+        }
+        if let Some(m) = engine.mtp.as_ref() {
+            if std::env::var_os("ADA_MTP_STATS").is_some() {
+                eprintln!("MTP: {} drafts, {} kept ({:.0}%)", m.drafted, m.accepted, 100.0 * m.accepted as f64 / m.drafted.max(1) as f64);
+                let k = steps.max(1) as f64;
+                eprintln!("MTP per step (ms, {steps} steps, {:.2} in all): draft {:.2}, check {:.2}, keep or go back {:.2}", loop_start.elapsed().as_secs_f64() * 1e3 / k, times[0] * 1e3 / k, times[1] * 1e3 / k, times[2] * 1e3 / k);
+            }
+        }
+    }
+    while engine.mtp.is_none() && stats.generated < o.max_tokens {
         let t = sampler.pick(&logits, o);
         stats.generated += 1;
         if t == engine.eos() {
@@ -337,7 +407,7 @@ fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<(
         // always go through blocks (their positions are 3-D).
         let at = engine.tokens.len();
         let picture = (at..at + block.len()).any(|k| engine.image_at(k).is_some());
-        if block.len() < step_below() && !picture {
+        if block.len() < step_below() && !picture && engine.mtp.is_none() {
             for (i, &t) in block.iter().enumerate() {
                 engine.step(t, (last && i + 1 == block.len()).then_some(&mut logits[..]))?;
             }

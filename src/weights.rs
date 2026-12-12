@@ -358,18 +358,26 @@ impl Matrix {
             let tag: &'static str = Box::leak(format!("{kind} {}x{}", self.rows, self.cols).into_boxed_str());
             crate::cuda::TAG.with(|t| t.set(Some(tag)));
         }
-        let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
+        self.mul_part(x, out, 0, self.rows)
+    }
+
+    /// out[0 .. rows] = W[row0 .. row0 + rows] x: a stretch of rows (one expert of a stacked expert tensor).
+    pub fn mul_part(&self, x: u64, out: u64, row0: usize, nrows: usize) -> Res<()> {
+        assert!(row0 + nrows <= self.rows);
+        let c = self.cols;
+        let blocks = nrows.div_ceil(8).min(mv_blocks()) as u32;
         let shared = (self.cols * 4) as u32;
-        let (cols, rows) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32));
+        let (cols, rows) = (Arg::I32(self.cols as i32), Arg::I32(nrows as i32));
+        let off = |m: &Mem, bytes_per_row: usize| m.ptr + (row0 * bytes_per_row) as u64;
         match &self.data {
             Data::Quant { q, scales, offsets, bs } => self.run.launch_shared(
                 blocks,
                 256,
                 shared,
                 &[
-                    Arg::Ptr(q.ptr),
-                    Arg::Ptr(scales.ptr),
-                    Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)),
+                    Arg::Ptr(off(q, c)),
+                    Arg::Ptr(off(scales, c / bs * 4)),
+                    Arg::Ptr(offsets.as_ref().map_or(0, |o| off(o, c / bs * 4))),
                     Arg::Ptr(x),
                     Arg::Ptr(out),
                     cols,
@@ -382,10 +390,10 @@ impl Matrix {
                 256,
                 shared,
                 &[
-                    Arg::Ptr(q.ptr),
-                    Arg::Ptr(hi.as_ref().map_or(0, |h| h.ptr)),
-                    Arg::Ptr(scales.ptr),
-                    Arg::Ptr(offsets.as_ref().map_or(0, |o| o.ptr)),
+                    Arg::Ptr(off(q, c / 2)),
+                    Arg::Ptr(hi.as_ref().map_or(0, |h| off(h, c / 8))),
+                    Arg::Ptr(off(scales, c / 32 * 4)),
+                    Arg::Ptr(offsets.as_ref().map_or(0, |o| off(o, c / 32 * 4))),
                     Arg::Ptr(x),
                     Arg::Ptr(out),
                     cols,
@@ -393,8 +401,9 @@ impl Matrix {
                     Arg::I32(i32::from(*iq4)),
                 ],
             ),
-            Data::Six { q, hi, scales } => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(q.ptr), Arg::Ptr(hi.ptr), Arg::Ptr(scales.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
-            Data::Half(w) | Data::Full(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(w.ptr), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Six { q, hi, scales } => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(q, c / 2)), Arg::Ptr(off(hi, c / 4)), Arg::Ptr(off(scales, c / 16 * 4)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Half(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(w, c * 2)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Full(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(w, c * 4)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
         }
     }
 }

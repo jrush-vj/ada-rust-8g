@@ -9,6 +9,8 @@ use crate::quant::{self, Kind};
 use crate::weights::Matrix;
 use std::collections::HashMap;
 
+pub(crate) mod mtp;
+
 pub(crate) const D: usize = 2048;
 pub(crate) const HC: usize = 4;
 pub(crate) const WIDE: usize = D * HC;
@@ -120,6 +122,8 @@ pub(crate) struct Layer {
     /// Pipelined prompt kernels (kernels/expert.cu, tc2): gate and up together when they share a type, and down; with
     /// the shared memory each needs.
     pub expert_tc2: Option<Tc2>,
+    /// Two tokens' experts at once, each expert read once (MTP checks): gate/up and down.
+    pub expert_two: Option<(Kernel, Kernel)>,
 }
 
 /// Working vectors of the token in flight.
@@ -171,16 +175,16 @@ pub struct Engine<'g> {
     head: Mixer,
     output: Matrix,
     s: Scratch,
-    ring: Ring,
-    pinned: Pinned,
+    pub(crate) ring: Ring,
+    pub(crate) pinned: Pinned,
     /// The experts' input, for experts computed on the CPU; and the threads that compute them.
     pinned_x: Pinned,
     cpu_pool: Option<rayon::ThreadPool>,
-    copier: crate::cuda::Stream,
+    pub(crate) copier: crate::cuda::Stream,
     /// Where `prefetch_next` pulls weights into L2.
     l2_stream: crate::cuda::Stream,
-    routed: crate::cuda::Event,
-    landed: crate::cuda::Event,
+    pub(crate) routed: crate::cuda::Event,
+    pub(crate) landed: crate::cuda::Event,
     k: HashMap<&'static str, Kernel>,
     pub cache: Cache,
     pub context: usize,
@@ -217,6 +221,11 @@ pub struct Engine<'g> {
     pub(crate) ple_ahead: std::sync::Mutex<Option<(usize, usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     pub(crate) ple_pinned: Option<Pinned>,
     pub(crate) embd_pinned: Option<Pinned>,
+    /// MTP drafting (ADA_MTP=1), and while one of its checks runs: where the DeltaNet states after its first token go,
+    /// and that prompt blocks keep both hidden states instead of filling the draft layer's cache.
+    pub(crate) mtp: Option<mtp::Mtp>,
+    pub(crate) save_states: std::cell::Cell<u64>,
+    pub(crate) mtp_check: bool,
     /// Each token's M-RoPE position (t, h, w) on the host and the GPU; text has t = h = w. `pos_next` is the next text
     /// position: after a picture it jumps by the larger side of its grid, not by its token count.
     pub(crate) mpos_host: Vec<[i32; 3]>,
@@ -342,7 +351,7 @@ fn vector(model: &Model, name: &str) -> Res<Mem> {
     Ok(m)
 }
 
-fn zeroed(floats: usize) -> Res<Mem> {
+pub(crate) fn zeroed(floats: usize) -> Res<Mem> {
     let m = Mem::new(floats * 4)?;
     m.clear()?;
     Ok(m)
@@ -385,9 +394,9 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 81] = [
+const KERNELS: [&str; 85] = [
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -511,6 +520,11 @@ impl<'g> Engine<'g> {
                     gpu.kernel(&format!("downn_ada_{}", suffix(experts[2].kind)?))?,
                 ),
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
+                expert_two: if experts[0].kind == experts[1].kind {
+                    Some((gpu.kernel(&format!("gu2_ada_{}", suffix(experts[0].kind)?))?, gpu.kernel(&format!("down2_ada_{}", suffix(experts[2].kind)?))?))
+                } else {
+                    None
+                },
                 expert_tc2: if experts[0].kind == experts[1].kind {
                     let (a, b) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
                     Some(Tc2 {
@@ -538,6 +552,25 @@ impl<'g> Engine<'g> {
         let head = mixer("output_hc", "down")?;
         let output = matrix("output.weight")?;
         let vocab = output.rows;
+        // the draft layer before the expert cache takes what VRAM is left
+        let mtp = if std::env::var_os("ADA_MTP").is_some_and(|v| v != "0") && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight")) {
+            if window < context {
+                eprintln!("MTP needs the whole context on the GPU (ADA_WINDOW at least ADA_CONTEXT): off");
+                None
+            } else {
+                let started = std::time::Instant::now();
+                // ADA_MTP_FILE: the draft layer from a standalone GGUF (e.g. unsloth's updated mtp-*.gguf) instead of
+                // the model's own blk.40
+                let m = match std::env::var("ADA_MTP_FILE") {
+                    Ok(path) => mtp::Mtp::load(gpu, &Model::open(&path)?, context, vocab)?,
+                    Err(_) => mtp::Mtp::load(gpu, model, context, vocab)?,
+                };
+                eprintln!("MTP draft layer loaded in {:.1} s", started.elapsed().as_secs_f64());
+                Some(m)
+            }
+        } else {
+            None
+        };
         let f = |floats: usize| zeroed(floats);
         let s = Scratch {
             res: f(WIDE)?,
@@ -619,7 +652,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, save_states: std::cell::Cell::new(0), mtp_check: false, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
     }
 
     pub fn eos(&self) -> u32 {
@@ -894,11 +927,11 @@ impl<'g> Engine<'g> {
     }
 
     /// The layer's DeltaNet or attention: mixed -> block.
-    fn sequence_mix(&self, l: &Layer, il: usize) -> Res<()> {
+    /// One token's DeltaNet or attention (`mix`) at position `pos`: mixed -> block.
+    fn sequence_mix(&self, mix: &Mix, il: usize, pos: usize) -> Res<()> {
         let s = &self.s;
-        let pos = self.tokens.len() - 1;
         let at = |m: &Mem, floats: usize| m.ptr + (floats * 4) as u64;
-        match &l.mix {
+        match mix {
             Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
                 qkvz.mul(s.mixed.ptr, s.big.ptr)?;
                 beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
@@ -1232,7 +1265,7 @@ impl<'g> Engine<'g> {
         }
         self.mix(&l.attn_mixer)?;
         self.mark("mixers")?;
-        self.sequence_mix(l, il)?;
+        self.sequence_mix(&l.mix, il, self.tokens.len() - 1)?;
         self.mark(if il % 4 == 3 { "attention" } else { "deltanet" })?;
         self.combine()
     }

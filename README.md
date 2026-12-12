@@ -505,6 +505,29 @@ cost about 1.2 single tokens. The way there is llama.cpp's: the input quantised 
 multiplied with `dp4a` (4 products per instruction), which cuts the arithmetic per weight several times, for one token
 and more so for several.
 
+## MTP drafting (2026-12-12, night): working, not yet faster
+
+`ADA_MTP=1` loads the model's draft layer (blk.40: `nextn.eh_proj`, `enorm`, `hnorm`, its own attention with QSA and
+cache, 256 Q4_K experts held as stacked matrices read a stretch of rows at a time, `nextn.hc_head_*`; about 0.5 GB of
+VRAM), as llama.cpp's `graph_mtp` runs it (`src/engine/mtp.rs`). Each step drafts the token after the one just chosen,
+runs the main model on both in one pass, and keeps the draft when the main model's own choice is the same, so the text
+is what plain decoding gives. Rejection restores the DeltaNet states saved after the first token (`delta_rows_b` writes
+them); everything else is indexed by position. Prompt blocks also fill the draft layer's cache (its keys depend only on
+its attention input, so its experts are skipped there). `ADA_MTP_FILE` loads the layer from a standalone GGUF; the
+GSQ file's blk.40 is byte-identical to unsloth's updated `mtp-Qwen4-35B-A3B-Q4_K.gguf` (Qwen's MTP update of
+2026-12-07), so this model already has the new weights.
+
+The draft is kept 67 to 76% of the time (greedy; 1.5 to 1.9 tokens per step). Small checks got their own paths: each
+token's experts on decoding's kernels, the two tokens' experts as a union with each expert read once (`gu2_*`,
+`down2_*`), decoding's fused mixers for up to 4 tokens (`mix_down_n`, `mix_up_n`), the router's scores read back while
+the shared expert computes, and prompt buffers for 4 tokens lent once per reply. Result: 34 -> 39 to 50 tok/s, against
+49 to 56 plain; a check of 2 tokens costs about 29 ms (1.65 single tokens), the draft 3.5 ms.
+
+What would make it pay: Qwen's update mainly raised the acceptance of a 2nd and 3rd chained draft (unsloth: 0.49 ->
+0.68 and 0.16 -> 0.54, mean accepted length 3.07 with 3 drafts), so chaining 3 drafts and checking 4 tokens at once
+gives about 3 tokens per step; that needs the 4-token expert union, DeltaNet states saved after each token, and a check
+of 4 tokens near 2 single ones.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing

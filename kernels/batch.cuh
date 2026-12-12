@@ -123,8 +123,11 @@ __device__ __forceinline__ void cp_async4(void * smem, const void * gmem) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
+// With `save` set, the state after token `save_at` is also written there (MTP: what to go back to if the next token
+// was a rejected draft).
 extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restrict__ state, const float * __restrict__ qkv,
-                                                              const float * __restrict__ gates, float * __restrict__ out, int count) {
+                                                              const float * __restrict__ gates, float * __restrict__ out, int count,
+                                                              float * __restrict__ save, int save_at) {
     // per token: k (32 float4), q (32), this block's 64 values (16), beta and g
     __shared__ __align__(16) float4 buf[DELTA_AHEAD][81];
     const int tid = threadIdx.x, gt = blockIdx.x * blockDim.x + tid;
@@ -175,6 +178,11 @@ extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restric
         float o = (o0 + o1) + (o2 + o3);
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         if (half == 0) out[(size_t) t * 4096 + row] = o * inv;
+        if (save && t == save_at) {
+            float * sv = save + (size_t) row * 128 + half * 64;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) ((float4 *) sv)[i] = s[i];
+        }
     }
     cp_wait<0>();
     #pragma unroll
@@ -486,4 +494,22 @@ extern "C" __global__ void group_b(const int * __restrict__ ids, int pairs_n, co
         }
     }
     for (int job = jobs + threadIdx.x; job <= jmax; job += blockDim.x) starts[job] = pairs_n;
+}
+
+
+// MTP: each token's draft-layer input per stream, [e_norm (2048), h_norm of that stream (2048)]: out[(t * 4 + s) * 4096 + j].
+extern "C" __global__ void mtp_concat(const float * __restrict__ e, const float * __restrict__ h, float * __restrict__ out, int count) {
+    GRID_1D(count * 4 * 4096) {
+        const int j = i % 4096, ts = i / 4096, t = ts / 4, st = ts % 4;
+        out[i] = j < 2048 ? e[(size_t) t * 2048 + j] : h[(size_t) t * 8192 + st * 2048 + (j - 2048)];
+    }
+}
+
+// MTP: out[j] = sum_k w[k] * parts[k * n + j] for the k experts.
+extern "C" __global__ void mtp_wsum(const float * __restrict__ parts, const float * __restrict__ w, float * __restrict__ out, int k, int n) {
+    GRID_1D(n) {
+        float v = 0.0f;
+        for (int e = 0; e < k; ++e) v += w[e] * parts[(size_t) e * n + i];
+        out[i] = v;
+    }
 }
