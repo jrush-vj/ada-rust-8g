@@ -417,7 +417,7 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
 
-const KERNELS: [&str; 87] = [
+const KERNELS: &[&str] = &[
     "select_tiles", "select_ids",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
@@ -627,7 +627,7 @@ impl<'g> Engine<'g> {
             selected: Mem::new(4 * 4)?,
         };
         let mut k = HashMap::new();
-        for name in KERNELS.into_iter().chain(["silu_mul"]) {
+        for name in KERNELS.iter().copied().chain(["silu_mul"]) {
             k.insert(name, gpu.kernel(name)?);
         }
         let eos = model.int("tokenizer.ggml.eos_token_id")? as u32;
