@@ -247,7 +247,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             // drafts kept while the main model picks them; then its own choice
             let mut a = 0;
             let mut choice = sampler.pick(&scores[0], o);
-            while a < drafts.len() && choice == drafts[a] && drafts[a] != engine.eos() {
+            // (a check may have dropped trailing drafts: only those with scores can be kept)
+            let usable = drafts.len().min(scores.len() - 1);
+            while a < usable && choice == drafts[a] && drafts[a] != engine.eos() {
                 a += 1;
                 choice = sampler.pick(&scores[a], o);
             }
@@ -259,7 +261,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
             kept_total += a;
             // a kept draft counts 1, the first rejected one 0
-            for i in 0..drafts.len().min(a + 1) {
+            for i in 0..usable.min(a + 1) {
                 rate = 0.9 * rate + 0.1 * if i < a { 1.0 } else { 0.0 };
             }
             if let Some(m) = engine.mtp.as_mut() {

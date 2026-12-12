@@ -214,10 +214,13 @@ impl Engine<'_> {
         let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
         self.save_states.set(states);
         self.mtp_check = true;
+        self.check_n = n;
         let done = self.prefill_block(tokens, None);
         self.save_states.set(0);
         self.mtp_check = false;
         done?;
+        // the trailing drafts the check dropped get no scores
+        let n = self.check_rows.clamp(1, n);
         let m = self.mtp.as_ref().expect("checked above");
         for t in 0..n {
             self.each("copy_f32", WIDE, &[Arg::Ptr(m.hk.ptr + (t * WIDE * 4) as u64), Arg::Ptr(self.s.res.ptr), Arg::I32(WIDE as i32)])?;
@@ -225,6 +228,7 @@ impl Engine<'_> {
             self.each("copy_f32", D, &[Arg::Ptr(self.s.mixed.ptr), Arg::Ptr(m.mixedk.ptr + (t * D * 4) as u64), Arg::I32(D as i32)])?;
         }
         self.output.mul_many(m.mixedk.ptr, D, m.logitsk.ptr, n)?;
+        out.truncate(n);
         out.resize(n, Vec::new());
         for (t, o) in out.iter_mut().enumerate().take(n) {
             o.resize(self.vocab, 0.0);

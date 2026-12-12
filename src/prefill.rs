@@ -353,7 +353,7 @@ impl Engine<'_> {
                         0 => 0,
                         base => base + ((il - il / 4) * one * 4) as u64,
                     };
-                    let keep = if save == 0 { 0 } else { n as i32 - 1 };
+                    let keep = if save == 0 { 0 } else { self.check_n as i32 - 1 };
                     self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
                 }
                 self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
@@ -522,11 +522,12 @@ impl Engine<'_> {
         GROUPING.with(|g| g.borrow().as_ref().expect("made above").1[il].record(&Stream::main()))
     }
 
-    fn expert_block(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
+    /// The block's experts; returns how many tokens go on (fewer only in an MTP check that dropped trailing drafts).
+    fn expert_block(&mut self, b: &Batch, il: usize, n: usize) -> Res<usize> {
         self.mm(b, &self.layers[il].router, b.mixed.ptr, D, b.logits.ptr, n)?;
         if group_on_gpu(n) {
             self.experts_grouped_on_gpu(b, il, n)?;
-            return self.expert_tail(b, il, n);
+            return self.expert_tail(b, il, n).map(|()| n);
         }
         if n <= 4 && std::env::var_os("ADA_SMALL_TC").is_none() {
             return self.expert_block_small(b, il, n);
@@ -605,13 +606,13 @@ impl Engine<'_> {
             self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
             l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
         }
-        self.expert_tail(b, il, n)
+        self.expert_tail(b, il, n).map(|()| n)
     }
 
     /// The routed experts' parts added up, and the shared expert.
     /// A few tokens (MTP checks), as decoding does it: the router's scores go back to the CPU on a side stream while the
     /// shared expert computes; then each token's 8 experts on decoding's kernels, summed straight into b.moe.
-    fn expert_block_small(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
+    fn expert_block_small(&mut self, b: &Batch, il: usize, n: usize) -> Res<usize> {
         let main = Stream::main();
         self.routed.record(&main)?;
         self.routed.wait_in(&self.copier)?;
@@ -633,6 +634,27 @@ impl Engine<'_> {
             let (ids, s) = crate::moe::route(row);
             scores[t * 8..][..8].copy_from_slice(&s);
             routes.push(ids);
+        }
+        // ADA_MTP_MISS=N: an MTP check drops its trailing drafts from here on once they would bring more than N experts
+        // over PCIe in this layer (the tokens before them stay exact). Measured slower at 0, 3 and 8 (fewer tokens a
+        // step, same overhead), so off by default.
+        let mut n = n;
+        let budget: Option<usize> = std::env::var("ADA_MTP_MISS").ok().and_then(|v| v.parse().ok());
+        if let (true, Some(budget)) = (self.mtp_check && n > 1, budget) {
+            let mut needed: Vec<usize> = routes[0].to_vec();
+            let mut extra = 0;
+            for (t, ids) in routes.iter().enumerate().skip(1) {
+                let new: Vec<usize> = ids.iter().copied().filter(|e| !needed.contains(e)).collect();
+                let cost = new.iter().filter(|&&e| !self.cache.is_cached(il, e)).count();
+                if extra + cost > budget {
+                    n = t;
+                    break;
+                }
+                extra += cost;
+                needed.extend(new);
+            }
+            routes.truncate(n);
+            scores.truncate(n * 8);
         }
         lap(1, &mut clock);
         self.cache.begin();
@@ -682,7 +704,8 @@ impl Engine<'_> {
             }
         }
         lap(3, &mut clock);
-        self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])
+        self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])?;
+        Ok(n)
     }
 
     fn expert_tail(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
@@ -745,7 +768,7 @@ impl Engine<'_> {
         });
         // MTP: a check keeps both tokens' hidden states; a prompt block fills the draft layer's cache
         let done = done.and_then(|()| match &self.mtp {
-            Some(m) if self.mtp_check => self.each("copy_f32", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.hk.ptr), Arg::I32((n * WIDE) as i32)]),
+            Some(m) if self.mtp_check => self.each("copy_f32", self.check_rows * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.hk.ptr), Arg::I32((self.check_rows * WIDE) as i32)]),
             Some(_) => self.mtp_fill_block(&b, pos, n),
             None => Ok(()),
         });
@@ -821,6 +844,7 @@ impl Engine<'_> {
             let first = &self.layers[0];
             self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
         }
+        let mut n = n;
         for il in 0..LAYERS {
             if self.layers[il].ple.is_some() {
                 self.ple_block(b, il, pos, n)?;
@@ -836,10 +860,11 @@ impl Engine<'_> {
             if il + 1 < LAYERS || need_last || self.mtp.is_some() {
                 self.mix_block(b, &self.layers[il].ffn_mixer, n)?;
                 self.mark("b mixers")?;
-                self.expert_block(b, il, n)?;
+                n = self.expert_block(b, il, n)?;
                 self.combine_block(b, n)?;
             }
         }
+        self.check_rows = n;
         Ok(())
     }
 
