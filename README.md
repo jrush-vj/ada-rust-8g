@@ -14,9 +14,9 @@ The host is Rust; GPU kernels are CUDA.
 | Prompt, 1.1k tokens | 942 to 960 tok/s | 770 to 1360 tok/s |
 | Prompt, 3.2k tokens | 1036 to 1046 tok/s | |
 | Prompt, 130 tokens | 247 to 251 tok/s | |
-| Prompt 19k tokens (needle test), then decode | 1,387 tok/s, 46.1 tok/s (5/5 needles) | |
-| Prompt 129k tokens (`ADA_CONTEXT=131072`), then decode | 1,404 tok/s, 48.9 tok/s (4/5 needles) | 1,176 tok/s, 61.8 tok/s (4/5) |
-| Prompt 248k tokens (`ADA_CONTEXT=262144`), then decode | 1,310 tok/s, 45.3 tok/s (5/5 needles) | 1,091 tok/s, 56.4 tok/s (5/5) |
+| Prompt 19k / 53k tokens | 1,500 to 1,566 / 1,587 tok/s | |
+| Prompt 129k tokens (`ADA_CONTEXT=131072`), then decode | 1,538 tok/s, 42.5 to 48.9 tok/s (4/5 needles) | 1,176 tok/s, 61.8 tok/s (4/5) |
+| Prompt 248k tokens (`ADA_CONTEXT=262144`), then decode | 1,423 tok/s, 43.9 tok/s (5/5 needles) | 1,091 tok/s, 56.4 tok/s (5/5) |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -458,6 +458,31 @@ norm (slower, registers).
 216 GB/s this GPU reaches; a token takes 18 to 20 ms (17 ms in kernels, the rest waiting for the router and for
 experts over PCIe). 100 tok/s needs more than one token per pass: MTP drafts plus a multi-token pass that costs about
 1.2 single tokens (today's estimate is 1.5).
+
+## Prompts to 1,550 tok/s (2026-12-12, later)
+
+| Step | Prompt tok/s (19k / 14k) |
+|---|---|
+| Start of the round | 1,407 to 1,420 |
+| Shared expert and router reuse the FP16 inputs already converted | 1,430 |
+| Blocks up to 8192 tokens: the experts' gate/up outputs and the mixers' normed copy now share the `parts` buffer (never live together), so 8192-token buffers fit | 1,474 to 1,480 |
+| A block's per-layer embeddings start being read before its layer 0 (the first block had none read ahead) | 1,436 to 1,506 |
+| Expert kernels with 128-row tiles (`tc4_*`): each staged input serves twice the rows; the down product was moving 4.5x more input than weight bytes | **1,523 to 1,566** |
+
+Long contexts: 66k 1,583, 105k 1,551, 129k needle test **1,538**, 248k **1,423** tok/s.
+
+**A latent cache bug, found by the larger blocks**: when `prefetch` ran out of free slots part way, it returned
+without sending the experts it had already given slots, which the cache then counted as held; the expert kernels read
+whatever the slot last held, and an IQ2_XXS codebook index past its 256 entries faulted. Only a squeezed cache (128k
+context with 7k-token blocks) hit it. Now it stops taking slots and still sends what it took. `ADA_SYNC_DEBUG=1` waits
+for every kernel and cuBLAS call and names the one that fails; the server logs a request's original error.
+
+**Measured, not kept**: 128-token jobs (`ADA_TOK128`, fewer blocks in flight: slower); `CU_CTX_SCHED_SPIN` (`ADA_SPIN`,
+no change; the context already spins). Skipping uncached experts entirely (a test, wrong output) gives only 2 to 6% more
+decode: misses are not most of decode's waiting.
+
+The expert profile used to warm the cache is now merged with the saved one (less an eighth) instead of overwritten, so
+a short session no longer leaves the next start with a thin warm-up.
 
 ## A GPU crash worth knowing about
 

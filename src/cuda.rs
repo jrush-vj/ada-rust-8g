@@ -11,6 +11,7 @@ extern "C" {
     fn cuInit(flags: c_uint) -> c_int;
     fn cuDeviceGet(dev: *mut c_int, ordinal: c_int) -> c_int;
     fn cuDevicePrimaryCtxRetain(ctx: *mut Handle, dev: c_int) -> c_int;
+    fn cuDevicePrimaryCtxSetFlags_v2(dev: c_int, flags: c_uint) -> c_int;
     fn cuCtxSetCurrent(ctx: Handle) -> c_int;
     fn cuCtxSynchronize() -> c_int;
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> c_int;
@@ -73,6 +74,10 @@ impl Gpu {
         unsafe {
             check(cuInit(0), "cuInit")?;
             check(cuDeviceGet(&mut dev, 0), "cuDeviceGet")?;
+            // ADA_SPIN=1: the CPU spins instead of yielding while it waits for the GPU (CU_CTX_SCHED_SPIN)
+            if std::env::var_os("ADA_SPIN").is_some() {
+                check(cuDevicePrimaryCtxSetFlags_v2(dev, 1), "cuDevicePrimaryCtxSetFlags")?;
+            }
             check(cuDevicePrimaryCtxRetain(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
             check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?;
             check(cuModuleLoadData(&mut module, FATBIN.as_ptr().cast()), "cuModuleLoadData")?;
@@ -397,6 +402,16 @@ pub fn kernel_times() -> Res<(Vec<(&'static str, usize, f64)>, f64)> {
 
 /// Times `work` (launched on the main stream, e.g. a cuBLAS call) under `name` while `KERNEL_TIMING` is set.
 pub fn timed<R>(name: &str, work: impl FnOnce() -> R) -> R {
+    if std::env::var_os("ADA_SYNC_DEBUG").is_some() {
+        let r = work();
+        // SAFETY: no arguments.
+        let e = unsafe { cuCtxSynchronize() };
+        if e != 0 {
+            eprintln!("ADA_SYNC_DEBUG: {name} failed with CUDA error {e}");
+            std::process::abort();
+        }
+        return r;
+    }
     if !KERNEL_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
         return work();
     }
@@ -503,6 +518,12 @@ impl Kernel {
         }
         LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LAUNCH_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // ADA_SYNC_DEBUG=1: wait for every kernel and name the one that fails
+        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DEBUG.get_or_init(|| std::env::var_os("ADA_SYNC_DEBUG").is_some()) {
+            // SAFETY: no arguments.
+            check(unsafe { cuCtxSynchronize() }, &format!("kernel {} ({x} x {y} blocks of {threads})", self.1))?;
+        }
         r
     }
 

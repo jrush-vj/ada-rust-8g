@@ -150,6 +150,7 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
             Err(e) => reply(&mut stream, "400 Bad Request", &json!({"error": {"message": e.to_string()}})),
         },
         ("POST", "/v1/chat/completions") => chat(engine, vision, tokenizer, &mut stream, &r.body).or_else(|e| {
+            eprintln!("request error: {e}");
             // The state may be half-fed: drop it rather than continue from it.
             engine.reset()?;
             reply(&mut stream, "400 Bad Request", &json!({"error": {"message": e.to_string()}}))

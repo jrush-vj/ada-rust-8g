@@ -730,6 +730,9 @@ impl Engine<'_> {
         // SAFETY: the buffer is rewritten only by the next block's call, after this block's work has finished (the
         // block ends with a synchronisation).
         unsafe { crate::cuda::copy_direct(b.mixed.ptr, pinned.as_ptr(), emb.len() * 4, &crate::cuda::Stream::main())? };
+        if std::env::var_os("ADA_SYNC_DEBUG").is_some() {
+            self.gpu.sync().map_err(|e| format!("ple copy: {e}"))?;
+        }
         let p = self.layers[il].ple.as_ref().expect("checked by the caller");
         self.mm(b, &p.key, b.mixed.ptr, D, b.wide.ptr, n)?;
         self.mm(b, &p.value, b.mixed.ptr, D, b.block.ptr, n)?;

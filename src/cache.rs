@@ -225,7 +225,10 @@ impl Cache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let bytes: Vec<u8> = self.often.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // merged with the saved profile (less an eighth), so that a short session does not wipe out what longer ones learnt
+        let old: Vec<u32> = std::fs::read(path).ok().filter(|b| b.len() == self.often.len() * 4).map_or_else(Vec::new, |b| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+        let merged: Vec<u32> = self.often.iter().enumerate().map(|(i, &v)| v.saturating_add(old.get(i).map_or(0, |o| o - o / 8))).collect();
+        let bytes: Vec<u8> = merged.iter().flat_map(|v| v.to_le_bytes()).collect();
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, path)?;
@@ -528,13 +531,14 @@ impl Cache {
     /// Starts fetching a guessed set of experts in the side stream. The next `begin` makes the main stream wait for it.
     pub fn prefetch(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize]) -> Res<()> {
         let mut misses = Vec::new();
-        for (m, t) in tensors.iter().enumerate() {
+        'all: for (m, t) in tensors.iter().enumerate() {
             for &e in guess {
                 let key = (layer as u32, m as u32, e as u32);
                 if self.held.contains_key(&key) {
                     continue;
                 }
-                let Some(slot) = self.victim() else { return Ok(()) };
+                // Out of room: stop here, but still send what was given slots (they are marked as holding it).
+                let Some(slot) = self.victim() else { break 'all };
                 self.detach(slot);
                 self.attach(key, slot);
                 // Recent enough to survive until the layer it was fetched for.
