@@ -324,7 +324,7 @@ impl Engine<'_> {
     }
 
     /// b.res -> b.mixed, leaving the scatter weights at the end of each token's b.lo.
-    fn mix_block(&self, b: &Batch, m: &Mixer, n: usize) -> Res<()> {
+    fn mix_block(&self, b: &Batch, m: &Mixer, n: usize, combine: bool) -> Res<()> {
         // A few tokens (MTP checks): decoding's fused mixers for up to 4 tokens, each weight read once
         if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
             if std::env::var_os("ADA_MIXN_OFF").is_none() {
@@ -335,7 +335,12 @@ impl Engine<'_> {
         if half_dense() && n > 8 && std::env::var_os("ADA_MIX_OLD").is_none() {
             // the norm writes the FP16 inputs of the down product and each row's scale; the mixing recomputes the normed
             // values from the residual
-            self.run("rms_h", n * HC, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.rstd.ptr), Arg::I32(D as i32), Arg::I32(WIDE as i32), Arg::F32(EPS)])?;
+            if combine {
+                self.run("hc_combine_rms", n * HC, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.block.ptr),
+                    Arg::Ptr(b.lo.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.rstd.ptr), Arg::F32(EPS)])?;
+            } else {
+                self.run("rms_h", n * HC, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.rstd.ptr), Arg::I32(D as i32), Arg::I32(WIDE as i32), Arg::F32(EPS)])?;
+            }
             self.mm_from(b, &m.down, 0, WIDE, b.lo.ptr, n, true)?;
             self.each("hc_lo_b", n * 260, &[Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)])?;
             self.mm(b, &m.up, b.lo.ptr, 260, b.gate.ptr, n)?;
@@ -908,7 +913,7 @@ impl Engine<'_> {
             let k = per.min(rows - r0);
             self.mm(b, &m.eh_proj, at(&b.parts, r0 * 4096), 4096, at(&b.res, r0 * D), k)?;
         }
-        self.mix_block(b, &m.attn_mixer, n)?;
+        self.mix_block(b, &m.attn_mixer, n, false)?;
         self.sequence_block(b, &m.mix, LAYERS, pos, n)
     }
 
@@ -953,23 +958,29 @@ impl Engine<'_> {
             self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
         }
         let mut n = n;
+        let fuse = n > 8 && half_dense() && std::env::var_os("ADA_MIX_OLD").is_none()
+            && std::env::var("ADA_COMBINE_RMS").as_deref() == Ok("1");
+        let mut pending = false;
         for il in 0..LAYERS {
             if self.layers[il].ple.is_some() {
                 self.ple_block(b, il, pos, n)?;
             }
             self.mark("b other")?;
-            self.mix_block(b, &self.layers[il].attn_mixer, n)?;
+            self.mix_block(b, &self.layers[il].attn_mixer, n, pending)?;
             self.mark("b mixers")?;
             self.sequence_block(b, &self.layers[il].mix, il, pos, n)?;
             self.mark(if il % 4 == 3 { "b attention" } else { "b deltanet" })?;
-            self.combine_block(b, n)?;
+            let experts = il + 1 < LAYERS || need_last || self.mtp.is_some();
+            if !fuse || !experts { self.combine_block(b, n)?; }
             // The last layer's experts only matter for the token whose scores are wanted.
             // (MTP needs every token's last hidden state)
-            if il + 1 < LAYERS || need_last || self.mtp.is_some() {
-                self.mix_block(b, &self.layers[il].ffn_mixer, n)?;
+            if experts {
+                self.mix_block(b, &self.layers[il].ffn_mixer, n, fuse)?;
                 self.mark("b mixers")?;
                 n = self.expert_block(b, il, n)?;
-                self.combine_block(b, n)?;
+                // PLE needs the completed residual before the next mixer.
+                pending = fuse && il+1 < LAYERS && self.layers[il+1].ple.is_none();
+                if !pending { self.combine_block(b, n)?; }
             }
         }
         self.check_rows = n;

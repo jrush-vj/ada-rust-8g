@@ -695,6 +695,8 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     };
     println!("{} tokens: one at a time {slow:.2} s, in blocks {fast:.2} s ({:.0} tok/s)", ids.len(), ids.len() as f64 / fast);
     for (label, a, b) in [("after the prompt", &one, &block), ("one token later", &one_after, &block_after)] {
+        let bytes: Vec<_> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        println!("{label} block logits hash: {:016x}", hash(&bytes));
         let norm = a.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
         println!("{label}: scores differ by {:.1e}; top five {:?} and {:?}", distance(a, b) / norm, top(a), top(b));
     }

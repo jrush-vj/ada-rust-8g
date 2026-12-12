@@ -56,6 +56,50 @@ extern "C" __global__ void rms_h(const float * __restrict__ x, const float * __r
     }
 }
 
+// Keep both float4s per thread live through the same reduction as rms_h.
+// This removes one full-width FP32 read at the mixer boundary. The scatter
+// coefficient is shared by all 2048 features of one stream.
+extern "C" __global__ void hc_combine_rms(float * __restrict__ res, const float * __restrict__ block,
+        const float * __restrict__ lo, const float * __restrict__ w, __half * __restrict__ out,
+        float * __restrict__ rstd, float eps) {
+    __shared__ float partial[8];
+    const int t = blockIdx.x / 4, s = blockIdx.x % 4;
+    const int base = blockIdx.x * 2048;
+    const float den = 1.0f + expf(-lo[t*260 + 256+s]);
+    float4 v[2];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int j = threadIdx.x*4 + i*1024;
+        const float4 u = *(const float4 *)(block + t*2048 + j);
+        float4 a = *(const float4 *)(res + base + j);
+        a.x += u.x * 2.0f / den;
+        a.y += u.y * 2.0f / den;
+        a.z += u.z * 2.0f / den;
+        a.w += u.w * 2.0f / den;
+        v[i] = a;
+        *(float4 *)(res + base + j) = a;
+        sum += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[i];
+    const float k = rsqrtf(total / 2048.0f + eps);
+    if (threadIdx.x == 0) rstd[blockIdx.x] = k;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int j = threadIdx.x*4 + i*1024;
+        const float4 m = *(const float4 *)(w + s*2048 + j);
+        uint2 a;
+        a.x = pack_half2(v[i].x*k*m.x, v[i].y*k*m.y);
+        a.y = pack_half2(v[i].z*k*m.z, v[i].w*k*m.w);
+        *(uint2 *)(out + base + j) = a;
+    }
+}
+
 // hc_mixed_b from the residual and rms_h's scales instead of the normed copy.
 extern "C" __global__ void hc_mixed_r(const float * __restrict__ res, const float * __restrict__ rstd, const float * __restrict__ w,
                                       const float * __restrict__ gate, float * __restrict__ out, int count) {
