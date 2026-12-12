@@ -97,6 +97,66 @@ fn timings(s: &Stats) -> Value {
     })
 }
 
+/// Hold back only a suffix that could become a stop sequence on the next
+/// token. All offsets are UTF-8 boundaries. With no stops we forward directly.
+#[derive(Default)]
+struct Stops<'a> {
+    patterns: Vec<&'a str>,
+    pending: String,
+    matched: bool,
+}
+
+impl<'a> Stops<'a> {
+    fn parse(v: &'a Value) -> Res<Self> {
+        let mut s = Self::default();
+        match v {
+            Value::Null => (),
+            Value::String(x) => s.patterns.push(x),
+            Value::Array(xs) => {
+                for x in xs {
+                    s.patterns.push(x.as_str().ok_or("stop must contain strings")?);
+                }
+            }
+            _ => return Err("stop must be a string or array of strings".into()),
+        }
+        if s.patterns.iter().any(|p| p.is_empty()) {
+            return Err("empty stop string".into());
+        }
+        Ok(s)
+    }
+
+    fn push(&mut self, piece: &str, emit: &mut impl FnMut(&str) -> bool) -> bool {
+        if self.patterns.is_empty() { return emit(piece); }
+        self.pending.push_str(piece);
+        if let Some(i) = self.patterns.iter().filter_map(|p| self.pending.find(p)).min() {
+            self.matched = true;
+            if i > 0 { emit(&self.pending[..i]); }
+            self.pending.clear();
+            return false;
+        }
+        let cut = self.pending.char_indices().find(|(i, _)|
+            self.patterns.iter().any(|p| p.starts_with(&self.pending[*i..])))
+            .map_or(self.pending.len(), |(i, _)| i);
+        let ok = cut == 0 || emit(&self.pending[..cut]);
+        self.pending.drain(..cut);
+        ok
+    }
+}
+
+#[test]
+fn stop_across_tokens() {
+    let v = json!(["🦀end", "DONE"]);
+    let mut stops = Stops::parse(&v).unwrap();
+    let mut text = String::new();
+    let mut write = |s: &str| { text.push_str(s); true };
+    assert!(stops.push("hello 🦀e", &mut write));
+    assert!(stops.push("cho DO", &mut write));
+    assert!(!stops.push("NE ignored", &mut write));
+    assert!(stops.matched && stops.pending.is_empty());
+    assert_eq!(text, "hello 🦀echo ");
+    assert!(Stops::parse(&json!([""])).is_err());
+}
+
 fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
     let v: Value = serde_json::from_slice(body)?;
     let (ids, spans) = chat_tokens(engine, vision, tokenizer, &messages(&v)?)?;
@@ -110,14 +170,14 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         // "qwen4-ada-mtp": the same model, drafting with its MTP layer
         mtp: v["model"].as_str().is_some_and(|m| m.ends_with("-mtp")),
     };
+    let mut stops = Stops::parse(&v["stop"])?;
     let usage = |s: &Stats| json!({"prompt_tokens": ids.len(), "completion_tokens": s.generated, "total_tokens": ids.len() + s.generated});
     if v["stream"].as_bool() != Some(true) {
         let mut text = String::new();
-        let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| {
-            text.push_str(t);
-            true
-        })?;
-        let finish = if stats.generated < o.max_tokens { "stop" } else { "length" };
+        let mut append = |t: &str| { text.push_str(t); true };
+        let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| stops.push(t, &mut append))?;
+        text.push_str(&stops.pending);
+        let finish = if stops.matched || stats.generated < o.max_tokens { "stop" } else { "length" };
         return reply(stream, "200 OK", &json!({
             "object": "chat.completion", "model": "qwen4-ada",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
@@ -127,13 +187,17 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
     let chunk = |delta: Value, finish: Value| json!({"object": "chat.completion.chunk", "model": "qwen4-ada", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let mut gone = false;
-    let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| {
+    let mut send = |t: &str| {
         // A client that hangs up ends the generation.
         gone = write!(stream, "data: {}\n\n", chunk(json!({"content": t}), Value::Null)).and_then(|_| stream.flush()).is_err();
         !gone
-    })?;
+    };
+    let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| stops.push(t, &mut send))?;
+    if !stops.pending.is_empty() && !gone {
+        write!(stream, "data: {}\n\n", chunk(json!({"content": stops.pending}), Value::Null))?;
+    }
     if !gone {
-        let mut last = chunk(json!({}), json!(if stats.generated < o.max_tokens { "stop" } else { "length" }));
+        let mut last = chunk(json!({}), json!(if stops.matched || stats.generated < o.max_tokens { "stop" } else { "length" }));
         last["usage"] = usage(&stats);
         last["timings"] = timings(&stats);
         write!(stream, "data: {last}\n\ndata: [DONE]\n\n")?;
