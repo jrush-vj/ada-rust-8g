@@ -528,6 +528,22 @@ What would make it pay: Qwen's update mainly raised the acceptance of a 2nd and 
 gives about 3 tokens per step; that needs the 4-token expert union, DeltaNet states saved after each token, and a check
 of 4 tokens near 2 single ones.
 
+### Chained drafts (later the same night)
+
+Up to 3 chained drafts (each from the draft layer's own output residual), checked with the token in one pass of up to
+4 tokens: 1.92 / 2.74 / 3.33 tokens a step with 1 / 2 / 3 drafts (code prompt), as unsloth reports for the updated
+weights. The DeltaNet states are saved after every token of a check and the position-indexed rings (DeltaNet
+convolution 8 slots, per-layer embeddings 16, QSA raw keys 8) are twice what is needed, so a check can go back any
+number of positions. The 4 tokens' experts run as a union (`gu4_*`, `down4_*`), and the number of drafts follows how
+often recent drafts were kept. Served as a second model, `qwen4-ada-mtp`.
+
+It is still slower: 36 to 45 tok/s against 50 to 53 for plain decoding with the layer loaded (53 to 57 without). A
+4-token check looks up about 3,800 expert matrices and 15 to 29% are not on the GPU: 585 to 1,112 copies over PCIe
+(30 to 45 ms) per step. The tokens of a check mostly choose different experts, rejected drafts' experts are copied for
+nothing, and the layer, its states and buffers take about 0.7 GB of the expert cache. Dropping trailing drafts whose
+experts would miss (`ADA_MTP_MISS`) was slower still (26 to 42 tok/s). On this GPU, where about a quarter of the
+experts fit, MTP trades memory bandwidth for PCIe traffic; it would pay with a cache that holds most experts.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing
