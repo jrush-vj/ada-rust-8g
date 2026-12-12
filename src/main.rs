@@ -7,6 +7,7 @@ mod dense;
 mod engine;
 mod expert;
 mod gguf;
+mod head_check;
 mod loader;
 mod moe;
 mod pack;
