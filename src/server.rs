@@ -177,7 +177,7 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         let mut append = |t: &str| { text.push_str(t); true };
         let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| stops.push(t, &mut append))?;
         text.push_str(&stops.pending);
-        let finish = if stops.matched || stats.generated < o.max_tokens { "stop" } else { "length" };
+        let finish = if stops.matched || stats.eos { "stop" } else { "length" };
         return reply(stream, "200 OK", &json!({
             "object": "chat.completion", "model": "qwen4-ada",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
@@ -197,7 +197,7 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         write!(stream, "data: {}\n\n", chunk(json!({"content": stops.pending}), Value::Null))?;
     }
     if !gone {
-        let mut last = chunk(json!({}), json!(if stops.matched || stats.generated < o.max_tokens { "stop" } else { "length" }));
+        let mut last = chunk(json!({}), json!(if stops.matched || stats.eos { "stop" } else { "length" }));
         last["usage"] = usage(&stats);
         last["timings"] = timings(&stats);
         write!(stream, "data: {last}\n\ndata: [DONE]\n\n")?;

@@ -69,6 +69,7 @@ impl Sampler {
 pub struct Stats {
     pub prompt: usize,
     pub generated: usize,
+    pub eos: bool,
     pub prompt_seconds: f64,
     pub seconds: f64,
 }
@@ -223,6 +224,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     };
     let initial = counters(engine);
     let greedy = o.temperature <= 0.0 && std::env::var("ADA_GPU_GREEDY").as_deref() == Ok("1");
+    // Even if a check accepts every remaining draft, the following target
+    // prediction must never consume a token beyond the context limit.
+    let max_tokens = o.max_tokens.min(engine.context.saturating_sub(prompt.len()));
     let use_mtp = engine.mtp.is_some() && o.mtp;
     if use_mtp {
         // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
@@ -245,22 +249,23 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut drafted = 0usize;
         let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
-        'gen: while stats.generated < o.max_tokens {
+        'gen: while stats.generated < max_tokens {
             stats.generated += 1;
             if next == engine.eos() {
+                stats.eos = true;
                 // This EOS is fed without the draft layer or final expert.
                 if let Some(m) = &mut engine.mtp { m.valid = false; }
                 engine.step(next, None)?;
                 break;
             }
-            if !say(next, &mut pending) || stats.generated >= o.max_tokens || engine.tokens.len() + 1 >= engine.context {
+            if !say(next, &mut pending) || stats.generated >= max_tokens || engine.tokens.len() + 1 >= engine.context {
                 break;
             }
             let want = fixed.unwrap_or(if rate > 0.85 { 3 } else if rate > 0.7 { 2 } else { 1 });
             let t0 = Instant::now();
             let before = engine.cache.misses;
             let pos = engine.tokens.len();
-            let room = (o.max_tokens - stats.generated).min(engine.context - pos - 1);
+            let room = (max_tokens - stats.generated).min(engine.context - pos - 1);
             let candidates = if lookup { index.predict(&engine.tokens, next, room, engine.eos()) } else { vec![] };
             let arm = if cost { controller.choose(!candidates.is_empty()) }
                 else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
@@ -338,7 +343,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             times[2] += t2.elapsed().as_secs_f64();
             for &d in &drafts[..a] {
                 stats.generated += 1;
-                if !say(d, &mut pending) || stats.generated >= o.max_tokens {
+                if !say(d, &mut pending) || stats.generated >= max_tokens {
                     break 'gen;
                 }
             }
@@ -363,15 +368,16 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
     }
     let mut selected = None;
-    while !use_mtp && stats.generated < o.max_tokens {
+    while !use_mtp && stats.generated < max_tokens {
         let t = selected.take().unwrap_or_else(|| sampler.pick(&logits, o));
         stats.generated += 1;
         if t == engine.eos() {
+            stats.eos = true;
             engine.step(t, None)?;
             break;
         }
         if !say(t, &mut pending) { break; }
-        if stats.generated < o.max_tokens && engine.tokens.len() + 1 < engine.context {
+        if stats.generated < max_tokens && engine.tokens.len() + 1 < engine.context {
             if greedy {
                 selected = Some(engine.greedy_step(t)?);
             } else {
