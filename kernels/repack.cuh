@@ -12,6 +12,7 @@ static __device__ void repack(const uint8_t * __restrict__ src, const uint64_t *
     const int miss = blk / 4096, n = blk % 4096;
     const uint8_t * b = src + (size_t) miss * src_stride + (size_t) n * SIZE;
     uint32_t * words = (uint32_t *) slots[miss];
+    if (!words) return;   // no slot for this one (routing on the GPU leaves gaps)
     const int il = lane % 4, ib = lane / 4;
     uint32_t w = 0;
     if (KIND == 16) {

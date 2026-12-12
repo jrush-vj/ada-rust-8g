@@ -114,3 +114,147 @@ extern "C" __global__ void probe_fma(float * sink, int iterations) {
     }
     if (a + b + c + d == 1.2345f) sink[0] = 1.0f;
 }
+
+// ------------------------------------------------------------------------------------------------ routing on the GPU
+//
+// The CPU no longer stops at every layer to choose experts. route_gpu picks them and fills a table per matrix (gate, up,
+// down) of 8 entries each: packed words, packed scales (both 0 if the expert is not cached) and the address of its
+// original blocks in page-locked host memory, which the GPU reads over PCIe when it is not cached.
+
+#define PACKED_WORDS_BYTES (4096 * 128)
+
+// xt: 3 matrices x [words 8 | scales 8 | raw 8]; raw_info: 120 bases then 120 sizes (per expert) per (layer, matrix).
+// An uncached expert takes one of the layer's 8 spare slots (set aside by the CPU before the token): the table points at
+// it from now on, `targets` tells the repacker where to put it, and `took` tells the CPU afterwards. With no spare left,
+// it is computed from its staged original blocks.
+extern "C" __global__ void route_gpu(const float * __restrict__ logits, int layer, uint64_t * __restrict__ table,
+                                     const uint64_t * __restrict__ raw_info, uint64_t * __restrict__ xt, float * __restrict__ scores,
+                                     int * __restrict__ ids_log, const uint64_t * __restrict__ spares, uint64_t * __restrict__ targets,
+                                     int * __restrict__ took, int * __restrict__ missing) {
+    __shared__ float l[256];
+    __shared__ int sel[8];
+    __shared__ float val[8];
+    __shared__ int next_spare;
+    const int t = threadIdx.x;
+    const float v = logits[t];
+    l[t] = v;
+    if (t == 0) next_spare = 0;
+    __syncthreads();
+    // rank by (score descending, index ascending)
+    int rank = 0;
+    for (int j = 0; j < 256; ++j) rank += (l[j] > v) || (l[j] == v && j < t);
+    if (rank < 8) {
+        sel[rank] = t;
+        val[rank] = v;
+    }
+    __syncthreads();
+    if (t < 8) {
+        const float top = val[0];
+        float sum = 0.0f;
+        for (int k = 0; k < 8; ++k) sum += expf(val[k] - top);
+        scores[t] = expf(val[t] - top) / sum;
+        ids_log[layer * 8 + t] = sel[t];
+    }
+    if (t < 24) {
+        const int m = t / 8, k = t % 8, e = sel[k], lm = layer * 3 + m;
+        uint64_t p = table[(size_t) lm * 256 + e];
+        uint64_t target = 0;
+        if (!p) {
+            const int j = atomicAdd(&next_spare, 1);
+            if (j < 8 && spares[layer * 8 + j]) {
+                p = target = spares[layer * 8 + j];
+                table[(size_t) lm * 256 + e] = p;
+                took[layer * 8 + j] = m * 256 + e;
+            }
+        }
+        missing[t] = p == 0 || target != 0;
+        targets[t] = target;
+        xt[m * 24 + k] = p;
+        xt[m * 24 + 8 + k] = p ? p + PACKED_WORDS_BYTES : 0;
+        xt[m * 24 + 16 + k] = raw_info[lm] + (uint64_t) e * raw_info[120 + lm];
+    }
+    __syncthreads();
+    if (t == 0) took[320 + layer] = min(next_spare, 8);
+}
+
+// h[e * 512 + r] = silu(gate_e[r] . x) * (up_e[r] . x), each expert from its packed slot or else its original blocks.
+template <class Dec, void (*RAW)(const void *, const int64_t, float *, const int)>
+static __device__ void gateup_mixed(const uint64_t * xt, int blk, const float * __restrict__ x, float * __restrict__ h) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float xs[2048];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) ((float4 *) xs)[i] = ((const float4 *) x)[i];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < EXPERTS * 512; row += stride) {
+        const int e = row / 512, r = row % 512;
+        float g, u;
+        if (xt[e]) {
+            g = packed_row<Dec>((const uint32_t *) xt[e] + (size_t) r * 8 * 32, (const float *) xt[8 + e] + (size_t) r * 8, xs, grid, 8, lane);
+        } else {
+            g = row_dot<RAW>((const uint8_t *) xt[16 + e] + (size_t) r * 8 * blk, xs, 2048, lane);
+        }
+        if (xt[24 + e]) {
+            u = packed_row<Dec>((const uint32_t *) xt[24 + e] + (size_t) r * 8 * 32, (const float *) xt[32 + e] + (size_t) r * 8, xs, grid, 8, lane);
+        } else {
+            u = row_dot<RAW>((const uint8_t *) xt[40 + e] + (size_t) r * 8 * blk, xs, 2048, lane);
+        }
+        g = warp_sum(g);
+        u = warp_sum(u);
+        if (lane == 0) h[row] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// out[r] = sum_e score[e] * down_e[r] . h[e]; xt points at the down matrix's 24 entries.
+template <class Dec, void (*RAW)(const void *, const int64_t, float *, const int)>
+static __device__ void down_mixed(const uint64_t * xt, int blk, const float * __restrict__ h, const float * __restrict__ score,
+                                  float * __restrict__ out) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float hs[EXPERTS * 512];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    for (int i = threadIdx.x; i < EXPERTS * 128; i += blockDim.x) ((float4 *) hs)[i] = ((const float4 *) h)[i];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < 2048; r += stride) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < EXPERTS; ++e) {
+            const float d = xt[e] ? packed_row<Dec>((const uint32_t *) xt[e] + (size_t) r * 2 * 32, (const float *) xt[8 + e] + (size_t) r * 2, hs + e * 512, grid, 2, lane)
+                                  : row_dot<RAW>((const uint8_t *) xt[16 + e] + (size_t) r * 2 * blk, hs + e * 512, 512, lane);
+            acc += score[e] * d;
+        }
+        const float v = warp_sum(acc);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+#define MIXED(name, Dec)                                                                                           \
+    extern "C" __global__ void gu_mix_##name(const uint64_t * xt, int blk, const float * x, float * h) {        \
+        gateup_mixed<Dec, dequantize_##name<float>>(xt, blk, x, h);                                                \
+    }                                                                                                              \
+    extern "C" __global__ void down_mix_##name(const uint64_t * xt, int blk, const float * h, const float * s, float * out) { \
+        down_mixed<Dec, dequantize_##name<float>>(xt, blk, h, s, out);                                             \
+    }
+
+MIXED(iq3_s, Iq3<false>)
+MIXED(iq3_xxs, Iq3<true>)
+MIXED(iq2_xxs, Iq2<0>)
+MIXED(iq2_xs, Iq2<1>)
+MIXED(iq2_s, Iq2<2>)
+MIXED(iq1_m, Iq1m)
+
+// Copies the original blocks of every expert route_gpu found uncached from host memory into staging in VRAM, with
+// wide contiguous reads (PCIe moves those efficiently), and points the table at the copy. Block b copies chunk b % chunks
+// of entry b / chunks (24 entries: 3 matrices x 8); entries not missing return at once.
+extern "C" __global__ void fetch_missing(uint64_t * xt, const uint64_t * __restrict__ raw_info, int layer, const int * __restrict__ ids,
+                                         uint8_t * staging, int stage_bytes, int chunks, const int * __restrict__ missing) {
+    const int entry = blockIdx.x / chunks, chunk = blockIdx.x % chunks, m = entry / 8, k = entry % 8;
+    if (!missing[entry]) return;
+    const uint64_t bytes = raw_info[120 + layer * 3 + m];
+    const int4 * src = (const int4 *) (raw_info[layer * 3 + m] + (uint64_t) ids[layer * 8 + k] * bytes);
+    int4 * dst = (int4 *) (staging + (size_t) entry * stage_bytes);
+    const uint64_t per = (bytes / 16 + chunks - 1) / chunks;
+    const uint64_t from = chunk * per, to = min(bytes / 16, from + per);
+    for (uint64_t i = from + threadIdx.x; i < to; i += blockDim.x) dst[i] = src[i];
+    if (chunk == 0 && threadIdx.x == 0) xt[m * 24 + 16 + k] = (uint64_t) dst;
+}

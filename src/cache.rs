@@ -58,6 +58,16 @@ pub struct Cache {
     pub misses: u64,
     /// Slots at the end of the pool lent out as other buffers.
     lent: usize,
+    /// For routing on the GPU: the packed-slot address of every (layer, matrix, expert), 0 when not cached, mirrored
+    /// on the device; and, per (layer, matrix), the device address of its original blocks in the page-locked copy and
+    /// the bytes per expert.
+    table: Vec<u64>,
+    table_mem: Mem,
+    dirty: bool,
+    raw_info: Option<Mem>,
+    /// 8 empty slots per layer set aside for the GPU to fill during a token (0 = none), mirrored on the device.
+    spares: Vec<u64>,
+    spares_mem: Mem,
 }
 
 impl Cache {
@@ -87,20 +97,25 @@ impl Cache {
             hits: 0,
             misses: 0,
             lent: 0,
+            table: vec![0; 40 * 3 * 256],
+            table_mem: Mem::new(40 * 3 * 256 * 8)?,
+            dirty: true,
+            raw_info: None,
+            spares: vec![0; 40 * 8],
+            spares_mem: Mem::new(40 * 8 * 8)?,
         })
     }
 
     /// Lends the last slots of the pool, emptied, as `bytes` of plain memory until `give_back`.
     pub fn lend(&mut self, bytes: usize) -> Res<u64> {
         self.give_back();
+        self.release_spares();
         let k = bytes.div_ceil(SLOT);
         if k * 2 > self.slots {
             return Err("the expert cache is too small to lend the prompt buffers".into());
         }
         for s in self.slots - k..self.slots {
-            if let Some(old) = self.owner[s].take() {
-                self.held.remove(&old);
-            }
+            self.detach(s);
             // Never chosen while lent: only slots used before the current lookup group are.
             self.used[s] = u64::MAX;
         }
@@ -147,10 +162,7 @@ impl Cache {
         for (slot, &id) in order.iter().enumerate() {
             let (layer, m, e) = (id / 768, (id / 256) % 3, id % 256);
             let t = tensor(layer, m);
-            let key = (layer as u32, m as u32, e as u32);
-            self.held.insert(key, slot);
-            self.owner[slot] = Some(key);
-            self.owner_id[slot] = id as u32;
+            self.attach((layer as u32, m as u32, e as u32), slot);
             let (p, n) = self.raw(model, t, layer, m, e);
             misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
         }
@@ -158,6 +170,121 @@ impl Cache {
         self.transfer(gpu, false, misses)?;
         gpu.sync()?;
         Ok(n)
+    }
+
+    /// Puts `key` into `slot` (which must be free), keeping the device table in step.
+    fn attach(&mut self, key: (u32, u32, u32), slot: usize) {
+        let id = ((key.0 * 3 + key.1) * 256 + key.2) as usize;
+        self.held.insert(key, slot);
+        self.owner[slot] = Some(key);
+        self.owner_id[slot] = id as u32;
+        self.table[id] = self.mem.ptr + (slot * SLOT) as u64;
+        self.dirty = true;
+    }
+
+    /// Empties `slot`.
+    fn detach(&mut self, slot: usize) {
+        if let Some(old) = self.owner[slot].take() {
+            self.held.remove(&old);
+            self.table[((old.0 * 3 + old.1) * 256 + old.2) as usize] = 0;
+            self.dirty = true;
+        }
+    }
+
+    /// (device table of packed slots, device table of original blocks), once every expert is in page-locked RAM.
+    pub fn routing_tables(&self) -> Option<(u64, u64)> {
+        self.raw_info.as_ref().map(|r| (self.table_mem.ptr, r.ptr))
+    }
+
+    /// Sends the slot table to the device if it changed (queued on the main stream, ahead of later work).
+    pub fn upload_table(&mut self, gpu: &Gpu) -> Res<()> {
+        if self.dirty {
+            let table = std::mem::take(&mut self.table);
+            let r = self.main.ring.send(gpu, self.table_mem.ptr, &table);
+            self.table = table;
+            r?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Before a token routed on the GPU: every layer gets 8 empty spare slots, and the device gets the tables.
+    pub fn prepare_token(&mut self, gpu: &Gpu) -> Res<()> {
+        self.clock += 1;
+        for i in 0..self.spares.len() {
+            if self.spares[i] != 0 {
+                continue;
+            }
+            let Some(slot) = self.victim() else { break };
+            self.detach(slot);
+            // reserved: never picked again until filled
+            self.used[slot] = u64::MAX;
+            self.spares[i] = self.mem.ptr + (slot * SLOT) as u64;
+        }
+        let spares = std::mem::take(&mut self.spares);
+        let r = self.main.ring.send(gpu, self.spares_mem.ptr, &spares);
+        self.spares = spares;
+        r?;
+        self.upload_table(gpu)
+    }
+
+    pub fn repacker(&self, kind: Kind) -> Res<&Kernel> {
+        self.repack.get(&kind).ok_or_else(|| format!("no repacker for {kind:?}").into())
+    }
+
+    pub fn spares_ptr(&self) -> u64 {
+        self.spares_mem.ptr
+    }
+
+    /// Drops the spare slots (before slots are lent out).
+    pub fn release_spares(&mut self) {
+        for i in 0..self.spares.len() {
+            if self.spares[i] != 0 {
+                let slot = ((self.spares[i] - self.mem.ptr) as usize) / SLOT;
+                self.used[slot] = 0;
+                self.spares[i] = 0;
+            }
+        }
+    }
+
+    /// After a token routed on the GPU: `ids` holds each layer's 8 experts, `took` the spare slots the GPU filled (per
+    /// layer 8 keys as m * 256 + e, then at 320 the count per layer). Only bookkeeping: the GPU already moved the data.
+    pub fn record_token(&mut self, ids: &[i32], took: &[i32]) {
+        self.clock += 1;
+        for (il, layer) in ids.chunks_exact(8).enumerate() {
+            let filled = took[320 + il].clamp(0, 8) as usize;
+            for j in 0..filled {
+                let code = took[il * 8 + j] as u32;
+                let key = (il as u32, code / 256, code % 256);
+                let slot = ((self.spares[il * 8 + j] - self.mem.ptr) as usize) / SLOT;
+                self.spares[il * 8 + j] = 0;
+                // the device table already points here
+                let id = (il * 3) as usize * 256 + code as usize;
+                self.held.insert(key, slot);
+                self.owner[slot] = Some(key);
+                self.owner_id[slot] = id as u32;
+                self.table[id] = self.mem.ptr + (slot * SLOT) as u64;
+                self.misses += 1;
+            }
+            // a spare taken leaves the later spares of the layer in place: move them to the front
+            let rest: Vec<u64> = self.spares[il * 8..il * 8 + 8].iter().copied().filter(|&p| p != 0).collect();
+            for j in 0..8 {
+                self.spares[il * 8 + j] = rest.get(j).copied().unwrap_or(0);
+            }
+            for m in 0..3 {
+                for &e in layer {
+                    let e = e as usize;
+                    self.often[(il * 3 + m) * 256 + e] += 1;
+                    if let Some(&slot) = self.held.get(&(il as u32, m as u32, e as u32)) {
+                        self.used[slot] = self.clock;
+                        self.hits += 1;
+                    }
+                }
+            }
+        }
+        // hits above also counted the experts filled this token: take them back out
+        let filled: u64 = (0..40).map(|il| took[320 + il].clamp(0, 8) as u64).sum();
+        self.hits -= filled;
     }
 
     pub fn slots(&self) -> usize {
@@ -231,6 +358,16 @@ impl Cache {
                 unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (base + starts[i] + k * (16 << 20)) as *mut u8, c.len()) };
             }
         });
+        // per (layer, matrix): device address of the original blocks, then bytes per expert
+        let dev = host.device_ptr()?;
+        let mut info = vec![0u64; 240];
+        for (i, t) in tensors.iter().enumerate() {
+            info[i] = dev + starts[i] as u64;
+            info[120 + i] = (t.bytes / t.shape[2]) as u64;
+        }
+        let m = Mem::new(240 * 8)?;
+        m.write(0, &info)?;
+        self.raw_info = Some(m);
         self.source = Some((host, starts));
         Ok(total)
     }
@@ -255,12 +392,8 @@ impl Cache {
                     continue;
                 }
                 let Some(slot) = self.victim() else { return Ok(()) };
-                if let Some(old) = self.owner[slot].take() {
-                    self.held.remove(&old);
-                }
-                self.held.insert(key, slot);
-                self.owner[slot] = Some(key);
-                self.owner_id[slot] = ((layer * 3 + m) * 256 + e) as u32;
+                self.detach(slot);
+                self.attach(key, slot);
                 // Recent enough to survive until the layer it was fetched for.
                 self.used[slot] = self.clock;
                 let (p, n) = self.raw(model, t, layer, m, e);
@@ -292,12 +425,8 @@ impl Cache {
                 self.misses += 1;
                 // Not one handed out since `begin`; among a random sample the stalest, with credit for being popular.
                 let slot = self.victim().ok_or("the expert cache is too small for one block")?;
-                if let Some(old) = self.owner[slot].take() {
-                    self.held.remove(&old);
-                }
-                self.held.insert(key, slot);
-                self.owner[slot] = Some(key);
-                self.owner_id[slot] = id as u32;
+                self.detach(slot);
+                self.attach(key, slot);
                 self.used[slot] = self.clock;
                 out[m][i] = self.mem.ptr + (slot * SLOT) as u64;
                 let (p, n) = self.raw(model, t, layer, m, e);

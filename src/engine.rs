@@ -56,6 +56,9 @@ pub(crate) struct Layer {
     pub expert_run: [Kernel; 3],
     /// Gate and up together, when they have the same type.
     pub expert_gateup: Option<Kernel>,
+    /// For routing on the GPU: gate+up and down kernels that read uncached experts from host memory, and the bytes of
+    /// one 256-weight block of each (gate/up, down).
+    pub expert_mixed: Option<(Kernel, Kernel, usize, usize)>,
     pub expert_grouped: [Kernel; 3],
 }
 
@@ -80,6 +83,15 @@ struct Scratch {
     experts_u: Mem,
     scores: Mem,
     tables: Mem,
+    /// Routing on the GPU: the expert table it fills per layer, and the experts each layer chose this token.
+    xt: Mem,
+    ids: Mem,
+    /// Room for the original blocks of up to 24 uncached experts (3 matrices x 8) of one layer.
+    staging: Mem,
+    /// Per layer: slots the GPU filled (keys, then counts at 320), and per entry its repack target and whether it missed.
+    took: Mem,
+    targets: Mem,
+    missing: Mem,
     attn: Mem,
     logits: Mem,
 }
@@ -109,6 +121,8 @@ pub struct Engine<'g> {
     pub guess_right12: usize,
     /// The experts the last expert half used.
     pub chosen: [usize; 8],
+    /// Experts chosen on the GPU, with no per-layer stop (off for `verify-model`, which compares choices).
+    pub gpu_route: bool,
     /// Tokens already in the state.
     pub tokens: Vec<u32>,
     eos: u32,
@@ -211,7 +225,12 @@ fn suffix(kind: Kind) -> Res<&'static str> {
     })
 }
 
-const KERNELS: [&str; 41] = [
+/// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
+const STAGE_BYTES: usize = 4096 * 110;
+
+const KERNELS: [&str; 43] = [
+    "fetch_missing",
+    "route_gpu",
     "shared_in",
     "mix_down", "mix_up",
     "attn_scores_old", "attn_apply_old",
@@ -289,6 +308,16 @@ impl<'g> Engine<'g> {
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
                 shared_up: matrix(&n("ffn_up_shexp.weight"))?,
                 shared_down: matrix(&n("ffn_down_shexp.weight"))?,
+                expert_mixed: if experts[0].kind == experts[1].kind {
+                    Some((
+                        gpu.kernel(&format!("gu_mix_{}", suffix(experts[0].kind)?))?,
+                        gpu.kernel(&format!("down_mix_{}", suffix(experts[2].kind)?))?,
+                        experts[0].kind.block().1,
+                        experts[2].kind.block().1,
+                    ))
+                } else {
+                    None
+                },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_grouped: [
                     gpu.kernel(&format!("grp_{}", suffix(experts[0].kind)?))?,
@@ -322,6 +351,12 @@ impl<'g> Engine<'g> {
             experts_u: f(8 * 512)?,
             scores: f(8)?,
             tables: Mem::new(6 * 64)?,
+            xt: Mem::new(72 * 8)?,
+            ids: Mem::new(LAYERS * 8 * 4)?,
+            staging: Mem::new(24 * STAGE_BYTES)?,
+            took: Mem::new((320 + 40) * 4)?,
+            targets: Mem::new(24 * 8)?,
+            missing: Mem::new(24 * 4)?,
             attn: f(16 * context)?,
             logits: f(vocab)?,
         };
@@ -368,7 +403,8 @@ impl<'g> Engine<'g> {
             let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m])?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
+        let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash })
     }
 
     pub fn eos(&self) -> u32 {
@@ -443,6 +479,10 @@ impl<'g> Engine<'g> {
 
     /// Starts a token: the residual becomes four copies of its embedding.
     pub fn embed(&mut self, token: u32) -> Res<()> {
+        if self.gpu_route {
+            self.cache.prepare_token(self.gpu)?;
+            self.s.took.clear()?;
+        }
         let t = self.model.tensor("token_embd.weight")?;
         let (_, bytes) = t.kind.block();
         let row = D / t.kind.block().0 * bytes;
@@ -536,6 +576,9 @@ impl<'g> Engine<'g> {
 
     /// The mixture of experts: mixed -> block. Waits for the router, because the CPU chooses the experts.
     fn experts(&mut self, il: usize) -> Res<()> {
+        if self.gpu_route {
+            return self.experts_on_gpu(il);
+        }
         let l = &self.layers[il];
         let s = &self.s;
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
@@ -636,6 +679,59 @@ impl<'g> Engine<'g> {
         self.s.block.read(out)
     }
 
+    /// The mixture of experts with no stop for the CPU: router, shared expert, choice and lookup on the GPU, and the
+    /// experts from their slots or, when not cached, from host memory.
+    fn experts_on_gpu(&mut self, il: usize) -> Res<()> {
+        let (l, s) = (&self.layers[il], &self.s);
+        let (table, raw) = self.cache.routing_tables().ok_or("routing tables missing")?;
+        let (gu, down, blk, blk_down) = l.expert_mixed.as_ref().ok_or("no mixed expert kernels")?;
+        l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
+        self.shared_expert(il)?;
+        self.run(
+            "route_gpu",
+            1,
+            256,
+            &[
+                Arg::Ptr(s.logits8.ptr),
+                Arg::I32(il as i32),
+                Arg::Ptr(table),
+                Arg::Ptr(raw),
+                Arg::Ptr(s.xt.ptr),
+                Arg::Ptr(s.scores.ptr),
+                Arg::Ptr(s.ids.ptr),
+                Arg::Ptr(self.cache.spares_ptr()),
+                Arg::Ptr(s.targets.ptr),
+                Arg::Ptr(s.took.ptr),
+                Arg::Ptr(s.missing.ptr),
+            ],
+        )?;
+        const CHUNKS: usize = 32;
+        self.run("fetch_missing", 24 * CHUNKS, 256, &[Arg::Ptr(s.xt.ptr), Arg::Ptr(raw), Arg::I32(il as i32), Arg::Ptr(s.ids.ptr), Arg::Ptr(s.staging.ptr), Arg::I32(STAGE_BYTES as i32), Arg::I32(CHUNKS as i32), Arg::Ptr(s.missing.ptr)])?;
+        // misses that got a spare slot: repacked into it now, so this token and the next ones use the fast layout
+        for (kind, first, count) in [(l.experts[0].kind, 0usize, 16usize), (l.experts[2].kind, 16, 8)] {
+            self.cache.repacker(kind)?.launch(
+                (count * 4096 / 8) as u32,
+                256,
+                &[Arg::Ptr(s.staging.ptr + (first * STAGE_BYTES) as u64), Arg::Ptr(s.targets.ptr + (first * 8) as u64), Arg::I32(STAGE_BYTES as i32), Arg::I32(count as i32)],
+            )?;
+        }
+        gu.launch(expert_blocks().0, 256, &[Arg::Ptr(s.xt.ptr), Arg::I32(*blk as i32), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
+        down.launch(expert_blocks().1, 256, &[Arg::Ptr(s.xt.ptr + 48 * 8), Arg::I32(*blk_down as i32), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr)])?;
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)])
+    }
+
+    /// After a token routed on the GPU (the GPU has finished it): the cache learns what was used and loads what was missing.
+    fn after_token(&mut self) -> Res<()> {
+        if !self.gpu_route {
+            return Ok(());
+        }
+        let (mut ids, mut took) = ([0i32; LAYERS * 8], [0i32; 360]);
+        self.s.ids.read(&mut ids)?;
+        self.s.took.read(&mut took)?;
+        self.cache.record_token(&ids, &took);
+        Ok(())
+    }
+
     /// The shared expert into `c`, its gate weight's logit into `d`.
     fn shared_expert(&self, il: usize) -> Res<()> {
         let (l, s) = (&self.layers[il], &self.s);
@@ -689,8 +785,9 @@ impl<'g> Engine<'g> {
             self.layer(il, il + 1 < LAYERS || out.is_some())?;
         }
         match out {
-            Some(out) => self.logits(out),
-            None => self.gpu.sync(),
+            Some(out) => self.logits(out)?,
+            None => self.gpu.sync()?,
         }
+        self.after_token()
     }
 }

@@ -176,6 +176,23 @@ Even a dedicated multi-token path built from today's kernels would cost about 1.
 acceptance (about 55% of drafts), one draft plus a 2-token check would then cost the same per token as plain
 decoding, so MTP gains nothing until a 2-token pass costs about 1.1 to 1.2 single tokens.
 
+## Experts chosen on the GPU (2026-12-13), built and kept switchable
+
+`ADA_GPU_ROUTE=1` removes the CPU from every layer: a kernel picks the 8 experts and looks them up in a device table of
+cached slots. Before each token the CPU sets aside 8 empty slots per layer; an uncached expert is copied from the
+page-locked RAM copy into VRAM by GPU threads, repacked into a spare slot, and used from there, so it stays cached.
+After the token the CPU only does the bookkeeping. The generated text is identical to the CPU-routed path.
+
+It is not faster: 46.4 against 49.3 tok/s (story), 42.4 against 45.2 (code). The per-layer stop is gone (time outside
+kernels falls from about 8 to 4 ms per token under the kernel timer), but uncached experts are then read by the GPU's
+compute units over PCIe (about 5 ms per token on the code prompt, at 11 to 12 GB/s), while the CPU path hands the
+same bytes to the copy engine. Either way misses are bound by PCIe: about 144 expert matrices (58 MB) per token at
+an 85% hit rate.
+
+So capacity matters: with 10% more slots the hit rate rises about 2 points and speed about 2.7%. Packing the 2-bit
+expert types into 3 bytes per word would add about 11% capacity (IQ3_S, 55% of the expert tensors, already uses all
+32 bits), so about 3%.
+
 ## A GPU crash worth knowing about
 
 On 2026-12-11 the GPU dropped off the PCIe bus (Xid 79) during a 3,000-token prompt, with `nvidia-powerd` allowing

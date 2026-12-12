@@ -37,6 +37,7 @@ extern "C" {
     fn cuEventDestroy_v2(event: Handle) -> c_int;
     fn cuEventSynchronize(event: Handle) -> c_int;
     fn cuFuncSetAttribute(f: Handle, attribute: c_int, value: c_int) -> c_int;
+    fn cuMemHostGetDevicePointer_v2(dptr: *mut Ptr, p: *mut c_void, flags: c_uint) -> c_int;
     fn cuGetErrorString(code: c_int, s: *mut *const c_char) -> c_int;
 }
 
@@ -317,6 +318,14 @@ impl Pinned {
         check(unsafe { cuMemAllocHost_v2(&mut ptr, len) }, "cuMemAllocHost")?;
         Ok(Pinned { ptr, len })
     }
+    /// The address the GPU uses to read this memory directly (over PCIe).
+    pub fn device_ptr(&self) -> Res<Ptr> {
+        let mut p = 0;
+        // SAFETY: memory from cuMemAllocHost, which is mapped for the device.
+        check(unsafe { cuMemHostGetDevicePointer_v2(&mut p, self.ptr, 0) }, "cuMemHostGetDevicePointer")?;
+        Ok(p)
+    }
+
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr.cast()
     }

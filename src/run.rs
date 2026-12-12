@@ -334,6 +334,8 @@ pub fn verify(path: &str, dir: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let mut engine = Engine::load(&gpu, &model, CONTEXT, cache_bytes())?;
+    // the comparison filters on the experts each token chose, which only the CPU-routed path reports
+    engine.gpu_route = false;
     let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|f| f.to_bits()).collect();
     let n = tokens.len();
     let want: Vec<Vec<f32>> = (0..40).map(|il| floats(&format!("{dir}/{il}-l_last.bin"))).collect::<Res<_>>()?;
