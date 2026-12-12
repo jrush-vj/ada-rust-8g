@@ -79,6 +79,8 @@ struct Scratch {
     a: Mem,
     /// The routed experts that were not cached, when they run apart from the others.
     a2: Mem,
+    /// The routed experts computed on the CPU.
+    a3: Mem,
     b: Mem,
     c: Mem,
     d: Mem,
@@ -113,6 +115,9 @@ pub struct Engine<'g> {
     s: Scratch,
     ring: Ring,
     pinned: Pinned,
+    /// The experts' input, for experts computed on the CPU; and the threads that compute them.
+    pinned_x: Pinned,
+    cpu_pool: Option<rayon::ThreadPool>,
     copier: crate::cuda::Stream,
     routed: crate::cuda::Event,
     landed: crate::cuda::Event,
@@ -179,6 +184,11 @@ fn guess_size() -> usize {
 fn split_misses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("ADA_NO_SPLIT").is_none())
+}
+
+/// Threads for experts computed on the CPU (ADA_CPU_EXPERTS=n; 0 = off). Off by default until measured.
+fn cpu_threads() -> Option<usize> {
+    std::env::var("ADA_CPU_EXPERTS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0)
 }
 
 /// Blocks for the experts' input and down products (ADA_EXPERT_BLOCKS=in,down).
@@ -369,6 +379,7 @@ impl<'g> Engine<'g> {
             block: f(D)?,
             a: f(D)?,
             a2: f(D)?,
+            a3: f(D)?,
             b: f(D)?,
             c: f(D)?,
             d: f(64)?,
@@ -435,7 +446,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None) })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 16)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None) })
     }
 
     pub fn eos(&self) -> u32 {
@@ -658,6 +669,9 @@ impl<'g> Engine<'g> {
         self.routed.record(&crate::cuda::Stream::main())?;
         self.routed.wait_in(&self.copier)?;
         s.logits8.read_async(&mut self.pinned, 512 * 4, &self.copier)?;
+        if self.cpu_pool.is_some() {
+            s.mixed.read_async(&mut self.pinned_x, D * 4, &self.copier)?;
+        }
         self.landed.record(&self.copier)?;
         self.shared_expert(il)?;
         let waited = std::time::Instant::now();
@@ -686,24 +700,37 @@ impl<'g> Engine<'g> {
         self.cache.begin();
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
         // Uncached experts come in beside the main stream, which meanwhile works on the cached ones; then on those.
+        // With two or more experts uncached, the CPU takes the one with the smallest weight while PCIe brings the others.
+        let mut on_cpu = 0u8;
+        if split_misses() && self.cpu_pool.is_some() {
+            let missing: Vec<usize> = (0..8).filter(|&i| !self.cache.is_cached(il, ids[i])).collect();
+            if missing.len() >= 2 {
+                let pick = *missing.iter().min_by(|&&a, &&b| scores[a].total_cmp(&scores[b])).expect("not empty");
+                on_cpu = 1 << pick;
+            }
+        }
         let (slots, missed) = if split_misses() {
-            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids)?
+            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids, on_cpu)?
         } else {
             (self.cache.get_layer(self.gpu, self.model, il, tensors, &ids)?, 0)
         };
         self.mark("expert fetch")?;
-        let all = missed == 0 || missed == 0xff;
-        if missed == 0xff {
-            self.cache.wait_misses()?;
+        let hits = !missed & !on_cpu;
+        // One launch per group, the cached experts first; the uncached ones once their transfers have landed.
+        let mut groups: Vec<(u8, bool)> = Vec::new();
+        if hits != 0 {
+            groups.push((hits, false));
         }
-        // One launch per group: entries outside the group repeat one of its own with no weight (read again from L2).
-        let mut groups: Vec<(u8, usize)> = if all { vec![(0xff, 0)] } else { vec![(!missed, 0), (missed, 1)] };
-        // timing experiment only (wrong output): the uncached experts left out
-        if std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_some() && !all {
-            groups.truncate(1);
+        if missed != 0 && std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_none() {
+            groups.push((missed, true));
         }
-        for (n, &(group, part)) in groups.iter().enumerate() {
-            if n == 1 {
+        let mut cpu_done = on_cpu == 0;
+        for (part, &(group, late)) in groups.iter().enumerate() {
+            if late {
+                if !cpu_done {
+                    self.cpu_expert(il, &ids, &scores, on_cpu)?;
+                    cpu_done = true;
+                }
                 self.cache.wait_misses()?;
             }
             // the group's entries first; a kernel for n entries reads no others
@@ -744,12 +771,39 @@ impl<'g> Engine<'g> {
                 }
             }
         }
+        if !cpu_done {
+            self.cpu_expert(il, &ids, &scores, on_cpu)?;
+        }
         self.mark("expert maths")?;
         let s = &self.s;
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
-        let second = if all || std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_some() { 0 } else { s.a2.ptr };
+        let second = if groups.len() > 1 { s.a2.ptr } else { 0 };
+        let third = if on_cpu != 0 { s.a3.ptr } else { 0 };
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
-        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second)])
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second), Arg::Ptr(third)])
+    }
+
+    /// The routed expert(s) in `which` computed on the CPU from the page-locked copy, weighted, sent to `a3`.
+    fn cpu_expert(&mut self, il: usize, ids: &[usize; 8], scores: &[f32; 8], which: u8) -> Res<()> {
+        let started = std::time::Instant::now();
+        let x = crate::cpu::quantize(self.pinned_x.floats(D));
+        let mut total = vec![0f32; D];
+        let l = &self.layers[il];
+        for i in (0..8).filter(|&i| which & (1 << i) != 0) {
+            let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
+            let mats: [(quant::Kind, &[u8]); 3] = std::array::from_fn(|m| {
+                let (p, n) = self.cache.raw(self.model, tensors[m], il, m, ids[i]);
+                // SAFETY: the page-locked copy (or the mapped file) outlives this call.
+                (tensors[m].kind, unsafe { std::slice::from_raw_parts(p, n) })
+            });
+            let mut out = vec![0f32; D];
+            crate::cpu::expert(self.cpu_pool.as_ref().expect("checked by the caller"), mats, &x, &mut out);
+            total.iter_mut().zip(&out).for_each(|(t, o)| *t += scores[i] * o);
+        }
+        if std::env::var_os("ADA_CPU_TIME").is_some() {
+            eprintln!("cpu expert: {:.0} us", started.elapsed().as_secs_f64() * 1e6);
+        }
+        self.ring.send(self.gpu, self.s.a3.ptr, &total)
     }
 
     /// The first half of a layer: per-layer embedding, mixer, DeltaNet or attention.
@@ -817,7 +871,7 @@ impl<'g> Engine<'g> {
         }
         gu.launch(expert_blocks().0, 256, &[Arg::Ptr(s.xt.ptr), Arg::I32(*blk as i32), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
         down.launch(expert_blocks().1, 256, &[Arg::Ptr(s.xt.ptr + 48 * 8), Arg::I32(*blk_down as i32), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr)])?;
-        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0)])
+        self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0), Arg::Ptr(0)])
     }
 
     /// After a token routed on the GPU (the GPU has finished it): the cache learns what was used and loads what was missing.

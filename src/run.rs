@@ -217,11 +217,13 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     let cut = ids.len() / 2 + 3;
     let timing = std::env::var_os("ADA_KPROF").is_some();
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
+    let (misses0, ahead0) = (engine.cache.misses, engine.cache.prefetched);
     let start = Instant::now();
     let mut unused = vec![0f32; engine.vocab];
     feed(&mut engine, &ids[..cut], &mut unused)?;
     feed(&mut engine, &ids[cut..], &mut block)?;
     let fast = start.elapsed().as_secs_f64();
+    println!("expert matrices sent to the GPU for the blocks: {} on demand, {} ahead (of 30720)", engine.cache.misses - misses0, engine.cache.prefetched - ahead0);
     if timing {
         crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
         let (times, busy) = crate::cuda::kernel_times()?;
@@ -231,7 +233,7 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
             println!("  {name:24} {:8.1} launches {:6.3} ms per token", *count as f64, ms / n);
         }
         let cpu: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.3}", c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / n)).collect();
-        println!("CPU ms per token: router wait {}, routing {}, cache lookups {}, prefetch {}, tables {}", cpu[0], cpu[1], cpu[2], cpu[3], cpu[4]);
+        println!("CPU ms per token: wait/router wait {}, lookups/routing {}, prefetch/lookups {}, -/prefetch {}, per-layer embedding {}", cpu[0], cpu[1], cpu[2], cpu[3], cpu[4]);
     }
     if crate::profile::on() {
         crate::profile::report(ids.len());

@@ -322,17 +322,21 @@ impl Engine<'_> {
                 *g = Some((Pinned::new(LAYERS * 256 * 3 * 8)?, (0..LAYERS).map(|_| Event::new()).collect::<Res<Vec<_>>>()?));
             }
             let (host, done) = g.as_mut().expect("just made");
+            let mut clock = std::time::Instant::now();
             if il > 0 {
                 done[il - 1].synchronize()?;
             }
+            lap(0, &mut clock);
             self.cache.begin();
             let l = &self.layers[il];
             let slots = self.cache.get_all(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]])?;
+            lap(1, &mut clock);
             if il + 1 < LAYERS {
                 let all: Vec<usize> = (0..256).collect();
                 let next = &self.layers[il + 1];
                 self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
             }
+            lap(2, &mut clock);
             let table: Vec<u64> = slots.iter().flatten().copied().collect();
             let at_host = il * 256 * 3 * 8;
             host.slice()[at_host..at_host + table.len() * 8].copy_from_slice(unsafe { std::slice::from_raw_parts(table.as_ptr().cast::<u8>(), table.len() * 8) });
@@ -480,6 +484,8 @@ impl Engine<'_> {
         if self.batch.is_none() {
             let base = self.cache.lend(Batch::size(self.context))?;
             self.batch = Some(Batch::carve(self.context, base));
+            // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
+            self.cache.protect_for_prompt(3 * 768);
         }
         let b = self.batch.take().ok_or("batch buffers missing")?;
         let done = self.run_block(&b, tokens, out.is_some()).and_then(|()| match out {
@@ -543,8 +549,10 @@ impl Engine<'_> {
             return self.ple_tokens(b, il, pos, n);
         }
         // each token's embedding rows (hashed from it and the tokens before), read from the file in parallel and decoded
+        let mut clock = std::time::Instant::now();
         let rows: Vec<usize> = (0..n).flat_map(|t| self.ple_rows(&self.tokens[..pos + t + 1])).collect();
         let emb = self.ple_job(rows)?();
+        lap(4, &mut clock);
         assert_eq!(emb.len(), n * D, "per-layer embedding width");
         b.mixed.write(0, &emb)?;
         let p = self.layers[il].ple.as_ref().expect("checked by the caller");

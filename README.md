@@ -10,9 +10,10 @@ The host is Rust; GPU kernels are CUDA.
 
 | Through the server (`bench/baseline.py`, random words) | ada | Vibed Strata |
 |---|---|---|
-| Decode | 49 to 55 tok/s | 60 to 62 tok/s |
-| Prompt, 1.1k tokens | 847 to 869 tok/s | 770 to 1360 tok/s |
-| Prompt, 3.2k tokens | 1008 to 1026 tok/s | |
+| Decode | 50 to 56 tok/s | 60 to 62 tok/s |
+| Prompt, 1.1k tokens | 964 tok/s | 770 to 1360 tok/s |
+| Prompt, 3.2k tokens | 1055 to 1061 tok/s | |
+| Prompt, 130 tokens | 244 to 248 tok/s | |
 
 The ada figures were taken with the GPU capped at 55 W (`nvidia-powerd` stopped). Vibed uses MTP speculative
 decoding and much larger prompt blocks (4096). Random-word prompts make the expert cache hit less often (about 83%)
@@ -276,6 +277,26 @@ Also measured: the matrix-vector kernels now read their input from L1/L2 rather 
 in every block (that copy was as large as the weights for 2048-row matrices), with loops unrolled by 4: decode
 51.0 to 51.5 tok/s. Fetching guessed experts ahead (`ADA_AHEAD`) raises hits to 88 to 91.5% but lowers speed (the
 unused fetches take PCIe time from the real misses).
+
+## Round 5 (2026-12-13): copies and repacks overlapped; three ideas that did not pay
+
+**Kept.** Expert transfers for prompts went through one staging buffer: copy 64 matrices, repack them, copy the next
+64. The copy engine waited for every repack. Now the lanes used by prompts have two buffers and repack on their own
+stream, so one buffer fills while the other is repacked (`ADA_SINGLE_BUFFER=1` for the old way). A block of about
+760 tokens computes for about 22 ms per layer while its next layer's copies take about 20 ms, so the stall mattered:
+866 tokens 359 to 428 tok/s, 1522 tokens 596 to 687; through the server 1.1k tokens about 860 to 964 tok/s.
+`ada check-prefill` now also prints how many expert matrices were sent (about 25,600 of 30,720 per block).
+
+**Measured, not kept:**
+
+| Idea | Result |
+|---|---|
+| The CPU computes the lowest-weighted uncached expert when a layer misses two or more (`ADA_CPU_EXPERTS=6`) | 51.9 to 49.2 tok/s. An expert takes 310 us on the CPU in practice (110 us in `cpu-bench`): its blocks are not in the CPU's caches and PCIe is reading the same RAM. PCIe moves the same expert in about 95 us. |
+| 16-byte weight loads in the mixer and shared-expert kernels | no change; loading the weights before the input is staged was slower (registers) |
+| Protecting the most valuable cached experts while a prompt passes through (`ADA_PROTECT=1`) | no change: eviction already favours popular experts, about 5,000 hits per block either way |
+
+Two tokens per pass (MTP) was recosted with today's numbers: a 2-token check plus the draft would cost about 27 ms
+against 26.8 ms to break even at Vibed's acceptance rate, so it stays shelved.
 
 ## A GPU crash worth knowing about
 

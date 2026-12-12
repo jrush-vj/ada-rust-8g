@@ -22,15 +22,27 @@ const MISS: u8 = 2;
 
 /// Where one stream's transfers go through: room for the raw blocks of the misses, and the table of their slots.
 struct Lane {
-    staging: Mem,
-    targets: Mem,
+    staging: Vec<Mem>,
+    targets: Vec<Mem>,
     ring: Ring,
     stream: Stream,
+    /// With two buffers: repacks run on their own stream, so the copy engine fills one buffer while the other is
+    /// repacked. (stream, buffer copied, buffer repacked)
+    double: Option<(Stream, [Event; 2], [Event; 2])>,
+    turn: usize,
 }
 
 impl Lane {
     fn new(stream: Stream) -> Res<Lane> {
-        Ok(Lane { staging: Mem::new(STAGED * RAW_MAX)?, targets: Mem::new(STAGED * 8)?, ring: Ring::on(64 << 20, &stream)?, stream })
+        Ok(Lane { staging: vec![Mem::new(STAGED * RAW_MAX)?], targets: vec![Mem::new(STAGED * 8)?], ring: Ring::on(64 << 20, &stream)?, stream, double: None, turn: 0 })
+    }
+
+    fn double(stream: Stream) -> Res<Lane> {
+        let mut lane = Lane::new(stream)?;
+        lane.staging.push(Mem::new(STAGED * RAW_MAX)?);
+        lane.targets.push(Mem::new(STAGED * 8)?);
+        lane.double = Some((Stream::side()?, [Event::new()?, Event::new()?], [Event::new()?, Event::new()?]));
+        Ok(lane)
     }
 }
 
@@ -65,6 +77,10 @@ pub struct Cache {
     pub misses: u64,
     /// Slots at the end of the pool lent out as other buffers.
     lent: usize,
+    /// While a prompt is read: slots kept whatever happens (the most valuable experts), so that the prompt's pass over
+    /// every expert of every layer streams through the rest instead of flushing the cache.
+    protected: Vec<bool>,
+    protecting: bool,
     /// For routing on the GPU: the packed-slot address of every (layer, matrix, expert), 0 when not cached, mirrored
     /// on the device; and, per (layer, matrix), the device address of its original blocks in the page-locked copy and
     /// the bytes per expert.
@@ -87,8 +103,8 @@ impl Cache {
         Ok(Cache {
             mem: Mem::new(slots * SLOT)?,
             slots,
-            main: Lane::new(Stream::main())?,
-            ahead: Lane::new(Stream::side()?)?,
+            main: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::main())? } else { Lane::double(Stream::main())? },
+            ahead: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::side()?)? } else { Lane::double(Stream::side()?)? },
             ahead_done: Event::new()?,
             miss: Lane::new(Stream::side()?)?,
             miss_done: Event::new()?,
@@ -106,6 +122,8 @@ impl Cache {
             hits: 0,
             misses: 0,
             lent: 0,
+            protected: vec![false; slots],
+            protecting: false,
             table: vec![0; 40 * 3 * 256],
             table_mem: Mem::new(40 * 3 * 256 * 8)?,
             dirty: true,
@@ -137,6 +155,30 @@ impl Cache {
             self.used[s] = 0;
         }
         self.lent = 0;
+        self.protected.fill(false);
+        self.protecting = false;
+    }
+
+    /// (ADA_PROTECT=1; measured no gain: eviction already favours popular experts.) For the rest of the prompt: protects the most valuable cached matrices, leaving at least `stream` slots (empty
+    /// or least valuable) for the prompt to pass the other experts through. Ends with `give_back`.
+    pub fn protect_for_prompt(&mut self, stream: usize) {
+        if self.protecting || std::env::var_os("ADA_PROTECT").is_none() {
+            return;
+        }
+        self.protecting = true;
+        let usable = self.slots - self.lent;
+        if usable <= stream + 256 {
+            return;
+        }
+        let mut held: Vec<(u64, usize)> = (0..usable)
+            .filter(|&s| self.owner[s].is_some())
+            .map(|s| (self.used[s] + self.bonus * u64::from(self.often[self.owner_id[s] as usize].min(64)), s))
+            .collect();
+        let free_needed = stream.saturating_sub(usable - held.len());
+        held.sort_unstable_by_key(|h| h.0);
+        for &(_, s) in held.iter().skip(free_needed) {
+            self.protected[s] = true;
+        }
     }
 
     /// How often each expert matrix has been used, for `warm` in a later run.
@@ -308,7 +350,7 @@ impl Cache {
             self.rng ^= self.rng >> 7;
             self.rng ^= self.rng << 17;
             let s = (self.rng >> 11) as usize % self.slots;
-            if self.used[s] >= self.clock {
+            if self.used[s] >= self.clock || self.protected[s] {
                 continue;
             }
             let value = self.used[s] + self.bonus * u64::from(self.often[self.owner_id[s] as usize].min(64));
@@ -317,7 +359,7 @@ impl Cache {
             }
         }
         // Nearly everything sampled was in use: fall back to a full scan for any free slot.
-        best.map(|b| b.1).or_else(|| (0..self.slots).find(|&s| self.used[s] < self.clock))
+        best.map(|b| b.1).or_else(|| (0..self.slots).find(|&s| self.used[s] < self.clock && !self.protected[s]))
     }
 
     /// Starts a group of lookups: no slot returned from here on is evicted until the next call to this.
@@ -342,16 +384,19 @@ impl Cache {
 
     /// As `get_layer`, but what is missing comes in beside the main stream: returns the slots and a mask of the
     /// entries (of 8) with a matrix still on its way. The main stream must `wait_misses` before reading those.
-    pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8]) -> Res<([[u64; 8]; 3], u8)> {
+    /// Entries in `skip` are left out (computed elsewhere): no lookup, no transfer, not in the mask.
+    pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8) -> Res<([[u64; 8]; 3], u8)> {
         let mut misses = Vec::new();
-        let out = self.lookup(model, layer, tensors, ids, &mut misses)?;
+        let keep = (0..8).find(|&i| skip & (1 << i) == 0).unwrap_or(0);
+        let looked: [usize; 8] = std::array::from_fn(|i| if skip & (1 << i) != 0 { ids[keep] } else { ids[i] });
+        let out = self.lookup(model, layer, tensors, &looked, &mut misses)?;
         if misses.is_empty() {
             return Ok((out, 0));
         }
         let mut mask = 0u8;
         for m in &misses {
             for i in 0..8 {
-                if (0..3).any(|k| out[k][i] == m.3) {
+                if skip & (1 << i) == 0 && (0..3).any(|k| out[k][i] == m.3) {
                     mask |= 1 << i;
                 }
             }
@@ -359,6 +404,11 @@ impl Cache {
         self.transfer(gpu, MISS, misses)?;
         self.miss_done.record(&self.miss.stream)?;
         Ok((out, mask))
+    }
+
+    /// Whether all three matrices of expert `e` of a layer are in VRAM.
+    pub fn is_cached(&self, layer: usize, e: usize) -> bool {
+        (0..3).all(|m| self.held.contains_key(&(layer as u32, m as u32, e as u32)))
     }
 
     /// Makes the main stream wait for the last `get_layer_split`'s transfers.
@@ -427,7 +477,7 @@ impl Cache {
     }
 
     /// The raw bytes of expert `e` of a tensor.
-    fn raw<'m>(&self, model: &'m Model, t: &Tensor, layer: usize, m: usize, e: usize) -> (*const u8, usize) {
+    pub(crate) fn raw<'m>(&self, model: &'m Model, t: &Tensor, layer: usize, m: usize, e: usize) -> (*const u8, usize) {
         let size = t.bytes / t.shape[2];
         match &self.source {
             // SAFETY: inside the allocation made by `hold_in_ram`.
@@ -499,9 +549,17 @@ impl Cache {
         };
         // Grouped by type and size, so that each group is one launch of its repacker.
         misses.sort_by_key(|m| (m.0.id(), m.2));
+        let buffers = lane.staging.len();
         for part in misses.chunks(STAGED) {
+            let b = lane.turn % buffers;
+            lane.turn += 1;
+            let (staging, targets_mem) = (lane.staging[b].ptr, lane.targets[b].ptr);
+            if let Some((_, _, repacked)) = &lane.double {
+                // the buffer's previous repack must be done before it is filled again
+                repacked[b].wait_in(&lane.stream)?;
+            }
             if self.source.is_some() {
-                let mut at = lane.staging.ptr;
+                let mut at = staging;
                 for m in part {
                     // SAFETY: the pinned copy lives as long as the cache.
                     unsafe { crate::cuda::copy_direct(at, m.1 as *const u8, m.2, &lane.stream)? };
@@ -510,24 +568,41 @@ impl Cache {
             } else {
                 // SAFETY: pointers into the mapped model, which outlives the cache's use of them.
                 let pieces: Vec<&[u8]> = part.iter().map(|m| unsafe { std::slice::from_raw_parts(m.1 as *const u8, m.2) }).collect();
-                lane.ring.send_all(gpu, lane.staging.ptr, &pieces)?;
+                lane.ring.send_all(gpu, staging, &pieces)?;
             }
             let targets: Vec<u64> = part.iter().map(|m| m.3).collect();
-            lane.ring.send(gpu, lane.targets.ptr, &targets)?;
+            lane.ring.send(gpu, targets_mem, &targets)?;
+            let repack_stream = match &lane.double {
+                Some((s, copied, _)) => {
+                    copied[b].record(&lane.stream)?;
+                    copied[b].wait_in(s)?;
+                    s
+                }
+                None => &lane.stream,
+            };
             let (mut from, mut offset) = (0, 0usize);
             while from < part.len() {
                 let (kind, size) = (part[from].0, part[from].2);
                 let n = part[from..].iter().take_while(|x| x.0 == kind && x.2 == size).count();
                 let kernel = self.repack.get(&kind).ok_or_else(|| format!("no repacker for {kind:?}"))?;
                 kernel.launch_on(
-                    &lane.stream,
+                    repack_stream,
                     (n * 4096 / 8) as u32,
                     1,
                     256,
-                    &[Arg::Ptr(lane.staging.ptr + offset as u64), Arg::Ptr(lane.targets.ptr + (from * 8) as u64), Arg::I32(size as i32), Arg::I32(n as i32)],
+                    &[Arg::Ptr(staging + offset as u64), Arg::Ptr(targets_mem + (from * 8) as u64), Arg::I32(size as i32), Arg::I32(n as i32)],
                 )?;
                 offset += n * size;
                 from += n;
+            }
+            if let Some((s, _, repacked)) = &lane.double {
+                repacked[b].record(s)?;
+            }
+        }
+        // the lane's stream ends when every repack has
+        if let Some((_, _, repacked)) = &lane.double {
+            for e in repacked {
+                e.wait_in(&lane.stream)?;
             }
         }
         Ok(())
