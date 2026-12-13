@@ -3,14 +3,26 @@
 Target: Qwen4-35B-A3B (GSQ IQ3_XXS) on an i7-13650HX + RTX 4060 Laptop 8 GB + 24 GB DDR5, with higher prefill
 and decode speed than Vibed Strata.
 
-**Status: it runs Qwen4 and serves an OpenAI-style API, but it is not yet faster than Vibed Strata.**
+**ADA runs Qwen4 and serves an OpenAI-compatible chat API.** On the December 13 uncached tests,
+Vibed Strata decoded Python faster and ADA decoded the story faster.
 The host is Rust and the GPU kernels are CUDA.
 
-The [December 13 measurements](docs/performance-analysis.md) cover CPU token selection, output-head sensitivity
-and CUDA compiler resources. GPU throughput on this branch is unmeasured. See the
-[experiment status and validation order](docs/optimization-roadmap.md) before enabling experimental paths.
+The [December 13 measurements](docs/performance-analysis.md) compare conventional decoding, chained
+MTP, GPU greedy selection and Q8/DP4A on the 55 W laptop. Conventional decoding remains the default.
+For greedy Python and story requests, `ADA_DIRECT_PIN=1 ADA_GPU_GREEDY=1 ADA_COMPACT_HEAD=1`
+reached 54.41 and 57.31 tok/s. The compact Q6 output matrix frees 83.36 MiB for the expert cache.
+It reconstructs the original scales and is still opt-in. Use the
+[experiment status and validation order](docs/optimization-roadmap.md) before enabling other paths.
+Dense DP4A changes logits and generated text.
 
-![CPU selector measurements](docs/ada-selector.svg)
+On 16,384 tokens of repository text, the optional combination
+`ADA_COMBINE_RMS=1 ADA_DIRECT_CONV=1 ADA_REUSE_HALF=1` improved median uncached prefill
+from 1,630 to 1,692 tok/s. The test covered three requests per configuration.
+For a 262,144-token limit use `ADA_CONTEXT=262144 ADA_WINDOW=32768` and reserve space
+for the reply. The 247,536-token test retrieved all five codes at 1,419 prompt tok/s and
+46.88 decode tok/s over 83 generated tokens. This is a single request.
+
+![Median server decode throughput](docs/ada-decode.svg)
 
 ## Speed against Vibed Strata (same laptop, same model file, 2026-12-11)
 
@@ -560,7 +572,9 @@ established.
 
 Chained MTP, expert grouping, overlapped fetching, QSA and two-tier KV caching are implemented.
 The [performance report](docs/performance-analysis.md) lists opt-in flags and reproducible commands.
-Use conventional decoding for established performance. No experimental CUDA path has a new end-to-end result.
+The server handles stop strings in streamed and ordinary requests. Explicitly opt into tiered MTP
+with `ADA_TIERED_MTP=1 ADA_MTP=1` and the `qwen4-ada-mtp` model. Short checks reuse the decode
+attention path and back up overwritten ring slots. This mode is experimental and slower on the tested prompts.
 
 ## Build
 
