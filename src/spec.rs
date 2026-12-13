@@ -90,7 +90,7 @@ pub struct Suffix {
 }
 
 impl Suffix {
-    pub fn predict(&mut self, history: &[u32], token: u32, limit: usize, eos: u32) -> Vec<u32> {
+    pub fn predict(&mut self, history: &[u32], token: u32, limit: usize, eos: u32, minimum: usize) -> Vec<u32> {
         if limit == 0 { return Vec::new(); }
         for i in self.previous.len()..history.len().saturating_sub(4) {
             let key = history[i..i+4].try_into().unwrap();
@@ -117,7 +117,7 @@ impl Suffix {
             pos = self.previous[pos];
             if pos == usize::MAX { break; }
         }
-        if best < 6 { return vec![]; }
+        if best < minimum { return vec![]; }
         prefix.iter().copied().take_while(|&v| v != eos).collect()
     }
 }
@@ -157,19 +157,20 @@ mod tests {
     fn suffix_rejects_ambiguous_tokens() {
         let mut s = Suffix::default();
         let history = [1,2,3,4,5,6,7,8,10, 1,2,3,4,5,6,7,8,11, 1,2,3,4,5];
-        assert_eq!(s.predict(&history,6,3,99), [7,8]);
-        assert_eq!(s.predict(&history,6,1,99), [7]);
-        assert_eq!(s.predict(&history,6,3,8), [7]);
-        assert!(s.predict(&history,6,0,99).is_empty());
-        assert!(s.predict(&history,12,3,99).is_empty());
+        assert_eq!(s.predict(&history,6,3,99,6), [7,8]);
+        assert!(s.predict(&history,6,3,99,12).is_empty());
+        assert_eq!(s.predict(&history,6,1,99,6), [7]);
+        assert_eq!(s.predict(&history,6,3,8,6), [7]);
+        assert!(s.predict(&history,6,0,99,6).is_empty());
+        assert!(s.predict(&history,12,3,99,6).is_empty());
     }
 
     #[test]
     fn suffix_prefers_longer_match_and_never_reads_uncommitted_tokens() {
         let mut s = Suffix::default();
         let history = [0,1,2,3,4,5,6,7,8,9, 20,1,2,3,4,5,6,11,12,13, 0,1,2,3,4,5];
-        assert_eq!(s.predict(&history,6,3,99), [7,8,9]);
-        assert!(Suffix::default().predict(&[1,2,3,4,5,1,2,3],4,3,99).is_empty());
+        assert_eq!(s.predict(&history,6,3,99,6), [7,8,9]);
+        assert!(Suffix::default().predict(&[1,2,3,4,5,1,2,3],4,3,99,6).is_empty());
     }
 
     #[test]

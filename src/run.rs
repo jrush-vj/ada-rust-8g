@@ -245,6 +245,10 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut controller = crate::spec::Controller::default();
         let mut index = crate::spec::Lookup::default();
         let mut suffix = crate::spec::Suffix::default();
+        // A short suffix often ends right before a new number or identifier.
+        // Only speculate if there is enough evidence for a long copied span.
+        let minimum = std::env::var("ADA_COPY_MIN").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(12).clamp(4, 32);
         let smart = copy && std::env::var("ADA_COPY_MATCH").as_deref() == Ok("1");
         let mut rate = 0.7f64;
         let mut scores = Vec::new();
@@ -273,7 +277,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let before = engine.cache.misses;
             let pos = engine.tokens.len();
             let room = (max_tokens - stats.generated).min(engine.context - pos - 1);
-            let candidates = if smart { suffix.predict(&engine.tokens, next, room, engine.eos()) }
+            let candidates = if smart { suffix.predict(&engine.tokens, next, room, engine.eos(), minimum) }
                 else if lookup { index.predict(&engine.tokens, next, room, engine.eos()) }
                 else { vec![] };
             let arm = if cost { controller.choose(!candidates.is_empty()) }

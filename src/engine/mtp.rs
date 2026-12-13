@@ -6,8 +6,8 @@
 //! shared output head. Its attention cache holds, at position q, what that layer saw for (h_{q-1}, token q).
 //!
 //! Decoding with it (run.rs): draft d for the next position, run the main model on [token, d] in one pass, keep d when
-//! the main model's own choice is d (the output is exactly what plain decoding gives), else go back one position. Only
-//! the DeltaNet states need restoring; everything else is indexed by position and is rewritten.
+//! the main model's own choice is d (batched arithmetic may round differently from serial decoding), else go back one position. Restore
+//! DeltaNet checkpoints and any overwritten hot KV rows before reusing rejected positions.
 
 use super::*;
 
@@ -232,7 +232,7 @@ impl Engine<'_> {
 
     /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
     /// position's next-token scores; keeps every position's h in verifier.hk and the DeltaNet states after each token but
-    /// the last in mtp.states.
+    /// the last in verifier.states.
     pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<f32>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
