@@ -855,12 +855,87 @@ static __device__ void mvn_wide(const void * __restrict__ w, const float * xs, f
     }
 }
 
+// ---- register-blocked versions for 2-4 inputs (MTP checks): a warp takes RB rows at once and keeps each input's
+// values for its lane in registers across them, so the inputs are read from shared memory once per RB rows instead of
+// once per row. (One row per warp made 4 inputs cost 2-3.6x one; shared memory, not the weights, was the limit.)
+#define RB 4
+
+template <int N>
+static __device__ void mvn_q_rb(const int * __restrict__ q, const float * __restrict__ scales, const float * __restrict__ offsets,
+                                const float * xs, float * __restrict__ out, int cols, int rows, int bs) {
+    const int lane = threadIdx.x % 32, warps = gridDim.x * (blockDim.x / 32), per_row = cols / bs, shift = bs == 16 ? 2 : 3;
+    for (int r0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * RB; r0 < rows; r0 += warps * RB) {
+        float acc[RB][N] = {};
+        for (int i = lane; i < cols / 4; i += 32) {
+            float4 x[N];
+            float xsum[N];
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                x[k] = ((const float4 *) xs)[k * (cols / 4) + i];
+                xsum[k] = x[k].x + x[k].y + x[k].z + x[k].w;
+            }
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr) {
+                const int r = r0 + rr;
+                if (r >= rows) break;
+                const int a = q[(size_t) r * (cols / 4) + i];
+                const float s = scales[(size_t) r * per_row + (i >> shift)];
+                const float o = offsets ? offsets[(size_t) r * per_row + (i >> shift)] : 0.0f;
+                const float w0 = (float) (int8_t) a, w1 = (float) (int8_t) (a >> 8), w2 = (float) (int8_t) (a >> 16), w3 = (float) (a >> 24);
+                #pragma unroll
+                for (int k = 0; k < N; ++k)
+                    acc[rr][k] += s * (w0 * x[k].x + w1 * x[k].y + w2 * x[k].z + w3 * x[k].w) + (offsets ? o * xsum[k] : 0.0f);
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr) {
+            if (r0 + rr >= rows) break;
+            finish_n<N>(acc[rr], out, rows, r0 + rr, lane);
+        }
+    }
+}
+
+template <int N, typename S>
+static __device__ void mvn_six_rb(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
+                                  const float * xs, float * __restrict__ out, int cols, int rows) {
+    const int lane = threadIdx.x % 32, warps = gridDim.x * (blockDim.x / 32), words = cols / 8;
+    for (int r0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * RB; r0 < rows; r0 += warps * RB) {
+        float acc[RB][N] = {};
+        for (int i = lane; i < words; i += 32) {
+            float4 xa[N], xb[N];
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                xa[k] = ((const float4 *) xs)[k * (cols / 4) + 2 * i];
+                xb[k] = ((const float4 *) xs)[k * (cols / 4) + 2 * i + 1];
+            }
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr) {
+                const int r = r0 + rr;
+                if (r >= rows) break;
+                const size_t p = (size_t) r * words + i;
+                float v[8];
+                six_values(q[p], hi[p], six_scale(scales, (size_t) r * (cols / 16) + (i >> 1)), v);
+                #pragma unroll
+                for (int k = 0; k < N; ++k)
+                    acc[rr][k] += v[0] * xa[k].x + v[1] * xa[k].y + v[2] * xa[k].z + v[3] * xa[k].w
+                                + v[4] * xb[k].x + v[5] * xb[k].y + v[6] * xb[k].z + v[7] * xb[k].w;
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr) {
+            if (r0 + rr >= rows) break;
+            finish_n<N>(acc[rr], out, rows, r0 + rr, lane);
+        }
+    }
+}
+
 #define MANY_KERNELS(N)                                                                                            \
     extern "C" __global__ void mv_q_n##N(const int * q, const float * scales, const float * offsets, const float * x, int stride, \
                                          float * out, int cols, int rows, int bs) {                                \
         extern __shared__ __align__(16) float xs[];                                                                \
         stage_n<N>(xs, x, stride, cols);                                                                           \
-        mvn_q<N>(q, scales, offsets, xs, out, cols, rows, bs);                                                     \
+        if (N > 1 && rows >= 2048) mvn_q_rb<N>(q, scales, offsets, xs, out, cols, rows, bs);                                    \
+        else mvn_q<N>(q, scales, offsets, xs, out, cols, rows, bs);                                                \
     }                                                                                                              \
     extern "C" __global__ void mv_nib_n##N(const unsigned * q, const unsigned char * hi, const float * scales,    \
                                            const float * offsets, const float * x, int stride, float * out, int cols, int rows, int iq4) { \
@@ -875,13 +950,15 @@ static __device__ void mvn_wide(const void * __restrict__ w, const float * xs, f
                                            int stride, float * out, int cols, int rows) {                          \
         extern __shared__ __align__(16) float xs[];                                                                \
         stage_n<N>(xs, x, stride, cols);                                                                           \
-        mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                            \
+        if (N > 1 && rows >= 2048) mvn_six_rb<N>(q, hi, scales, xs, out, cols, rows);                                           \
+        else mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                       \
     }                                                                                                              \
     extern "C" __global__ void mv_compact_n##N(const unsigned * q, const unsigned short * hi, const CompactSix * scales, const float * x, \
                                            int stride, float * out, int cols, int rows) {                          \
         extern __shared__ __align__(16) float xs[];                                                                \
         stage_n<N>(xs, x, stride, cols);                                                                           \
-        mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                            \
+        if (N > 1 && rows >= 2048) mvn_six_rb<N>(q, hi, scales, xs, out, cols, rows);                                           \
+        else mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                       \
     }                                                                                                              \
     extern "C" __global__ void mv_bf16_n##N(const uint2 * w, const float * x, int stride, float * out, int cols, int rows) { \
         extern __shared__ __align__(16) float xs[];                                                                \
@@ -1007,6 +1084,52 @@ static __device__ void mvn_nibc(const unsigned * __restrict__ q, const unsigned 
     }
 }
 
+// mvn_nibc for 2-4 inputs, register-blocked like mvn_q_rb: RB rows per warp share each input's values in registers.
+template <int N, bool IQ4>
+static __device__ void mvn_nibc_rb(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const unsigned char * __restrict__ scales,
+                                   const float * xs, const float * levels, float * __restrict__ out, int cols, int rows) {
+    const int lane = threadIdx.x % 32, warps = gridDim.x * (blockDim.x / 32), words = cols / 8;
+    for (int r0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * RB; r0 < rows; r0 += warps * RB) {
+        float acc[RB][N] = {};
+        for (int i = lane; i < words; i += 32) {
+            float4 xa[N], xb[N];
+            float xsum[N];
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                xa[k] = ((const float4 *) xs)[k * (cols / 4) + 2 * i];
+                xb[k] = ((const float4 *) xs)[k * (cols / 4) + 2 * i + 1];
+                xsum[k] = xa[k].x + xa[k].y + xa[k].z + xa[k].w + xb[k].x + xb[k].y + xb[k].z + xb[k].w;
+            }
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr) {
+                const int r = r0 + rr;
+                if (r >= rows) break;
+                const size_t p = (size_t) r * words + i;
+                const unsigned w = q[p], h = hi ? hi[p] : 0u;
+                float s, o;
+                nibc_scale(scales, p, IQ4, s, o);
+                float v[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const unsigned n = (w >> (4 * j)) & 15u;
+                    v[j] = IQ4 ? levels[n] : small_float(n | (((h >> j) & 1u) << 4));
+                }
+                #pragma unroll
+                for (int k = 0; k < N; ++k) {
+                    const float dot = v[0] * xa[k].x + v[1] * xa[k].y + v[2] * xa[k].z + v[3] * xa[k].w
+                                    + v[4] * xb[k].x + v[5] * xb[k].y + v[6] * xb[k].z + v[7] * xb[k].w;
+                    acc[rr][k] += s * dot + (!IQ4 ? o * xsum[k] : 0.0f);
+                }
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr) {
+            if (r0 + rr >= rows) break;
+            finish_n<N>(acc[rr], out, rows, r0 + rr, lane);
+        }
+    }
+}
+
 #define NIBC_MANY(N)                                                                                               \
     extern "C" __global__ void mv_nibc_n##N(const unsigned * q, const unsigned char * hi, const unsigned char * scales, \
                                             const float * offsets, const float * x, int stride, float * out, int cols, int rows, int iq4) { \
@@ -1014,7 +1137,9 @@ static __device__ void mvn_nibc(const unsigned * __restrict__ q, const unsigned 
         __shared__ float levels[16];                                                                               \
         if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];                                       \
         stage_n<N>(xs, x, stride, cols);                                                                           \
-        if (iq4) mvn_nibc<N, true>(q, hi, scales, xs, levels, out, cols, rows);                                    \
+        if (N > 1 && rows >= 2048 && iq4) mvn_nibc_rb<N, true>(q, hi, scales, xs, levels, out, cols, rows);                        \
+        else if (N > 1 && rows >= 2048) mvn_nibc_rb<N, false>(q, hi, scales, xs, levels, out, cols, rows);                         \
+        else if (iq4) mvn_nibc<N, true>(q, hi, scales, xs, levels, out, cols, rows);                               \
         else mvn_nibc<N, false>(q, hi, scales, xs, levels, out, cols, rows);                                       \
     }
 NIBC_MANY(1)
