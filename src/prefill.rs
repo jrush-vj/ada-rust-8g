@@ -391,16 +391,16 @@ impl Engine<'_> {
                 if !self.mtp_check && std::env::var_os("ADA_DELTA_WARP").is_some() {
                     self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
                 } else {
-                    let mut save = [0; 3];
-                    if self.mtp_check {
-                        let slots = &self.verifier.as_ref().expect("verification enabled").states[il - il / 4];
-                        for (s, buf) in save.iter_mut().zip(slots).take(self.check_n - 1) {
-                            *s = buf.ptr;
-                        }
-                    }
-                    self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr),
-                        Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count,
-                        Arg::Ptr(save[0]), Arg::Ptr(save[1]), Arg::Ptr(save[2])])?;
+                    // MTP checks keep the state after each token but the last: slab t, then layer il - il / 4 among the
+                    // DeltaNet layers
+                    let one = 32 * 128 * 128;
+                    let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
+                    let save = match self.save_states.get() {
+                        0 => 0,
+                        base => base + ((il - il / 4) * one * 4) as u64,
+                    };
+                    let keep = if save == 0 { 0 } else { self.check_n as i32 - 1 };
+                    self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
                 }
                 self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;

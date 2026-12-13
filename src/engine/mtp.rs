@@ -50,10 +50,7 @@ pub(crate) struct Verifier {
     pub hk: Mem,
     pub logitsk: Mem,
     mixedk: Mem,
-    // An owned allocation per checkpoint allows a rejected suffix to be
-    // rolled back by exchanging live and saved buffers, without D2D copies.
-    pub states: Vec<[Mem; CHECK - 1]>,
-    swap: bool,
+    states: Mem,
     undo: Option<Mem>,
 }
 
@@ -64,11 +61,7 @@ impl Verifier {
             hk: zeroed(CHECK * WIDE)?,
             logitsk: zeroed(CHECK * vocab)?,
             mixedk: zeroed(CHECK * D)?,
-            states: (0..deltas).map(|_| {
-                let one = 32 * 128 * 128;
-                Ok([zeroed(one)?, zeroed(one)?, zeroed(one)?])
-            }).collect::<Res<_>>()?,
-            swap: std::env::var("ADA_SWAP_STATES").as_deref() == Ok("1"),
+            states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
             undo: if window < context {
                 Some(Mem::new((LAYERS / 4 + usize::from(draft)) * CHECK * 2048)?)
             } else { None },
@@ -239,14 +232,16 @@ impl Engine<'_> {
 
     /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
     /// position's next-token scores; keeps every position's h in verifier.hk and the DeltaNet states after each token but
-    /// the last in verifier.states.
+    /// the last in mtp.states.
     pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<f32>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
-        if self.verifier.is_none() { return Err("verification is off".into()); }
+        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
+        self.save_states.set(states);
         self.mtp_check = true;
         self.check_n = n;
         let done = self.prefill_block(tokens, None);
+        self.save_states.set(0);
         self.mtp_check = false;
         done?;
         // the trailing drafts the check dropped get no scores
@@ -300,20 +295,16 @@ impl Engine<'_> {
         if kept >= n {
             return Ok(());
         }
-        assert!(kept > 0 && n <= CHECK);
+        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
         self.mtp_ring(self.tokens.len() - n, kept, n, true)?;
-        let swap = self.verifier.as_ref().ok_or("verification is off")?.swap;
+        let one = 32 * 128 * 128;
+        let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
+        let mut k = 0;
         for il in 0..LAYERS {
-            if let Mix::Delta { state, .. } = &mut self.layers[il].mix {
-                let saved = &mut self.verifier.as_mut().expect("verified").states[il - il / 4][kept - 1];
-                if swap {
-                    // Future kernels resolve the new addresses on the same stream.
-                    std::mem::swap(state, saved);
-                } else {
-                    let (from, to) = (saved.ptr, state.ptr);
-                    self.each("copy_f32", 32 * 128 * 128,
-                        &[Arg::Ptr(from), Arg::Ptr(to), Arg::I32(32 * 128 * 128)])?;
-                }
+            if let Mix::Delta { state, .. } = &self.layers[il].mix {
+                let from = states + (((kept - 1) * slab + k * one) * 4) as u64;
+                self.each("copy_f32", one, &[Arg::Ptr(from), Arg::Ptr(state.ptr), Arg::I32(one as i32)])?;
+                k += 1;
             }
         }
         let keep = self.tokens.len() - (n - kept);

@@ -171,7 +171,7 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 // back to when the drafts after token t are rejected).
 extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restrict__ state, const float * __restrict__ qkv,
                                                               const float * __restrict__ gates, float * __restrict__ out, int count,
-                                                              float *save0, float *save1, float *save2) {
+                                                              float * __restrict__ save, int save_n, long long save_stride) {
     // per token: k (32 float4), q (32), this block's 64 values (16), beta and g
     __shared__ __align__(16) float4 buf[DELTA_AHEAD][81];
     const int tid = threadIdx.x, gt = blockIdx.x * blockDim.x + tid;
@@ -222,9 +222,8 @@ extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restric
         float o = (o0 + o1) + (o2 + o3);
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         if (half == 0) out[(size_t) t * 4096 + row] = o * inv;
-        float *save = t == 0 ? save0 : t == 1 ? save1 : t == 2 ? save2 : nullptr;
-        if (save) {
-            float * sv = save + (size_t) row * 128 + half * 64;
+        if (save && t < save_n) {
+            float * sv = save + t * save_stride + (size_t) row * 128 + half * 64;
             #pragma unroll
             for (int i = 0; i < 16; ++i) ((float4 *) sv)[i] = s[i];
         }
