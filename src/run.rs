@@ -556,7 +556,9 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     engine.feed_block = engine.prompt_block(engine.prompt_end);
     let done = feed_blocks(engine, prompt, logits);
     engine.feeding.clear();
-    done
+    done?;
+    // the reply decodes with the attention ring's unused rows lent to the expert cache
+    engine.kv_lend()
 }
 
 fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {

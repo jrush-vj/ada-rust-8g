@@ -310,6 +310,106 @@ fn staged_nib(cols: usize, multi: bool) -> bool {
         (mode == "1" || mode == if multi { "many" } else { "single" })
 }
 
+/// ADA_COMPACT=1: every Q4_K, Q5_K, IQ4_XS and Q6_K matrix keeps the file's block scales (see `compact_nib_scales`).
+fn compact_dense() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match COMPACT_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ON.get_or_init(|| std::env::var("ADA_COMPACT").as_deref() == Ok("1")),
+    }
+}
+
+/// check-compact-dense loads each matrix both ways: 0 follows ADA_COMPACT, 1 expanded, 2 compact.
+static COMPACT_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Every Q4_K, Q5_K, IQ4_XS and Q6_K shape of the model, expanded and compact: single, partial, 1 to 4 inputs, and both
+/// expansions must agree bit for bit.
+pub fn check_compact_dense(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut seen = Vec::new();
+    let (mut checked, mut saved) = (0, 0usize);
+    for t in model.order.iter().map(|k| &model.tensors[k]) {
+        if !matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs | Kind::Q6K) || t.shape.len() != 2 || t.shape[0] % 256 != 0 {
+            continue;
+        }
+        let key = (t.kind, t.shape[0], t.shape[1]);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let load = |mode: u8| -> Res<Matrix> {
+            COMPACT_FORCE.store(mode, std::sync::atomic::Ordering::Relaxed);
+            let m = Matrix::load_with_head(&gpu, &model, t, false);
+            COMPACT_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+            m
+        };
+        let (mut a, mut b) = (load(1)?, load(2)?);
+        if a.integer.is_some() || b.integer.is_some() {
+            return Err("unset ADA_DP4A".into());
+        }
+        let size = |m: &Matrix| m.ranges().iter().map(|v| v.1).sum::<usize>();
+        if size(&b) >= size(&a) {
+            return Err(format!("{}: compact layout inactive (ADA_MV_V or ADA_NIB_STAGE set?)", t.name).into());
+        }
+        saved += size(&a) - size(&b);
+        let stride = a.cols + 16;
+        let input = Mem::new(4 * stride * 4)?;
+        let x: Vec<f32> = (0..4 * stride).map(|i| ((i as f32 * 0.7081).sin() * 23.).cos()).collect();
+        input.write(0, &x)?;
+        let part = a.rows.min(257);
+        let out = Mem::new(4 * (a.rows * 4).max(a.cols * part))?;
+        let compare = |what: &str, bytes: usize, l: &Matrix, r: &Matrix, f: &dyn Fn(&Matrix) -> Res<()>| -> Res<()> {
+            let (mut first, mut second) = (vec![0u8; bytes], vec![0xffu8; bytes]);
+            f(l)?;
+            out.read(&mut first)?;
+            out.write(0, &second)?;
+            f(r)?;
+            out.read(&mut second)?;
+            if first != second {
+                return Err(format!("{} {what}: compact output differs", t.name).into());
+            }
+            Ok(())
+        };
+        compare("single", a.rows * 4, &a, &b, &|m| m.mul(input.ptr, out.ptr))?;
+        compare("partial", part * 4, &a, &b, &|m| m.mul_part(input.ptr, out.ptr, m.rows - part, part))?;
+        for n in 1..=4 {
+            compare(&format!("n={n}"), a.rows * n * 4, &a, &b, &|m| m.mul_many(input.ptr, stride, out.ptr, n))?;
+        }
+        a.rows = part;
+        b.rows = part;
+        compare("f32 expansion", a.cols * part * 4, &a, &b, &|m| m.expanded(out.ptr).map(|_| ()))?;
+        compare("f16 expansion", a.cols * part * 2, &a, &b, &|m| m.expanded_half(out.ptr))?;
+        println!("{:?} {}x{} ({}): identical, {} -> {} bytes", t.kind, t.shape[1], t.shape[0], t.name, size(&a), size(&b));
+        checked += 1;
+    }
+    println!("{checked} shapes identical; {:.1} MB saved on those matrices", saved as f64 / 1e6);
+    Ok(())
+}
+
+/// Per 256-weight block: Q4_K / Q5_K {d, dmin: f32, 8 scale bytes, 8 min bytes}, IQ4_XS {d: f32, 8 signed scales}.
+fn compact_nib_scales(kind: Kind, data: &[u8]) -> Vec<u8> {
+    let (_, size) = kind.block();
+    let mut out = Vec::with_capacity(data.len() / size * 24);
+    for b in data.chunks_exact(size) {
+        out.extend_from_slice(&half(b, 0).to_le_bytes());
+        if kind == Kind::Iq4Xs {
+            let high = u16_at(b, 2);
+            for ib in 0..8 {
+                let ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) as u32 | (((high >> (2 * ib)) & 3) << 4);
+                out.push((ls as i32 - 32) as i8 as u8);
+            }
+        } else {
+            out.extend_from_slice(&half(b, 2).to_le_bytes());
+            let (sc, mn): (Vec<u8>, Vec<u8>) = (0..8).map(|j| { let (a, m) = k4_scale_min(j, &b[4..16]); (a as u8, m as u8) }).unzip();
+            out.extend_from_slice(&sc);
+            out.extend_from_slice(&mn);
+        }
+    }
+    out
+}
+
 fn mv_blocks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("ADA_MV_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(384))
@@ -373,9 +473,8 @@ impl Matrix {
                 let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
                 // Preserve the native signed subscales and the exact FP32 block multiplier.
                 // The packed integer and vector-load experiments expect expanded scales.
-                let compact = t.name == "output.weight" && integer.is_none()
-                    && std::env::var_os("ADA_MV_V").is_none()
-                    && compact_head;
+                let compact = (t.name == "output.weight" && compact_head || compact_dense()) && integer.is_none()
+                    && std::env::var_os("ADA_MV_V").is_none();
                 let scales = if compact {
                     let mut packed = Vec::with_capacity(rows * cols / 256 * 20);
                     for block in data.chunks_exact(210) {
@@ -406,6 +505,20 @@ impl Matrix {
                     None => None,
                 };
                 let affine = t.kind != Kind::Iq4Xs && offsets.is_some();
+                // ADA_COMPACT=1: the file's own block scales (24 or 12 bytes per 256 weights instead of 64 or 32);
+                // the kernels form each scale and offset exactly as `convert` does.
+                if compact_dense() && integer.is_none() && std::env::var_os("ADA_MV_V").is_none() && !(affine && staged_nib(cols, false)) {
+                    let scales = upload(&compact_nib_scales(t.kind, data))?;
+                    return Ok(Matrix {
+                        integer,
+                        data: Data::Nibbles { q: upload(&words)?, hi, scales, offsets: None, iq4: t.kind == Kind::Iq4Xs },
+                        cols,
+                        rows,
+                        run: gpu.kernel("mv_nibc")?,
+                        run_many: many(gpu, "mv_nibc_n")?,
+                        expand: gpu.kernel("dequant_nibc")?, expand_half: gpu.kernel("dequant_nibc_h")?,
+                    });
+                }
                 Matrix {
                     integer,
                     data: Data::Nibbles { q: upload(&words)?, hi, scales: upload(&b.scales)?, offsets, iq4: t.kind == Kind::Iq4Xs },
@@ -660,7 +773,8 @@ impl Matrix {
                 &[
                     Arg::Ptr(off(q, c / 2)),
                     Arg::Ptr(hi.as_ref().map_or(0, |h| off(h, c / 8))),
-                    Arg::Ptr(off(scales, c / 32 * 4)),
+                    // c / 32 * 4 bytes a row, or a compact block record per 256 weights
+                    Arg::Ptr(off(scales, scales.bytes / self.rows)),
                     Arg::Ptr(offsets.as_ref().map_or(0, |o| off(o, c / 32 * 4))),
                     Arg::Ptr(x),
                     Arg::Ptr(out),

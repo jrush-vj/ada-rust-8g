@@ -97,6 +97,9 @@ pub struct Cache {
     /// 8 empty slots per layer set aside for the GPU to fill during a token (0 = none), mirrored on the device.
     spares: Vec<u64>,
     spares_mem: Mem,
+    /// Borrowed slots after the pool's own (index `slots + i` is at `extra[i]`): room the attention cache does not use
+    /// yet, given back with `drop_extra` before it is written.
+    extra: Vec<u64>,
 }
 
 impl Cache {
@@ -146,7 +149,68 @@ impl Cache {
             raw_info: None,
             spares: vec![0; 40 * 8],
             spares_mem: Mem::new(40 * 8 * 8)?,
+            extra: Vec::new(),
         })
+    }
+
+    /// The device address of a slot.
+    fn addr(&self, slot: usize) -> u64 {
+        if slot < self.slots { self.mem.ptr + (slot * self.slot_bytes) as u64 } else { self.extra[slot - self.slots] }
+    }
+
+    /// The slot at a device address `addr` returned.
+    fn slot_at(&self, at: u64) -> usize {
+        let end = self.mem.ptr + (self.slots * self.slot_bytes) as u64;
+        if (self.mem.ptr..end).contains(&at) {
+            ((at - self.mem.ptr) as usize) / self.slot_bytes
+        } else {
+            self.slots + self.extra.iter().position(|&a| a == at).expect("a borrowed slot")
+        }
+    }
+
+    /// Own slots and borrowed ones.
+    fn total(&self) -> usize {
+        self.slots + self.extra.len()
+    }
+
+    /// The size of one slot.
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    /// Takes `addrs` (each `slot_bytes` of device memory, unused until `drop_extra`) as extra, empty slots.
+    pub fn add_extra(&mut self, addrs: &[u64]) {
+        assert!(self.extra.is_empty());
+        self.extra.extend_from_slice(addrs);
+        let n = self.total();
+        self.owner.resize(n, None);
+        self.owner_id.resize(n, 0);
+        self.used.resize(n, 0);
+        self.protected.resize(n, false);
+    }
+
+    /// Empties the borrowed slots and gives them back, once nothing on the GPU can still use them.
+    pub fn drop_extra(&mut self, gpu: &Gpu) -> Res<()> {
+        if self.extra.is_empty() {
+            return Ok(());
+        }
+        gpu.sync()?;
+        self.release_spares();
+        for s in self.slots..self.total() {
+            self.detach(s);
+        }
+        self.extra.clear();
+        let n = self.slots;
+        self.owner.truncate(n);
+        self.owner_id.truncate(n);
+        self.used.truncate(n);
+        self.protected.truncate(n);
+        Ok(())
+    }
+
+    /// How many slots are borrowed.
+    pub fn extra(&self) -> usize {
+        self.extra.len()
     }
 
     /// Lends the last slots of the pool, emptied, as `bytes` of plain memory until `give_back`.
@@ -168,14 +232,14 @@ impl Cache {
 
     /// The matrices cached now, outside lent slots (to bring them back with `refill` after a long prompt).
     pub fn holding(&self) -> Vec<(u32, u32, u32)> {
-        self.owner[..self.slots - self.lent].iter().flatten().copied().collect()
+        self.owner[..self.slots - self.lent].iter().chain(&self.owner[self.slots..]).flatten().copied().collect()
     }
 
     /// Brings back those of `keys` that are no longer cached, into empty slots first and then the least recently used
     /// ones that hold none of them. Waits for the copies.
     pub fn refill<'m>(&mut self, gpu: &Gpu, model: &'m Model, keys: &[(u32, u32, u32)], tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
         let want: std::collections::HashSet<_> = keys.iter().copied().collect();
-        let mut victims: Vec<usize> = (0..self.slots - self.lent).filter(|&s| self.owner[s].is_none_or(|o| !want.contains(&o))).collect();
+        let mut victims: Vec<usize> = (0..self.slots - self.lent).chain(self.slots..self.total()).filter(|&s| self.owner[s].is_none_or(|o| !want.contains(&o))).collect();
         victims.sort_by_key(|&s| (self.owner[s].is_some(), self.used[s]));
         let lost: Vec<(u32, u32, u32)> = keys.iter().filter(|k| !self.held.contains_key(k)).copied().collect();
         let mut misses = Vec::new();
@@ -186,7 +250,7 @@ impl Cache {
             let (layer, m, e) = (key.0 as usize, key.1 as usize, key.2 as usize);
             let t = tensor(layer, m);
             let (p, n) = self.raw(model, t, layer, m, e);
-            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
+            misses.push((t.kind, p as usize, n, self.addr(slot)));
         }
         let n = misses.len();
         self.transfer(gpu, MAIN, misses)?;
@@ -273,7 +337,7 @@ impl Cache {
             let t = tensor(layer, m);
             self.attach((layer as u32, m as u32, e as u32), slot);
             let (p, n) = self.raw(model, t, layer, m, e);
-            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
+            misses.push((t.kind, p as usize, n, self.addr(slot)));
         }
         let n = misses.len();
         self.transfer(gpu, MAIN, misses)?;
@@ -287,7 +351,7 @@ impl Cache {
         self.held.insert(key, slot);
         self.owner[slot] = Some(key);
         self.owner_id[slot] = id as u32;
-        self.table[id] = self.mem.ptr + (slot * self.slot_bytes) as u64;
+        self.table[id] = self.addr(slot);
         self.dirty = true;
     }
 
@@ -329,7 +393,7 @@ impl Cache {
             self.detach(slot);
             // reserved: never picked again until filled
             self.used[slot] = u64::MAX;
-            self.spares[i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
+            self.spares[i] = self.addr(slot);
         }
         let spares = std::mem::take(&mut self.spares);
         let r = self.main.ring.send(gpu, self.spares_mem.ptr, &spares);
@@ -350,7 +414,7 @@ impl Cache {
     pub fn release_spares(&mut self) {
         for i in 0..self.spares.len() {
             if self.spares[i] != 0 {
-                let slot = ((self.spares[i] - self.mem.ptr) as usize) / self.slot_bytes;
+                let slot = self.slot_at(self.spares[i]);
                 self.used[slot] = 0;
                 self.spares[i] = 0;
             }
@@ -366,14 +430,14 @@ impl Cache {
             for j in 0..filled {
                 let code = took[il * 8 + j] as u32;
                 let key = (il as u32, code / 256, code % 256);
-                let slot = ((self.spares[il * 8 + j] - self.mem.ptr) as usize) / self.slot_bytes;
+                let slot = self.slot_at(self.spares[il * 8 + j]);
                 self.spares[il * 8 + j] = 0;
                 // the device table already points here
                 let id = (il * 3) as usize * 256 + code as usize;
                 self.held.insert(key, slot);
                 self.owner[slot] = Some(key);
                 self.owner_id[slot] = id as u32;
-                self.table[id] = self.mem.ptr + (slot * self.slot_bytes) as u64;
+                self.table[id] = self.addr(slot);
                 self.misses += 1;
             }
             // a spare taken leaves the later spares of the layer in place: move them to the front
@@ -408,7 +472,7 @@ impl Cache {
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 7;
             self.rng ^= self.rng << 17;
-            let s = (self.rng >> 11) as usize % self.slots;
+            let s = (self.rng >> 11) as usize % self.total();
             if self.used[s] >= self.clock || self.protected[s] {
                 continue;
             }
@@ -418,7 +482,7 @@ impl Cache {
             }
         }
         // Nearly everything sampled was in use: fall back to a full scan for any free slot.
-        best.map(|b| b.1).or_else(|| (0..self.slots).find(|&s| self.used[s] < self.clock && !self.protected[s]))
+        best.map(|b| b.1).or_else(|| (0..self.total()).find(|&s| self.used[s] < self.clock && !self.protected[s]))
     }
 
     /// Starts a group of lookups: no slot returned from here on is evicted until the next call to this.
@@ -615,7 +679,7 @@ impl Cache {
                 // Recent enough to survive until the layer it was fetched for.
                 self.used[slot] = self.clock;
                 let (p, n) = self.raw(model, t, layer, m, e);
-                misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
+                misses.push((t.kind, p as usize, n, self.addr(slot)));
             }
         }
         if misses.is_empty() {
@@ -636,7 +700,7 @@ impl Cache {
                 self.often[id] += 1;
                 if let Some(&slot) = self.held.get(&key) {
                     self.used[slot] = self.clock;
-                    out[m][i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
+                    out[m][i] = self.addr(slot);
                     self.hits += 1;
                     continue;
                 }
@@ -646,7 +710,7 @@ impl Cache {
                 self.detach(slot);
                 self.attach(key, slot);
                 self.used[slot] = self.clock;
-                out[m][i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
+                out[m][i] = self.addr(slot);
                 let (p, n) = self.raw(model, t, layer, m, e);
                 misses.push((t.kind, p as usize, n, out[m][i]));
             }

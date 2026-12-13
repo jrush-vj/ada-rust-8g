@@ -879,6 +879,136 @@ extern "C" __global__ void dequant_nib_h(const unsigned * __restrict__ q, const 
     }
 }
 
+// ---------------------------------------------------------------------------------------- compact 4- and 5-bit dense
+// The nibble kernels above with the file's own block scales instead of an f32 scale (and offset) per 32 weights.
+// Per 256 weights (32 words): Q4_K / Q5_K keep {d, dmin, 8 scale bytes, 8 min bytes} (24 bytes), IQ4_XS {d, 8 signed
+// scales} (12 bytes). scale = d * sc and offset = -(dmin * m) are formed as the loader formed them, the sums in the
+// same order, so every result is bit for bit the expanded kernels' (check-compact-dense compares them).
+static __device__ __forceinline__ void nibc_scale(const unsigned char * __restrict__ p, size_t word, bool iq4, float & s, float & o) {
+    const size_t sb = word >> 5;
+    const int sub = (int) (word >> 2) & 7;
+    if (iq4) {
+        const unsigned char * b = p + sb * 12;
+        s = *(const float *) b * (float) (int) (signed char) b[4 + sub];
+        o = 0.0f;
+    } else {
+        const unsigned char * b = p + sb * 24;
+        const float2 dm = *(const float2 *) b;
+        s = dm.x * (float) b[8 + sub];
+        o = -(dm.y * (float) b[16 + sub]);
+    }
+}
+
+template <bool IQ4>
+static __device__ void mv_nibc_impl(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const unsigned char * __restrict__ scales,
+                                    const float * xs, const float * levels, float * __restrict__ out, int cols, int rows) {
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        const unsigned * row = q + (size_t) r * (cols / 8);
+        const unsigned char * high = hi ? hi + (size_t) r * (cols / 8) : nullptr;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (int i = lane; i < cols / 8; i += 32) {
+            const unsigned w = row[i], h = high ? high[i] : 0u;
+            const float4 a = ((const float4 *) xs)[2 * i], b = ((const float4 *) xs)[2 * i + 1];
+            float s, o;
+            nibc_scale(scales, (size_t) r * (cols / 8) + i, IQ4, s, o);
+            sum += s * nib_dot<IQ4>(w, h, levels, a, b);
+            if (!IQ4) sum += o * (a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w);
+        }
+        const float v = warp_sum(sum);
+        if (lane == 0) out[r] = v;
+    }
+}
+
+extern "C" __global__ void mv_nibc(const unsigned * q, const unsigned char * hi, const unsigned char * scales, const float * offsets,
+                                   const float * x, float * out, int cols, int rows, int iq4) {
+    const float * __restrict__ xs = x;
+    __shared__ float levels[16];
+    if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];
+    __syncthreads();
+    if (iq4) mv_nibc_impl<true>(q, hi, scales, xs, levels, out, cols, rows);
+    else mv_nibc_impl<false>(q, hi, scales, xs, levels, out, cols, rows);
+}
+
+template <int N, bool IQ4>
+static __device__ void mvn_nibc(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const unsigned char * __restrict__ scales,
+                                const float * xs, const float * levels, float * __restrict__ out, int cols, int rows) {
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
+        const unsigned * row = q + (size_t) r * (cols / 8);
+        const unsigned char * high = hi ? hi + (size_t) r * (cols / 8) : nullptr;
+        float acc[N] = {};
+        #pragma unroll 4
+        for (int i = lane; i < cols / 8; i += 32) {
+            const unsigned w = row[i], h = high ? high[i] : 0u;
+            float s, o;
+            nibc_scale(scales, (size_t) r * (cols / 8) + i, IQ4, s, o);
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned n = (w >> (4 * j)) & 15u;
+                v[j] = IQ4 ? levels[n] : small_float(n | (((h >> j) & 1u) << 4));
+            }
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                const float4 a = ((const float4 *) xs)[k * (cols / 4) + 2 * i], b = ((const float4 *) xs)[k * (cols / 4) + 2 * i + 1];
+                const float dot = v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
+                acc[k] += s * dot + (!IQ4 ? o * (a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w) : 0.0f);
+            }
+        }
+        finish_n<N>(acc, out, rows, r, lane);
+    }
+}
+
+#define NIBC_MANY(N)                                                                                               \
+    extern "C" __global__ void mv_nibc_n##N(const unsigned * q, const unsigned char * hi, const unsigned char * scales, \
+                                            const float * offsets, const float * x, int stride, float * out, int cols, int rows, int iq4) { \
+        extern __shared__ __align__(16) float xs[];                                                                \
+        __shared__ float levels[16];                                                                               \
+        if (threadIdx.x < 16) levels[threadIdx.x] = IQ4_LEVELS[threadIdx.x];                                       \
+        stage_n<N>(xs, x, stride, cols);                                                                           \
+        if (iq4) mvn_nibc<N, true>(q, hi, scales, xs, levels, out, cols, rows);                                    \
+        else mvn_nibc<N, false>(q, hi, scales, xs, levels, out, cols, rows);                                       \
+    }
+NIBC_MANY(1)
+NIBC_MANY(2)
+NIBC_MANY(3)
+NIBC_MANY(4)
+#undef NIBC_MANY
+
+extern "C" __global__ void dequant_nibc(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const unsigned char * __restrict__ scales,
+                                        const float * __restrict__ offsets, float * __restrict__ out, int n, int iq4) {
+    GRID_1D(n) {
+        const int word = i / 8, j = i % 8;
+        const unsigned w = q[word], h = hi ? hi[word] : 0u;
+        const unsigned nib = (w >> (4 * j)) & 15u;
+        const float v = iq4 ? IQ4_LEVELS[nib] : small_float(nib | (((h >> j) & 1u) << 4));
+        float s, o;
+        nibc_scale(scales, word, iq4, s, o);
+        out[i] = s * v + (!iq4 ? o : 0.0f);
+    }
+}
+
+extern "C" __global__ void dequant_nibc_h(const unsigned * __restrict__ q, const unsigned char * __restrict__ hi, const unsigned char * __restrict__ scales,
+                                          const float * __restrict__ offsets, __half * __restrict__ out, int n, int iq4) {
+    GRID_1D(n / 8) {
+        const unsigned w = q[i], h = hi ? hi[i] : 0u;
+        float sc, of;
+        nibc_scale(scales, i, iq4, sc, of);
+        if (iq4) of = 0.0f;
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned nib = (w >> (4 * j)) & 15u;
+            v[j] = sc * (iq4 ? IQ4_LEVELS[nib] : small_float(nib | (((h >> j) & 1u) << 4))) + of;
+        }
+        uint4 o;
+        o.x = pack_half2(v[0], v[1]); o.y = pack_half2(v[2], v[3]); o.z = pack_half2(v[4], v[5]); o.w = pack_half2(v[6], v[7]);
+        ((uint4 *) out)[i] = o;
+    }
+}
+
 template <typename S>
 static __device__ __forceinline__ void dequant_six_h_impl(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                          __half * __restrict__ out, int n) {

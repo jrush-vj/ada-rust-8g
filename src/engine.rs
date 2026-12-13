@@ -238,6 +238,8 @@ pub struct Engine<'g> {
     pub(crate) feeding: Vec<u32>,
     /// The block size `feed` cuts the prompt into.
     pub(crate) feed_block: usize,
+    /// Attention ring rows from here on are lent to the expert cache (`window` when none are).
+    kv_lent_from: usize,
     pub(crate) ple_ahead: std::sync::Mutex<Option<(usize, usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     pub(crate) ple_pinned: Option<Pinned>,
     pub(crate) embd_pinned: Option<Pinned>,
@@ -720,7 +722,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -730,6 +732,47 @@ impl<'g> Engine<'g> {
     /// Saves the expert usage counts, for the next start.
     pub fn save_profile(&self) -> Res<()> {
         self.cache.save_profile(&profile_path(self.model))
+    }
+
+    /// Before attention rows up to position `end` (exclusive) are written: takes back lent rows it would reach.
+    pub(crate) fn kv_need(&mut self, end: usize) -> Res<()> {
+        if end.min(self.window) > self.kv_lent_from {
+            self.cache.drop_extra(self.gpu)?;
+            self.kv_lent_from = self.window;
+        }
+        Ok(())
+    }
+
+    /// After a prompt: the attention ring's rows from the conversation's end plus a margin (ADA_KV_MARGIN, default
+    /// 4096 positions) are lent to the expert cache until a later token needs them. ADA_KV_LEND=0 turns it off.
+    pub fn kv_lend(&mut self) -> Res<()> {
+        static ON: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+        let (on, margin) = *ON.get_or_init(|| (std::env::var("ADA_KV_LEND").as_deref() != Ok("0"),
+            std::env::var("ADA_KV_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)));
+        if !on || self.cache.extra() > 0 {
+            return Ok(());
+        }
+        // 1 KB a position in each FP16 key and value ring
+        let from = (self.tokens.len() + margin).next_multiple_of(1024);
+        let rows = self.cache.slot_bytes().div_ceil(1024);
+        if from + rows > self.window {
+            return Ok(());
+        }
+        let mut addrs = Vec::new();
+        for l in &self.layers {
+            if let Mix::Attention { keys, values, .. } = &l.mix {
+                for m in [keys, values] {
+                    let mut row = from;
+                    while row + rows <= self.window {
+                        addrs.push(m.ptr + (row * 1024) as u64);
+                        row += rows;
+                    }
+                }
+            }
+        }
+        self.cache.add_extra(&addrs);
+        self.kv_lent_from = from;
+        Ok(())
     }
 
     /// Forgets the conversation.
@@ -814,6 +857,7 @@ impl<'g> Engine<'g> {
     /// Puts back the state of a `snapshot`.
     pub fn restore(&mut self, s: &Snapshot) -> Res<()> {
         self.end_prompt();
+        self.kv_need(s.tokens.len())?;
         self.forget_far()?;
         let mut parts = s.parts.iter();
         let mut next = || parts.next().ok_or("snapshot does not fit this engine");
@@ -940,6 +984,7 @@ impl<'g> Engine<'g> {
 
     /// Starts a token: the residual becomes four copies of its embedding.
     pub fn embed(&mut self, token: u32) -> Res<()> {
+        self.kv_need(self.tokens.len() + 1)?;
         if self.gpu_route {
             self.cache.prepare_token(self.gpu)?;
             self.s.took.clear()?;

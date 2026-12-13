@@ -208,6 +208,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         }
         "check-stage45" => crate::weights::check_stage45(need()?),
         "check-compact" => crate::weights::check_compact(need()?),
+        "check-compact-dense" => crate::weights::check_compact_dense(need()?),
         "check-dp4a" => crate::weights::check_dp4a(need()?),
         "check-head" => crate::head_check::run(need()?, args.get(2).ok_or("give the capture directory")?),
         "mv-bench" => run::mv_bench(need()?),

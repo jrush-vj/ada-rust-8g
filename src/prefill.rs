@@ -851,6 +851,7 @@ impl Engine<'_> {
         // prompt borrows little and so keeps more experts cached.
         // Attention buffers reach the prompt's end (set by the caller in `prompt_end`), not the whole context.
         let end = self.tokens.len() + n;
+        self.kv_need(end)?;
         let sparse = self.sparse_rows(n);
         if self.batch.as_ref().is_some_and(|b| b.checkpoints.is_some() != self.mtp_check || b.cap < n || b.ctx < end ||
             (!sparse && end > self.window && b.stage.bytes == 0)) {
