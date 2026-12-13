@@ -244,6 +244,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();
         let mut index = crate::spec::Lookup::default();
+        let mut suffix = crate::spec::Suffix::default();
+        let smart = copy && std::env::var("ADA_COPY_MATCH").as_deref() == Ok("1");
         let mut rate = 0.7f64;
         let mut scores = Vec::new();
         let mut times = [0f64; 3];
@@ -271,7 +273,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let before = engine.cache.misses;
             let pos = engine.tokens.len();
             let room = (max_tokens - stats.generated).min(engine.context - pos - 1);
-            let candidates = if lookup { index.predict(&engine.tokens, next, room, engine.eos()) } else { vec![] };
+            let candidates = if smart { suffix.predict(&engine.tokens, next, room, engine.eos()) }
+                else if lookup { index.predict(&engine.tokens, next, room, engine.eos()) }
+                else { vec![] };
             let arm = if cost { controller.choose(!candidates.is_empty()) }
                 else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
                 else { want };

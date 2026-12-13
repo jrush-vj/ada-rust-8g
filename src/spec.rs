@@ -80,6 +80,48 @@ impl Lookup {
     }
 }
 
+/// Index only the current request's committed prompt and accepted history.
+/// Follow a bounded chain so boilerplate with different identifiers can
+/// propose the shared text but stop before an ambiguous branch.
+#[derive(Default)]
+pub struct Suffix {
+    last: HashMap<[u32; 4], usize>,
+    previous: Vec<usize>,
+}
+
+impl Suffix {
+    pub fn predict(&mut self, history: &[u32], token: u32, limit: usize, eos: u32) -> Vec<u32> {
+        if limit == 0 { return Vec::new(); }
+        for i in self.previous.len()..history.len().saturating_sub(4) {
+            let key = history[i..i+4].try_into().unwrap();
+            self.previous.push(self.last.insert(key, i).unwrap_or(usize::MAX));
+        }
+        let Some(&[a,b,c]) = history.last_chunk::<3>() else { return vec![] };
+        let Some(&first) = self.last.get(&[a,b,c,token]) else { return vec![] };
+        let mut pos = first;
+        let mut best = 0;
+        let mut prefix = &history[..0];
+        for _ in 0..16 {
+            let depth = 4 + history[..pos].iter().rev()
+                .zip(history[..history.len()-3].iter().rev()).take(28)
+                .take_while(|(x,y)| x == y).count();
+            let tail = &history[pos+4..];
+            let seq = &tail[..tail.len().min(limit).min(3)];
+            if depth > best {
+                best = depth;
+                prefix = seq;
+            } else if depth == best {
+                let common = prefix.iter().zip(seq).take_while(|(x,y)| x == y).count();
+                prefix = &prefix[..common];
+            }
+            pos = self.previous[pos];
+            if pos == usize::MAX { break; }
+        }
+        if best < 6 { return vec![]; }
+        prefix.iter().copied().take_while(|&v| v != eos).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +151,25 @@ mod tests {
             }
         }
         assert_eq!(c.choose(false), 0);
+    }
+
+    #[test]
+    fn suffix_rejects_ambiguous_tokens() {
+        let mut s = Suffix::default();
+        let history = [1,2,3,4,5,6,7,8,10, 1,2,3,4,5,6,7,8,11, 1,2,3,4,5];
+        assert_eq!(s.predict(&history,6,3,99), [7,8]);
+        assert_eq!(s.predict(&history,6,1,99), [7]);
+        assert_eq!(s.predict(&history,6,3,8), [7]);
+        assert!(s.predict(&history,6,0,99).is_empty());
+        assert!(s.predict(&history,12,3,99).is_empty());
+    }
+
+    #[test]
+    fn suffix_prefers_longer_match_and_never_reads_uncommitted_tokens() {
+        let mut s = Suffix::default();
+        let history = [0,1,2,3,4,5,6,7,8,9, 20,1,2,3,4,5,6,11,12,13, 0,1,2,3,4,5];
+        assert_eq!(s.predict(&history,6,3,99), [7,8,9]);
+        assert!(Suffix::default().predict(&[1,2,3,4,5,1,2,3],4,3,99).is_empty());
     }
 
     #[test]
