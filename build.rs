@@ -43,6 +43,19 @@ fn main() {
     let ggml = env::var("GGML_LIB").unwrap_or_else(|_| format!("{}/llama-builds/qwen4/lib", env::var("HOME").unwrap()));
     let ggml_src = env::var("GGML_SRC").unwrap_or_else(|_| format!("{}/src/llama-qwen4/ggml", env::var("HOME").unwrap()));
 
+    // Optional, CLI-only tracing. Normal builds do not require CUPTI.
+    if env::var_os("CARGO_FEATURE_ACTIVITY").is_some() {
+        let obj = out.join("activity.o");
+        run(Command::new("g++").args(["-std=c++17", "-O2", "-fPIC", "-c", "tools/activity.cpp", "-I"])
+            .arg(format!("{cuda}/include")).arg("-o").arg(&obj));
+        run(Command::new("ar").arg("rcs").arg(out.join("libactivity.a")).arg(obj));
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=activity");
+        println!("cargo:rustc-link-lib=cupti");
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rerun-if-changed=tools/activity.cpp");
+    }
+
     // GPU kernels: Ada only (sm_89), loaded at run time through the driver API.
     run(Command::new(format!("{cuda}/bin/nvcc"))
         .args(["-arch=sm_89", "-O3", "--use_fast_math", "-fatbin", "-I", "kernels", "-I"])

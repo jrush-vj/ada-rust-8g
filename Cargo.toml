@@ -5,6 +5,9 @@ edition = "2021"
 description = "Inference engine for RTX 40 (Ada) laptops"
 license = "MIT"
 
+[features]
+activity = []
+
 [dependencies]
 fancy-regex = "0.14"
 libc = "0.2"

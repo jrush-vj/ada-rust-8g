@@ -167,6 +167,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     let mut logits = vec![0f32; engine.vocab];
     let mut sampler = Sampler::new();
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
+    #[cfg(feature = "activity")]
+    let activity_prompt = activity::timestamp();
     let start = Instant::now();
     // ADA_KPROF_PROMPT=1: kernel times of the prompt, per token
     let prompt_timing = std::env::var_os("ADA_KPROF_PROMPT").is_some();
@@ -196,6 +198,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             eprintln!("  {name:24} {:8.0} launches {:7.2} us per token", *count as f64, ms * 1e3 / n);
         }
     }
+    #[cfg(feature = "activity")]
+    let activity_decode = activity::timestamp();
     let start = Instant::now();
     let timing = std::env::var_os("ADA_KPROF").is_some();
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
@@ -388,6 +392,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    #[cfg(feature = "activity")]
+    activity::finish(activity_prompt, activity_decode)?;
     if trace {
         eprintln!("ADA_TOKENS {}", serde_json::json!({"offset_us":token_us}));
         let mut delta = counters(engine);
@@ -454,7 +460,41 @@ fn turn(role: &str) -> (String, &'static str) {
     }
 }
 
+#[cfg(feature = "activity")]
+mod activity {
+    use crate::cuda::Res;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" {
+        fn ada_trace_start() -> bool;
+        fn ada_trace_clock() -> u64;
+        fn ada_trace_finish(prompt: u64, decode: u64, end: u64) -> bool;
+    }
+    pub fn start() -> Res<()> {
+        // SAFETY: the single-request CLI registers callbacks before creating the CUDA context.
+        if !unsafe { ada_trace_start() } { return Err("CUPTI unavailable".into()); }
+        ACTIVE.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn timestamp() -> u64 {
+        // SAFETY: CUPTI is initialized when active and returns a scalar timestamp.
+        if ACTIVE.load(Ordering::Relaxed) { unsafe { ada_trace_clock() } } else { 0 }
+    }
+    pub fn finish(prompt: u64, decode: u64) -> Res<()> {
+        if ACTIVE.load(Ordering::Relaxed) {
+            // SAFETY: callback data is owned and synchronized within the collector.
+            if !unsafe { ada_trace_finish(prompt, decode, timestamp()) } {
+                return Err("incomplete CUPTI activity trace".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[String]) -> Res<()> {
+    #[cfg(feature = "activity")]
+    if std::env::var("ADA_ACTIVITY").as_deref() == Ok("1") { activity::start()?; }
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
