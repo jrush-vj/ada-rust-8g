@@ -1,5 +1,30 @@
 # ada: an inference engine for RTX 40 laptops
 
+## Resume here · December 13, 2026
+
+**Benchmarks stopped by request.** The original 55 W service is back online.
+No experimental binary was deployed. Read [CLAUDE.md](CLAUDE.md) first for
+the exact resume steps, then the [performance tables and commands](docs/standalone.md)
+and [machine-readable results](bench/results/2026-12-13-lookup/standalone.csv).
+
+| GSQ IQ3_XXS workload | ADA revision | Prefill tok/s | Decode tok/s | Repetitions |
+|---|---|---:|---:|---:|
+| Python, 256 generated tokens | bbf8fb1 conventional | 111.35 | 54.28 | 5 |
+| Story, 256 generated tokens | bbf8fb1 conventional | 116.23 | 57.15 | 5 |
+| Full Rust edit | bbf8fb1 conventional | 534.43 | 55.58 | 5 |
+| Full Rust edit | bbf8fb1 lookup | 538.84 | 71.84 | 5 |
+| 16K retrieval | bbf8fb1 tuned prompt | 1,682.80 | 52.51 | 3 |
+| 128,882-token retrieval | 3b3ee9c QSA scan | 1,600.56 | 40.41 | 1 |
+
+All prompt requests were uncached. The 16K first decode was 43.36 tok/s.
+Long-context comparisons use fresh servers. The 256K rerun was interrupted.
+Next, isolate the serial logit drift with the staged dense path disabled
+and enabled on the same binary, then time it if it passes. Complete paired
+128K and 256K QSA trials. Leave the dense and QSA experiments off by default.
+Avoid repeating the reverted state swap and pageable-expert cache experiments.
+
+## Project
+
 Target: Qwen4-35B-A3B (GSQ IQ3_XXS) on an i7-13650HX + RTX 4060 Laptop 8 GB + 24 GB DDR5, with higher prefill
 and decode speed than Vibed Strata.
 
@@ -14,6 +39,13 @@ reached 54.41 and 57.31 tok/s. The compact Q6 output matrix frees 83.36 MiB for 
 It reconstructs the original scales and is still opt-in. Use the
 [experiment status and validation order](docs/optimization-roadmap.md) before enabling other paths.
 Dense DP4A changes logits and generated text.
+
+For edits that reproduce most of the input, the optional [standalone lookup
+path](docs/standalone.md) verified the complete 423-token Rust edit at 71.84 tok/s
+versus 55.58 conventionally. All ten completions matched. It increased p95
+streaming gaps and did not generalize to ordinary code generation. Keep
+conventional decode as the default. The [24 configurations](bench/results/2026-12-13-lookup/screens.svg)
+cover separate decode, verification and prefill tests.
 
 The [128K and 256K comparison](docs/long-context-variants.md) covers all three local Qwen4
 quantizations on both engines, including the large disk-read cost of Q4_K_XL.
