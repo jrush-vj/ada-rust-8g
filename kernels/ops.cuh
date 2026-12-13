@@ -566,6 +566,52 @@ extern "C" __global__ void mix_up(const float * __restrict__ lo, const int * __r
     }
 }
 
+// mix_up for an up matrix in Q6_K (UD-IQ4_XS keeps its mixers' up projections in Q6_K): the same as mix_up, each lane
+// decoding one word (8 weights) of the row's 32. S is float (a scale per 16) or CompactSix (the file's block scales).
+template <typename S>
+static __device__ void mix_up_six_impl(const float * __restrict__ lo, const unsigned * __restrict__ q, const unsigned short * __restrict__ hi,
+                                       const S * __restrict__ scales, const float * __restrict__ xn, float * __restrict__ mixed,
+                                       float * __restrict__ inject) {
+    __shared__ __align__(16) float ls[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const float v = (lo[i] + lo[260 + i] + lo[520 + i] + lo[780 + i]) * 0.25f;
+        ls[i] = v / (1.0f + expf(-v));
+    }
+    if (blockIdx.x == 0 && threadIdx.x < 4) {
+        const int i = 256 + threadIdx.x;
+        inject[threadIdx.x] = (lo[i] + lo[260 + i] + lo[520 + i] + lo[780 + i]) * 0.25f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    const float4 a = ((const float4 *) ls)[2 * lane], b = ((const float4 *) ls)[2 * lane + 1];
+    for (int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; j < 2048; j += step) {
+        float g[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const size_t r = (size_t) s * 2048 + j;
+            float v[8];
+            six_values(q[r * 32 + lane], hi[r * 32 + lane], six_scale(scales, r * 16 + (lane >> 1)), v);
+            g[s] = warp_sum(v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w);
+        }
+        if (lane == 0) {
+            float m = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) m += xn[s * 2048 + j] / (1.0f + expf(-g[s]));
+            mixed[j] = m * 0.25f;
+        }
+    }
+}
+
+extern "C" __global__ void mix_up_six(const float * lo, const unsigned * q, const unsigned short * hi, const float * scales,
+                                      const float * xn, float * mixed, float * inject) {
+    mix_up_six_impl(lo, q, hi, scales, xn, mixed, inject);
+}
+
+extern "C" __global__ void mix_up_compact(const float * lo, const unsigned * q, const unsigned short * hi, const CompactSix * scales,
+                                          const float * xn, float * mixed, float * inject) {
+    mix_up_six_impl(lo, q, hi, scales, xn, mixed, inject);
+}
+
 // The shared expert's input half: h = silu(gate . x) * (up . x) for its 512 rows (8-bit, a scale per 32), and the gate
 // weight pick . x (f32). One warp per row; the last warp task is the pick.
 extern "C" __global__ void shared_in(const float * __restrict__ x, const int * __restrict__ gq, const float * __restrict__ gs,

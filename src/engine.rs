@@ -440,7 +440,7 @@ const KERNELS: &[&str] = &[
     "fetch_missing",
     "route_gpu",
     "shared_in",
-    "mix_down", "mix_up",
+    "mix_down", "mix_up", "mix_up_six", "mix_up_compact",
     "attn_scores_old", "attn_apply_old",
     "conv4_in", "delta_fused", "rms_gate", "combine_moe",
     "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "hc_combine_rms", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "conv_strided", "conv_save", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
@@ -944,6 +944,12 @@ impl<'g> Engine<'g> {
         if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
             self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(s.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
             return self.run("mix_up", 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.inject.ptr)]);
+        }
+        // UD-IQ4_XS: an 8-bit down matrix and a Q6_K up matrix, still in two fused kernels.
+        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
+            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(s.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
+            let up = if compact { "mix_up_compact" } else { "mix_up_six" };
+            return self.run(up, 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.inject.ptr)]);
         }
         self.norm(s.res.ptr, m.norm.ptr, s.xn.ptr, WIDE, D, WIDE)?;
         m.down.mul(s.xn.ptr, s.lo.ptr)?;

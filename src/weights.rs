@@ -310,13 +310,14 @@ fn staged_nib(cols: usize, multi: bool) -> bool {
         (mode == "1" || mode == if multi { "many" } else { "single" })
 }
 
-/// ADA_COMPACT=1: every Q4_K, Q5_K, IQ4_XS and Q6_K matrix keeps the file's block scales (see `compact_nib_scales`).
+/// On by default (ADA_COMPACT=0 turns it off): every Q4_K, Q5_K, IQ4_XS and Q6_K matrix keeps the file's block scales
+/// (see `compact_nib_scales`). check-compact-dense finds every shape of all three Qwen4 files bit for bit identical.
 fn compact_dense() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match COMPACT_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => *ON.get_or_init(|| std::env::var("ADA_COMPACT").as_deref() == Ok("1")),
+        _ => *ON.get_or_init(|| std::env::var("ADA_COMPACT").as_deref() != Ok("0")),
     }
 }
 
@@ -609,6 +610,15 @@ impl Matrix {
     pub fn f32(&self) -> Option<u64> {
         match &self.data {
             Data::Full(w) => Some(w.ptr),
+            _ => None,
+        }
+    }
+
+    /// (low words, high bits, scales, compact) of a Q6_K matrix, for the fused kernels. `compact`: the scales are the
+    /// file's block records (CompactSix), else an f32 per 16 weights.
+    pub fn six(&self) -> Option<(u64, u64, u64, bool)> {
+        match &self.data {
+            Data::Six { q, hi, scales } => Some((q.ptr, hi.ptr, scales.ptr, scales.bytes == self.rows * self.cols / 256 * 20)),
             _ => None,
         }
     }
