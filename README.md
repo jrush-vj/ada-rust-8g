@@ -15,6 +15,12 @@ It reconstructs the original scales and is still opt-in. Use the
 [experiment status and validation order](docs/optimization-roadmap.md) before enabling other paths.
 Dense DP4A changes logits and generated text.
 
+The [128K and 256K comparison](docs/long-context-variants.md) covers all three local Qwen4
+quantizations on both engines, including the large disk-read cost of Q4_K_XL.
+`ADA_NATIVE_EXPERTS=1` enables experimental native expert kernels for UD-IQ4_XS
+and UD-Q4_K_XL. Leave it unset for GSQ. A separate 100 W test hit thermal throttling
+on the long prompt. The standard benchmark still requires a 55 W limit.
+
 On 16,384 tokens of repository text, the optional combination
 `ADA_COMBINE_RMS=1 ADA_DIRECT_CONV=1 ADA_REUSE_HALF=1` improved median uncached prefill
 from 1,630 to 1,692 tok/s. The test covered three requests per configuration.
