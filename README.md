@@ -87,6 +87,12 @@ ada serve MODEL.gguf 127.0.0.1:8096        # /v1/chat/completions, streamed or n
 
 Environment: `ADA_CACHE_MB` fixes the expert cache size (default: free VRAM), `ADA_BLOCK` the prompt block (default
 8192, reduced to fit the VRAM budget), `ADA_DENSE32=1` selects the FP32 dense prompt path, `ADA_PROFILE=1` prints time per part.
+
+For an explicit `ADA_BLOCK` divisible by 256, ADA tries that size first and falls back to smaller blocks if needed.
+For example, `ADA_BLOCK=5632` can process 16,384 tokens in three passes on Q4_K_XL where automatic sizing picks
+5,120 and needs four. Changing block boundaries can change the generated text at temperature zero.
+See the [matched prefill tests](docs/native-prefill.md) for the performance and retrieval results.
+
 Use `ADA_MTP=1` and request `qwen4-ada-mtp` to enable chained drafting. `ADA_MTP_DRAFTS=1`, `2` or `3`
 fixes the depth. Omitting it uses the acceptance-based policy. With a smaller GPU window than the context,
 MTP remains off unless the experimental tiered path is enabled.

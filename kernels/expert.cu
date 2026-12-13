@@ -536,13 +536,14 @@ TC2_KERNELS(iq1_m, Iq1m)
 // slice is decoded straight from the block (the GGUF decoders of ExpertRead<NativeExpert<F>>, which read the block's
 // bytes through L1), with no staging of packed words.
 
-// The 32 weights of sub-block `sub` (0..7) of one native 256-weight block, as llama.cpp's dequantizers give them. One
-// thread per sub-block: the block's scales are read once, the quants with wide loads where the block is aligned
-// (IQ4_XS 8 bytes, Q4_K and Q5_K 16 bytes; Q6_K's 210-byte blocks are only 2-byte aligned, so bytes).
-template <int F>
-static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, int sub, const int * grid, float * v) {
+// Decode a 32-weight GGUF sub-block, or one aligned half of it for the down projection.
+// Adjacent lanes take consecutive halves so their quant loads can share cache lines.
+template <int F, int CNT>
+static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, int sub, int lo, const int * grid, float * v) {
+    static_assert(CNT == 16 || CNT == 32);
     auto f16 = [](const uint8_t * p) { return __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(p))); };
     if constexpr (F == 23) {                                           // IQ4_XS: d, scales_h, scales_l[4], qs[128]
+        // byte j of the sub-block holds weight j (low nibble) and weight j + 16 (high nibble)
         const int hi = b[2] | (int(b[3]) << 8);
         const int ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 15) | (((hi >> (2 * sub)) & 3) << 4);
         const float d = f16(b) * (ls - 32);
@@ -550,10 +551,9 @@ static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, 
         const uint2 q1 = *reinterpret_cast<const uint2 *>(b + 16 + 16 * sub);
         const uint32_t w[4] = {q0.x, q0.y, q1.x, q1.y};
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t byte = (w[j / 4] >> (8 * (j % 4))) & 255;
-            v[j] = d * grid[byte & 15];
-            v[j + 16] = d * grid[byte >> 4];
+        for (int l = 0; l < CNT; ++l) {
+            const uint32_t byte = (w[(l % 16) / 4] >> (8 * (l % 4))) & 255;
+            v[l] = d * grid[l + lo < 16 ? byte & 15 : byte >> 4];
         }
     } else if constexpr (F == 12 || F == 13) {                         // Q4_K / Q5_K: d, dmin, scales[12], (qh[32]), qs[128]
         const uint8_t * s = b + 4;
@@ -561,15 +561,18 @@ static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, 
         const int mn = sub < 4 ? s[sub + 4] & 63 : (s[sub + 4] >> 4) | ((s[sub] >> 6) << 4);
         const float d = f16(b) * sc, m = f16(b + 2) * mn;
         const uint8_t * qs = b + (F == 13 ? 48 : 16) + 32 * (sub / 2);
-        const uint4 a0 = *reinterpret_cast<const uint4 *>(qs), a1 = *reinterpret_cast<const uint4 *>(qs + 16);
-        const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-        uint32_t h[8] = {};
-        if constexpr (F == 13) {
-            const uint4 c0 = *reinterpret_cast<const uint4 *>(b + 16), c1 = *reinterpret_cast<const uint4 *>(b + 32);
-            h[0] = c0.x; h[1] = c0.y; h[2] = c0.z; h[3] = c0.w; h[4] = c1.x; h[5] = c1.y; h[6] = c1.z; h[7] = c1.w;
+        uint32_t w[CNT / 4], h[CNT / 4];
+        #pragma unroll
+        for (int k = 0; k < CNT / 16; ++k) {
+            const uint4 a = *reinterpret_cast<const uint4 *>(qs + lo + 16 * k);
+            w[4 * k] = a.x; w[4 * k + 1] = a.y; w[4 * k + 2] = a.z; w[4 * k + 3] = a.w;
+            if constexpr (F == 13) {
+                const uint4 c = *reinterpret_cast<const uint4 *>(b + 16 + lo + 16 * k);
+                h[4 * k] = c.x; h[4 * k + 1] = c.y; h[4 * k + 2] = c.z; h[4 * k + 3] = c.w;
+            }
         }
         #pragma unroll
-        for (int l = 0; l < 32; ++l) {
+        for (int l = 0; l < CNT; ++l) {
             int q = (((w[l / 4] >> (8 * (l % 4))) & 255) >> (4 * (sub % 2))) & 15;
             if constexpr (F == 13) q |= ((((h[l / 4] >> (8 * (l % 4))) & 255) >> sub) & 1) << 4;
             v[l] = d * q - m;
@@ -577,33 +580,34 @@ static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, 
     } else {                                                           // Q6_K: ql[128], qh[64], scales[16], d
         static_assert(F == 14);
         const int n = sub / 4, part = sub % 4;
-        // A block is 210 bytes, so only 2-byte aligned: each 32-byte run is read as five aligned 8-byte words and
-        // shifted into place (12 loads for the sub-block instead of 34 two-byte ones). The words read past a run stay
-        // inside the block (ql ends by byte 136 of it, qh by 200).
-        auto load32 = [](const uint8_t * p, uint32_t (&out)[8]) {
+        // A block is 210 bytes, so only 2-byte aligned: each run of CNT bytes is read as aligned 8-byte words and
+        // shifted into place (12 loads for a whole sub-block instead of 34 two-byte ones). The words read past a run
+        // stay inside the block (ql ends by byte 136 of it, qh by 200).
+        auto load = [](const uint8_t * p, uint32_t (&out)[CNT / 4]) {
+            constexpr int W = CNT / 8 + 1;
             const uint64_t * a = reinterpret_cast<const uint64_t *>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(7));
             const int r = 8 * int(reinterpret_cast<uintptr_t>(p) & 7);
-            uint64_t w[5];
+            uint64_t w[W];
             #pragma unroll
-            for (int i = 0; i < 5; ++i) w[i] = a[i];
+            for (int i = 0; i < W; ++i) w[i] = a[i];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < W - 1; ++j) {
                 const uint64_t s = r ? (w[j] >> r) | (w[j + 1] << (64 - r)) : w[j];
                 out[2 * j] = uint32_t(s);
                 out[2 * j + 1] = uint32_t(s >> 32);
             }
         };
-        uint32_t lw[8], hw[8];
-        load32(b + 64 * n + 32 * (part % 2), lw);
-        load32(b + 128 + 32 * n, hw);
+        uint32_t lw[CNT / 4], hw[CNT / 4];
+        load(b + 64 * n + 32 * (part % 2) + lo, lw);
+        load(b + 128 + 32 * n + lo, hw);
         const unsigned short s2 = *reinterpret_cast<const unsigned short *>(b + 192 + 8 * n + 2 * part);
         const float d = f16(b + 208), d0 = d * int8_t(s2 & 255), d1 = d * int8_t(s2 >> 8);
         #pragma unroll
-        for (int l = 0; l < 32; ++l) {
+        for (int l = 0; l < CNT; ++l) {
             const int lb = (lw[l / 4] >> (8 * (l % 4))) & 255, hb = (hw[l / 4] >> (8 * (l % 4))) & 255;
-            const int lo = part < 2 ? lb & 15 : lb >> 4;
-            const int q = (lo | (((hb >> (2 * part)) & 3) << 4)) - 32;
-            v[l] = (l < 16 ? d0 : d1) * q;
+            const int nibble = part < 2 ? lb & 15 : lb >> 4;
+            const int q = (nibble | (((hb >> (2 * part)) & 3) << 4)) - 32;
+            v[l] = (l + lo < 16 ? d0 : d1) * q;
         }
     }
 }
@@ -649,20 +653,26 @@ static __device__ __forceinline__ void tc2n_grouped(const uint64_t * w0, const u
 
     issue(0);
     for (int ks = 0; ks < nk; ++ks) {
-        const int st = ks % 2, sb = (ks * T2_K) / 256, part = ((ks * T2_K) % 256) / 8;
+        const int st = ks % 2, sb = (ks * T2_K) / 256;
+        // A tall gate/up tile already uses all 256 threads. Down has half as many rows.
+        constexpr int LANES = DOWN ? 2 : 1, CNT = T2_K / LANES;
+        static_assert(NMAT * ROWS * LANES <= 256);
+        const int idx = tid / LANES, lo = (tid % LANES) * CNT;
+        // Decode into registers while the input tile is in flight. The first barrier protects
+        // the previous iteration's readers of A, so only publish these weights after it.
+        float v[CNT];
+        if (idx < NMAT * ROWS) {
+            const int m = idx / ROWS, row = idx % ROWS;
+            const uint8_t * blk = reinterpret_cast<const uint8_t *>(wm[m]) + ((size_t) (r0 + row) * nsb + sb) * Read::BYTES;
+            decode32<F, CNT>(blk, ks % (256 / T2_K), lo, grid, v);
+        }
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
         if (ks + 1 < nk) issue(ks + 1);
-        // decode: one thread per (matrix, row): the 32 weights of this slice, which is one sub-block of the native block
-        (void) part;
-        for (int i = tid; i < NMAT * ROWS; i += blockDim.x) {
-            const int m = i / ROWS, row = i % ROWS;
-            const uint8_t * blk = reinterpret_cast<const uint8_t *>(wm[m]) + ((size_t) (r0 + row) * nsb + sb) * Read::BYTES;
-            float v[32];
-            decode32<F>(blk, ks % (256 / T2_K), grid, v);
-            uint4 * dst = (uint4 *) (A + (m * ROWS + row) * T2_LD);
+        if (idx < NMAT * ROWS) {
+            uint4 * dst = (uint4 *) (A + idx * T2_LD + lo);
             #pragma unroll
-            for (int q = 0; q < 4; ++q) {
+            for (int q = 0; q < CNT / 8; ++q) {
                 uint4 o;
                 o.x = pack_half2(v[8 * q], v[8 * q + 1]); o.y = pack_half2(v[8 * q + 2], v[8 * q + 3]);
                 o.z = pack_half2(v[8 * q + 4], v[8 * q + 5]); o.w = pack_half2(v[8 * q + 6], v[8 * q + 7]);

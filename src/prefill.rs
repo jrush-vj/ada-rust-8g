@@ -167,7 +167,21 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use super::balance;
+    use super::{balance, prompt_capacity};
+
+    #[test]
+    fn explicit_prompt_block_can_fit_between_default_sizes() {
+        // A 16K prompt needs four passes at 5120, but only three at 5632.
+        let default = prompt_capacity(8192, |n| n <= 5800);
+        let requested = prompt_capacity(5632, |n| n <= 5800);
+        assert_eq!(default, 5120);
+        assert_eq!(requested, 5632);
+        assert_eq!(16384usize.div_ceil(requested), 3);
+        assert_eq!(prompt_capacity(5632, |n| n <= 5200), 5120);
+        assert_eq!(prompt_capacity(5632, |n| n <= 4096), 4096);
+        assert_eq!(prompt_capacity(8192, |_| true), 8192);
+        assert_eq!(prompt_capacity(4, |_| true), 4);
+    }
 
     #[test]
     fn capacities_and_pass_counts() {
@@ -265,6 +279,17 @@ impl Qsa {
 
 fn at(m: &Mem, floats: usize) -> u64 {
     m.ptr + (floats * 4) as u64
+}
+
+// Try an explicitly requested, 256-aligned block before rounding down to the
+// standard capacities. Batch allocation rounds to 256 tokens. Keep automatic
+// sizing on the existing ladder since different block boundaries can change logits.
+fn prompt_capacity(limit: usize, fits: impl Fn(usize) -> bool) -> usize {
+    std::iter::once(limit)
+        .filter(|n| n.is_multiple_of(256))
+        .chain([7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter().filter(|&n| n < limit))
+        .find(|&n| fits(n))
+        .unwrap_or(256.min(limit))
 }
 
 // Preserve the number of passes while avoiding a tiny final block. The
@@ -1132,14 +1157,12 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// The block size for a prompt ending at `end`: the largest of block_size(), 2048, 1024, ... whose buffers the expert
-    /// cache can lend (bigger blocks decode each expert's weights for more tokens at once).
+    /// Largest preferred prompt block whose buffers fit in the expert cache at `end`.
     pub fn prompt_block(&self, end: usize) -> usize {
         let ctx = end.next_multiple_of(256).min(self.context);
         let stage = if ctx > self.window { ctx } else { 0 };
         let fits = |size: usize| Batch::size(ctx, size, stage) <= self.cache.lendable();
-        let cap = [8192, 7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter()
-            .filter(|&s| s <= block_size()).find(|&s| fits(s)).unwrap_or(256).min(block_size());
+        let cap = prompt_capacity(block_size(), fits);
         if crate::flags::is("ADA_BALANCE", "1") {
             balance(end.saturating_sub(self.tokens.len()), cap)
         } else { cap }
