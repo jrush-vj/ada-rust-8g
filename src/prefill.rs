@@ -81,6 +81,9 @@ pub struct Batch {
     /// Past the GPU window: one layer's keys and values of every position up to the prompt's end, in FP16, staged from
     /// both tiers before its attention (empty otherwise).
     stage: Mem,
+    /// Valid only between the verification launch and end_prompt. Either
+    /// points into the verifier or borrows slots past the end of this batch.
+    pub(crate) checkpoints: Option<u64>,
     /// Tokens the buffers hold.
     cap: usize,
     /// Positions the attention buffers reach (the prompt's end, rounded up), at most the context.
@@ -155,6 +158,7 @@ impl Batch {
             qsa: alloc(Qsa::new(block, context).bytes)?,
             stage: alloc(stage * 512 * 2 * 2)?,
             rstd: alloc(block * HC * 4)?,
+            checkpoints: None,
             cap: block,
             ctx: context,
         })
@@ -848,7 +852,7 @@ impl Engine<'_> {
         // Attention buffers reach the prompt's end (set by the caller in `prompt_end`), not the whole context.
         let end = self.tokens.len() + n;
         let sparse = self.sparse_rows(n);
-        if self.batch.as_ref().is_some_and(|b| b.cap < n || b.ctx < end ||
+        if self.batch.as_ref().is_some_and(|b| b.checkpoints.is_some() != self.mtp_check || b.cap < n || b.ctx < end ||
             (!sparse && end > self.window && b.stage.bytes == 0)) {
             self.end_prompt();
         }
@@ -862,14 +866,24 @@ impl Engine<'_> {
                 self.before_prompt = Some(self.cache.holding());
             }
             let stage = if ctx > self.window && !sparse { ctx } else { 0 };
-            let base = self.cache.lend(Batch::size(ctx, cap, stage))?;
-            self.batch = Some(Batch::carve(ctx, base, cap, stage));
+            let bytes = Batch::size(ctx, cap, stage);
+            let verifier = self.verifier.as_ref().filter(|_| self.mtp_check);
+            let extra = if verifier.is_some_and(|v| v.states.is_none()) {
+                crate::engine::mtp::Verifier::STATE_BYTES
+            } else { 0 };
+            let base = self.cache.lend(bytes + extra)?;
+            let mut batch = Batch::carve(ctx, base, cap, stage);
+            batch.checkpoints = verifier.map(|v| v.states.as_ref().map_or(base + bytes as u64, |s| s.ptr));
+            self.batch = Some(batch);
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
             self.cache.protect_for_prompt(3 * 768);
         }
         let b = self.batch.take().ok_or("batch buffers missing")?;
         let pos = self.tokens.len();
-        let done = self.run_block(&b, tokens, out.is_some()).and_then(|()| match out {
+        self.save_states.set(b.checkpoints.unwrap_or(0));
+        let result = self.run_block(&b, tokens, out.is_some());
+        self.save_states.set(0);
+        let done = result.and_then(|()| match out {
             Some(out) => {
                 // The head works on one token: hand it the last one's residual.
                 self.each("copy_f32", WIDE, &[Arg::Ptr(at(&b.res, (n - 1) * WIDE)), Arg::Ptr(self.residual_ptr()), Arg::I32(WIDE as i32)])?;

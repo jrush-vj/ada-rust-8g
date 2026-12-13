@@ -50,18 +50,20 @@ pub(crate) struct Verifier {
     pub hk: Mem,
     pub logitsk: Mem,
     mixedk: Mem,
-    states: Mem,
+    pub(crate) states: Option<Mem>,
     undo: Option<Mem>,
 }
 
 impl Verifier {
+    pub(crate) const STATE_BYTES: usize = (CHECK - 1) * (LAYERS - LAYERS / 4) * 32 * 128 * 128 * 4;
+
     pub fn new(context: usize, window: usize, vocab: usize, draft: bool) -> Res<Self> {
-        let deltas = (0..LAYERS).filter(|il| il % 4 != 3).count();
+        let borrow = !draft && std::env::var("ADA_LEND_CHECK").as_deref() == Ok("1");
         Ok(Self {
             hk: zeroed(CHECK * WIDE)?,
             logitsk: zeroed(CHECK * vocab)?,
             mixedk: zeroed(CHECK * D)?,
-            states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
+            states: if borrow { None } else { Some(zeroed(Self::STATE_BYTES / 4)?) },
             undo: if window < context {
                 Some(Mem::new((LAYERS / 4 + usize::from(draft)) * CHECK * 2048)?)
             } else { None },
@@ -236,12 +238,10 @@ impl Engine<'_> {
     pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<f32>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
-        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
-        self.save_states.set(states);
+        if self.verifier.is_none() { return Err("verification is off".into()); }
         self.mtp_check = true;
         self.check_n = n;
         let done = self.prefill_block(tokens, None);
-        self.save_states.set(0);
         self.mtp_check = false;
         done?;
         // the trailing drafts the check dropped get no scores
@@ -295,7 +295,8 @@ impl Engine<'_> {
         if kept >= n {
             return Ok(());
         }
-        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
+        let states = self.batch.as_ref().and_then(|b| b.checkpoints)
+            .ok_or("rollback outside a verification batch")?;
         self.mtp_ring(self.tokens.len() - n, kept, n, true)?;
         let one = 32 * 128 * 128;
         let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
