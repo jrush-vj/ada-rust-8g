@@ -80,6 +80,52 @@ pub fn check_compact(path: &str) -> Res<()> {
     Ok(())
 }
 
+/// Compare both launch families on real weights with nonuniform inputs and a padded stride.
+pub fn check_stage45(path: &str) -> Res<()> {
+    if std::env::var("ADA_NIB_STAGE").as_deref() != Ok("1") {
+        return Err("set ADA_NIB_STAGE=1".into());
+    }
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let mut shapes = Vec::new();
+    let mut failed = false;
+    for t in model.order.iter().map(|k| &model.tensors[k]) {
+        if !matches!(t.kind, Kind::Q4K | Kind::Q5K) || t.shape.len() != 2 ||
+            !staged_nib(t.shape[0], true) || t.shape[1] > 32768 { continue; }
+        let key = (t.kind, t.shape[0], t.shape[1]);
+        if shapes.contains(&key) { continue; }
+        shapes.push(key);
+        let mut m = Matrix::load(&gpu, &model, t)?;
+        if m.integer.is_some() { return Err("unset ADA_DP4A".into()); }
+        let stride = m.cols + 16;
+        let input = Mem::new(4 * stride * 4)?;
+        let out = Mem::new(4 * m.rows * 4)?;
+        let raw: Vec<f32> = (0..4*stride).map(|i| ((i as f32 * 0.7081).sin() * 23.).cos()).collect();
+        input.write(0, &raw)?;
+        let run = |w: &Matrix| -> Res<Vec<Vec<f32>>> {
+            let mut all = Vec::new();
+            for n in 0..=4 {
+                if n == 0 { w.mul(input.ptr, out.ptr)?; }
+                else { w.mul_many(input.ptr, stride, out.ptr, n)?; }
+                let mut v = vec![0f32; n.max(1) * w.rows];
+                out.read(&mut v)?;
+                all.push(v);
+            }
+            Ok(all)
+        };
+        let staged = run(&m)?;
+        m.run = gpu.kernel("mv_nib")?;
+        m.run_many = many(&gpu, "mv_nib_n")?;
+        let reference = run(&m)?;
+        let diffs: Vec<_> = staged.iter().zip(&reference).map(|(a,b)|
+            a.iter().zip(b).filter(|(x,y)| x.to_bits() != y.to_bits()).count()).collect();
+        println!("{key:?}: changed rows [single, n1..n4] {diffs:?}");
+        failed |= diffs.iter().any(|&n| n > 0);
+    }
+    if failed || shapes.is_empty() { return Err("staged dense comparison failed".into()); }
+    Ok(())
+}
+
 /// Compare each specialization to the original kernels with both raw and
 /// reconstructed Q8 inputs. Include a padded stride, all-zero block and tails.
 pub fn check_dp4a(path: &str) -> Res<()> {

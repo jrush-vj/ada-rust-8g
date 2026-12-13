@@ -709,7 +709,7 @@ static __device__ __forceinline__ void staged_nib(const unsigned *q, const unsig
     extern __shared__ __align__(16) float shared_x[];
     float4 *v = reinterpret_cast<float4 *>(shared_x);
     float *sums = shared_x + N * cols;
-    const int words = cols / 8;
+    const int words = cols / 8; // groups per vector
     #pragma unroll
     for (int k = 0; k < N; ++k) {
         const float4 *in = reinterpret_cast<const float4 *>(x + k * stride);
@@ -737,7 +737,7 @@ static __device__ __forceinline__ void staged_nib(const unsigned *q, const unsig
                     acc[k] += scale * dot;
                     acc[k] += offset * sums[k*words+i];
                 } else {
-                    acc[k] += scale * dot + offset * sums[k*words+i];
+                    acc[k] += __fmaf_rn(scale, dot, __fmul_rn(offset, sums[k*words+i]));
                 }
             }
         }
