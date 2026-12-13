@@ -231,7 +231,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     // Even if a check accepts every remaining draft, the following target
     // prediction must never consume a token beyond the context limit.
     let max_tokens = o.max_tokens.min(engine.context.saturating_sub(prompt.len()));
-    let use_mtp = engine.mtp.is_some() && o.mtp;
+    let copy = engine.verifier.is_some() && engine.mtp.is_none() && o.temperature <= 0.;
+    let use_mtp = (engine.mtp.is_some() || copy) && o.mtp;
     if use_mtp {
         // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
         // main model, keep the drafts the main model itself picks, and carry on from its own choice after the last kept
@@ -240,7 +241,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let fixed: Option<usize> = std::env::var("ADA_MTP_DRAFTS").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
         let spec = std::env::var("ADA_SPEC").unwrap_or_default();
         let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
-        let lookup = fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid");
+        let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();
         let mut index = crate::spec::Lookup::default();
         let mut rate = 0.7f64;
@@ -279,9 +280,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                     engine.step(next, Some(&mut logits))?;
                     sampler.pick(&logits, o)
                 };
-                engine.mtp_advance(next)?;
-                engine.gpu.sync()?;
-                controller.observe(0, 0, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+                if !copy {
+                    engine.mtp_advance(next)?;
+                    engine.gpu.sync()?;
+                    controller.observe(0, 0, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+                }
                 steps += 1;
                 depths[0] += 1;
                 next = choice;
@@ -300,7 +303,6 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             times[1] += (t2 - t1).as_secs_f64();
             steps += 1;
             let p = engine.tokens.len() - tokens.len();
-            let hk = engine.mtp.as_ref().expect("on").hk.ptr;
             // drafts kept while the main model picks them; then its own choice
             let mut a = 0;
             let mut pick = |i: usize| if greedy { ids[i] } else { sampler.pick(&scores[i*engine.vocab..(i+1)*engine.vocab], o) };
@@ -322,15 +324,18 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             if trace { engine.gpu.sync()?; }
             rollback_ms += rollback.elapsed().as_secs_f64() * 1000.0;
             let refill = Instant::now();
-            if from_lookup {
-                let prev = engine.mtp.as_ref().expect("on").h_prev.ptr;
-                engine.mtp_fill(next, prev, p)?;
+            if !copy {
+                let hk = engine.verifier.as_ref().expect("verification enabled").hk.ptr;
+                if from_lookup {
+                    let prev = engine.mtp.as_ref().expect("on").h_prev.ptr;
+                    engine.mtp_fill(next, prev, p)?;
+                }
+                // the draft layer's cache at the kept drafts' positions, from the main model's h before each
+                for i in 0..a {
+                    engine.mtp_fill(drafts[i], hk + (i * 8192 * 4) as u64, p + 1 + i)?;
+                }
+                engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
             }
-            // the draft layer's cache at the kept drafts' positions, from the main model's h before each
-            for i in 0..a {
-                engine.mtp_fill(drafts[i], hk + (i * 8192 * 4) as u64, p + 1 + i)?;
-            }
-            engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
             if trace || cost { engine.gpu.sync()?; }
             if cost && (from_lookup || arm <= room) {
                 controller.observe(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
@@ -581,7 +586,7 @@ pub fn check_scores(path: &str, dir: &str, file: &str) -> Res<()> {
     } else { std::fs::File::open(file)? };
     let mut raw = vec![0u8; e.vocab*4];
     let mut scores = vec![0f32; e.vocab];
-    let batch = if e.mtp.is_some() { 4 } else { 1 };
+    let batch = if e.verifier.is_some() { 4 } else { 1 };
     let mut pos = 0;
     for block in tokens.chunks(batch) {
         if batch > 1 && block.len() > 1 {
@@ -617,7 +622,7 @@ pub fn check_replay(path: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
-    let m = engine.mtp.as_ref().ok_or("set ADA_MTP=1 and ADA_TIERED_MTP=1")?;
+    let m = engine.verifier.as_ref().ok_or("enable verification and ADA_TIERED_MTP=1")?;
     let n = engine.vocab;
     let mut ties = vec![f32::NEG_INFINITY; 4*n];
     ties[n+3] = 0.;
@@ -653,7 +658,7 @@ pub fn check_replay(path: &str) -> Res<()> {
             let pos = engine.tokens.len();
             engine.mtp_ring(pos, 0, 4, false)?;
             let mut tokens = [512 + i as u32, 123, 456, 789];
-            let drafts = engine.mtp_drafts(tokens[0], 3, pass == 1)?;
+            let drafts = if engine.mtp.is_some() { engine.mtp_drafts(tokens[0], 3, pass == 1)? } else { vec![] };
             if pass == 1 {
                 for t in &mut tokens[kept..] { *t += 2000; }
             }
@@ -673,7 +678,8 @@ pub fn check_replay(path: &str) -> Res<()> {
                 }
             }
             engine.mtp_back(kept, 4)?;
-            let hk = engine.mtp.as_ref().unwrap().hk.ptr;
+            if engine.mtp.is_none() { continue; }
+            let hk = engine.verifier.as_ref().unwrap().hk.ptr;
             for (j, &t) in tokens[1..kept].iter().enumerate() {
                 engine.mtp_fill(t, hk + (j*8192*4) as u64, pos + 1 + j)?;
             }

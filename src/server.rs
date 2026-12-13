@@ -168,7 +168,9 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         temperature: v["temperature"].as_f64().unwrap_or(0.7) as f32,
         top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
         // "qwen4-ada-mtp": the same model, drafting with its MTP layer
-        mtp: v["model"].as_str().is_some_and(|m| m.ends_with("-mtp")),
+        mtp: v["model"].as_str().is_some_and(|m| {
+            if engine.mtp.is_some() { m.ends_with("-mtp") } else { m == "qwen4-ada-copy" }
+        }),
     };
     let mut stops = Stops::parse(&v["stop"])?;
     let usage = |s: &Stats| json!({"prompt_tokens": ids.len(), "completion_tokens": s.generated, "total_tokens": ids.len() + s.generated});
@@ -215,6 +217,8 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
             let mut data = vec![json!({"id": "qwen4-ada", "object": "model"})];
             if engine.mtp.is_some() {
                 data.push(json!({"id": "qwen4-ada-mtp", "object": "model"}));
+            } else if engine.verifier.is_some() {
+                data.push(json!({"id": "qwen4-ada-copy", "object": "model"}));
             }
             reply(&mut stream, "200 OK", &json!({"object": "list", "data": data}))
         }

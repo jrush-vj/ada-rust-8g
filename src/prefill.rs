@@ -880,10 +880,10 @@ impl Engine<'_> {
             None => Ok(()),
         });
         // MTP: a check keeps both tokens' hidden states; a prompt block fills the draft layer's cache
-        let done = done.and_then(|()| match &self.mtp {
+        let done = done.and_then(|()| match &self.verifier {
             Some(m) if self.mtp_check => self.each("copy_f32", self.check_rows * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.hk.ptr), Arg::I32((self.check_rows * WIDE) as i32)]),
-            Some(_) => self.mtp_fill_block(&b, pos, n),
-            None => Ok(()),
+            _ if self.mtp.is_some() => self.mtp_fill_block(&b, pos, n),
+            _ => Ok(()),
         });
         self.batch = Some(b);
         done
@@ -970,7 +970,7 @@ impl Engine<'_> {
             self.mark("b mixers")?;
             self.sequence_block(b, &self.layers[il].mix, il, pos, n)?;
             self.mark(if il % 4 == 3 { "b attention" } else { "b deltanet" })?;
-            let experts = il + 1 < LAYERS || need_last || self.mtp.is_some();
+            let experts = il + 1 < LAYERS || need_last || self.mtp_check || self.mtp.is_some();
             if !fuse || !experts { self.combine_block(b, n)?; }
             // The last layer's experts only matter for the token whose scores are wanted.
             // (MTP needs every token's last hidden state)

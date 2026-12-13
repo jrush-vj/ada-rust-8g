@@ -33,19 +33,11 @@ pub(crate) struct Mtp {
     /// the next draft of a chain reads as its h.
     pub h_prev: Mem,
     pub h_chain: Mem,
-    /// Every position's h after a check (up to CHECK).
-    pub hk: Mem,
     /// Decoding: eh_proj inputs (4 x 4096), the experts' outputs (8 x 2048) and weights, head inputs and logits of a
     /// check (2 x D, 2 x vocab).
     pub x: Mem,
     pub outs: Mem,
     pub weights: Mem,
-    pub mixedk: Mem,
-    pub logitsk: Mem,
-    /// The DeltaNet states after each of a check's tokens but the last (CHECK - 1 slabs of 30 layers).
-    pub states: Mem,
-    // Two 1024-byte FP16 rows per position and attention layer, including blk.40.
-    undo: Option<Mem>,
     // False after plain decoding with the layer loaded. Before the next
     // speculative request, restore a complete snapshot or replay its prompt.
     pub valid: bool,
@@ -53,8 +45,32 @@ pub(crate) struct Mtp {
     pub accepted: u64,
 }
 
+/// Target-only scratch. Lookup proposals need no draft weights, attention or refill.
+pub(crate) struct Verifier {
+    pub hk: Mem,
+    pub logitsk: Mem,
+    mixedk: Mem,
+    states: Mem,
+    undo: Option<Mem>,
+}
+
+impl Verifier {
+    pub fn new(context: usize, window: usize, vocab: usize, draft: bool) -> Res<Self> {
+        let deltas = (0..LAYERS).filter(|il| il % 4 != 3).count();
+        Ok(Self {
+            hk: zeroed(CHECK * WIDE)?,
+            logitsk: zeroed(CHECK * vocab)?,
+            mixedk: zeroed(CHECK * D)?,
+            states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
+            undo: if window < context {
+                Some(Mem::new((LAYERS / 4 + usize::from(draft)) * CHECK * 2048)?)
+            } else { None },
+        })
+    }
+}
+
 impl Mtp {
-    pub fn load(gpu: &Gpu, model: &Model, context: usize, window: usize, vocab: usize) -> Res<Mtp> {
+    pub fn load(gpu: &Gpu, model: &Model, context: usize, window: usize) -> Res<Mtp> {
         let n = |m: &str| format!("blk.{LAYERS}.{m}");
         let matrix = |name: &str| -> Res<Matrix> { Matrix::load(gpu, model, model.tensor(name)?) };
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
@@ -79,7 +95,6 @@ impl Mtp {
                 pooled: zeroed(context / QSA_POOL * 128 / 2)?,
             }),
         };
-        let deltas = (0..LAYERS).filter(|il| il % 4 != 3).count();
         Ok(Mtp {
             eh_proj: matrix(&n("nextn.eh_proj.weight"))?,
             enorm: vector(model, &n("nextn.enorm.weight"))?,
@@ -96,14 +111,9 @@ impl Mtp {
             experts: [matrix(&n("ffn_gate_exps.weight"))?, matrix(&n("ffn_up_exps.weight"))?, matrix(&n("ffn_down_exps.weight"))?],
             h_prev: zeroed(WIDE)?,
             h_chain: zeroed(WIDE)?,
-            hk: zeroed(CHECK * WIDE)?,
             x: zeroed(4 * 4096)?,
             outs: zeroed(8 * D)?,
             weights: zeroed(8)?,
-            mixedk: zeroed(CHECK * D)?,
-            logitsk: zeroed(CHECK * vocab)?,
-            states: zeroed((CHECK - 1) * deltas * 32 * 128 * 128)?,
-            undo: if window < context { Some(Mem::new((LAYERS / 4 + 1) * CHECK * 2048)?) } else { None },
             valid: true,
             drafted: 0,
             accepted: 0,
@@ -221,12 +231,12 @@ impl Engine<'_> {
     }
 
     /// The main model on `tokens` (the chosen token and its drafts, at most CHECK) in one pass. Returns every
-    /// position's next-token scores; keeps every position's h in mtp.hk and the DeltaNet states after each token but
+    /// position's next-token scores; keeps every position's h in verifier.hk and the DeltaNet states after each token but
     /// the last in mtp.states.
     pub fn mtp_check(&mut self, tokens: &[u32], out: &mut Vec<f32>, ids: Option<&mut [u32; CHECK]>) -> Res<()> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
-        let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
+        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
         self.save_states.set(states);
         self.mtp_check = true;
         self.check_n = n;
@@ -236,7 +246,7 @@ impl Engine<'_> {
         done?;
         // the trailing drafts the check dropped get no scores
         let n = self.check_rows.clamp(1, n);
-        let m = self.mtp.as_ref().expect("checked above");
+        let m = self.verifier.as_ref().expect("checked above");
         for t in 0..n {
             self.each("copy_f32", WIDE, &[Arg::Ptr(m.hk.ptr + (t * WIDE * 4) as u64), Arg::Ptr(self.s.res.ptr), Arg::I32(WIDE as i32)])?;
             self.mix(&self.head)?;
@@ -255,11 +265,11 @@ impl Engine<'_> {
     /// prefix cannot be selected before they are rewritten. The far cache only
     /// holds historical blocks, at least a window behind the new positions.
     pub fn mtp_ring(&self, start: usize, first: usize, n: usize, restore: bool) -> Res<()> {
-        let m = self.mtp.as_ref().ok_or("MTP is off")?;
+        let m = self.verifier.as_ref().ok_or("verification is off")?;
         let Some(undo) = &m.undo else { return Ok(()) };
         if start + n <= self.window { return Ok(()); }
         assert!(first <= n && n <= CHECK);
-        let attn = self.layers.iter().map(|l| &l.mix).chain(std::iter::once(&m.mix));
+        let attn = self.layers.iter().map(|l| &l.mix).chain(self.mtp.iter().map(|d| &d.mix));
         let mut layer = 0;
         for mix in attn {
             if let Mix::Attention { keys, values, .. } = mix {
@@ -285,7 +295,7 @@ impl Engine<'_> {
         if kept >= n {
             return Ok(());
         }
-        let states = self.mtp.as_ref().ok_or("MTP is off")?.states.ptr;
+        let states = self.verifier.as_ref().ok_or("verification is off")?.states.ptr;
         self.mtp_ring(self.tokens.len() - n, kept, n, true)?;
         let one = 32 * 128 * 128;
         let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
@@ -310,7 +320,7 @@ impl Engine<'_> {
     /// draft attention row and preserve the target residual across mtp_fill.
     pub fn mtp_advance(&mut self, token: u32) -> Res<()> {
         let m = self.mtp.as_ref().ok_or("MTP is off")?;
-        let (prev, tmp) = (m.h_prev.ptr, m.hk.ptr);
+        let (prev, tmp) = (m.h_prev.ptr, self.verifier.as_ref().ok_or("verification is off")?.hk.ptr);
         self.each("copy_f32", WIDE, &[Arg::Ptr(self.s.res.ptr), Arg::Ptr(tmp), Arg::I32(WIDE as i32)])?;
         self.mtp_fill(token, prev, self.tokens.len() - 1)?;
         self.mtp_set_h(tmp)

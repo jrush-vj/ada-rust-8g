@@ -244,6 +244,7 @@ pub struct Engine<'g> {
     /// MTP drafting (ADA_MTP=1), and while one of its checks runs: where the DeltaNet states after its first token go,
     /// and that prompt blocks keep both hidden states instead of filling the draft layer's cache.
     pub(crate) mtp: Option<mtp::Mtp>,
+    pub(crate) verifier: Option<mtp::Verifier>,
     pub(crate) save_states: std::cell::Cell<u64>,
     pub(crate) mtp_check: bool,
     /// During a check: how many tokens it started with, and how many are still computed (trailing drafts are dropped,
@@ -614,8 +615,8 @@ impl<'g> Engine<'g> {
                 // ADA_MTP_FILE: the draft layer from a standalone GGUF (e.g. unsloth's updated mtp-*.gguf) instead of
                 // the model's own blk.40
                 let m = match std::env::var("ADA_MTP_FILE") {
-                    Ok(path) => mtp::Mtp::load(gpu, &Model::open(&path)?, context, window, vocab)?,
-                    Err(_) => mtp::Mtp::load(gpu, model, context, window, vocab)?,
+                    Ok(path) => mtp::Mtp::load(gpu, &Model::open(&path)?, context, window)?,
+                    Err(_) => mtp::Mtp::load(gpu, model, context, window)?,
                 };
                 eprintln!("MTP draft layer loaded in {:.1} s", started.elapsed().as_secs_f64());
                 Some(m)
@@ -623,6 +624,17 @@ impl<'g> Engine<'g> {
         } else {
             None
         };
+        let copy = std::env::var("ADA_SPEC").as_deref() == Ok("copy");
+        if copy && mtp.is_some() {
+            return Err("ADA_SPEC=copy requires ADA_MTP=0".into());
+        }
+        if copy && window < context && (std::env::var("ADA_TIERED_MTP").as_deref() != Ok("1") ||
+            layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
+            return Err("tiered lookup requires QSA and ADA_TIERED_MTP=1".into());
+        }
+        let verifier = if copy || mtp.is_some() {
+            Some(mtp::Verifier::new(context, window, vocab, mtp.is_some())?)
+        } else { None };
         let f = |floats: usize| zeroed(floats);
         let s = Scratch {
             res: f(WIDE)?,
@@ -708,7 +720,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new() })
     }
 
     pub fn eos(&self) -> u32 {
