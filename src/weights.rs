@@ -257,6 +257,13 @@ fn mv_name(base: &str) -> String {
     if std::env::var_os("ADA_MV_V").is_some() { format!("{base}_v") } else { base.to_string() }
 }
 
+fn staged_nib(cols: usize, multi: bool) -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("ADA_NIB_STAGE").unwrap_or_default());
+    cols <= 4096 && cols % 256 == 0 &&
+        (mode == "1" || mode == if multi { "many" } else { "single" })
+}
+
 fn mv_blocks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("ADA_MV_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(384))
@@ -352,13 +359,15 @@ impl Matrix {
                     Some(h) => Some(upload(&h)?),
                     None => None,
                 };
+                let affine = t.kind != Kind::Iq4Xs && offsets.is_some();
                 Matrix {
                     integer,
                     data: Data::Nibbles { q: upload(&words)?, hi, scales: upload(&b.scales)?, offsets, iq4: t.kind == Kind::Iq4Xs },
                     cols,
                     rows,
-                    run: gpu.kernel(&mv_name("mv_nib"))?,
-                    run_many: many(gpu, "mv_nib_n")?,
+                    run: if affine && staged_nib(cols, false) { gpu.kernel("mv_stage45")? }
+                         else { gpu.kernel(&mv_name("mv_nib"))? },
+                    run_many: many(gpu, if affine && staged_nib(cols, true) { "mv_stage45_n" } else { "mv_nib_n" })?,
                     expand: gpu.kernel("dequant_nib")?, expand_half: gpu.kernel("dequant_nib_h")?,
                 }
             } else {
@@ -488,6 +497,13 @@ impl Matrix {
         ])
     }
 
+    fn mv_shared(&self, n: usize, multi: bool) -> u32 {
+        let bytes = n * self.cols * 4;
+        let stage = matches!(&self.data, Data::Nibbles { offsets: Some(_), iq4: false, .. })
+            && staged_nib(self.cols, multi);
+        (bytes + if stage { bytes / 8 } else { 0 }) as u32
+    }
+
     /// out[t] = W x[t] for up to 8 inputs `stride` floats apart, each weight read once per launch of up to 4.
     pub fn mul_many(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
         assert!((1..=8).contains(&n));
@@ -507,7 +523,7 @@ impl Matrix {
             return self.integer_mul(dp, x, stride, out, n);
         }
         let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
-        let shared = (n * self.cols * 4) as u32;
+        let shared = self.mv_shared(n, true);
         let run = &self.run_many[n - 1];
         run.allow_shared(shared)?;
         let (cols, rows, s) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32), Arg::I32(stride as i32));
@@ -572,7 +588,7 @@ impl Matrix {
         assert!(row0 + nrows <= self.rows);
         let c = self.cols;
         let blocks = nrows.div_ceil(8).min(mv_blocks()) as u32;
-        let shared = (self.cols * 4) as u32;
+        let shared = self.mv_shared(1, false);
         let (cols, rows) = (Arg::I32(self.cols as i32), Arg::I32(nrows as i32));
         let off = |m: &Mem, bytes_per_row: usize| m.ptr + (row0 * bytes_per_row) as u64;
         match &self.data {

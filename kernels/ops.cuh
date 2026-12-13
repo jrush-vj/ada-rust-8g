@@ -700,6 +700,71 @@ static __device__ void mvn_nib(const unsigned * __restrict__ q, const unsigned c
     }
 }
 
+// Q4_K/Q5_K only. Keep the two activation halves in separate contiguous
+// warp stripes. The offset correction reuses the same eight-lane sum across
+// all output rows. Preserve the distinct serial and batched FMA orders.
+template<int N, bool Single, bool Five>
+static __device__ __forceinline__ void staged_nib(const unsigned *q, const unsigned char *hi,
+        const float *scales, const float *offsets, const float *x, int stride, float *out, int cols, int rows) {
+    extern __shared__ __align__(16) float shared_x[];
+    float4 *v = reinterpret_cast<float4 *>(shared_x);
+    float *sums = shared_x + N * cols;
+    const int words = cols / 8;
+    #pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const float4 *in = reinterpret_cast<const float4 *>(x + k * stride);
+        for (int i = threadIdx.x; i < words; i += blockDim.x) {
+            const float4 a = in[2*i], b = in[2*i+1];
+            v[k * words + i] = a;
+            v[(k+N) * words + i] = b;
+            sums[k * words + i] = a.x+a.y+a.z+a.w+b.x+b.y+b.z+b.w;
+        }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 32;
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+         r < rows; r += gridDim.x * (blockDim.x / 32)) {
+        float acc[N] = {};
+        #pragma unroll 2
+        for (int i = lane; i < words; i += 32) {
+            const size_t p = (size_t)r * words + i;
+            const unsigned w = q[p], h = Five ? hi[p] : 0u;
+            const float scale = scales[p >> 2], offset = offsets[p >> 2];
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                const float dot = nib_dot<false>(w, h, nullptr, v[k*words+i], v[(k+N)*words+i]);
+                if (Single) {
+                    acc[k] += scale * dot;
+                    acc[k] += offset * sums[k*words+i];
+                } else {
+                    acc[k] += scale * dot + offset * sums[k*words+i];
+                }
+            }
+        }
+        finish_n<N>(acc, out, rows, r, lane);
+    }
+}
+
+#define STAGE_Q45(N,S) \
+    if (hi) staged_nib<N,S,true>(q,hi,scales,offsets,x,stride,out,cols,rows); \
+    else staged_nib<N,S,false>(q,hi,scales,offsets,x,stride,out,cols,rows)
+extern "C" __global__ void mv_stage45(const unsigned *q, const unsigned char *hi, const float *scales,
+        const float *offsets, const float *x, float *out, int cols, int rows, int) {
+    const int stride = cols;
+    STAGE_Q45(1,true);
+}
+#define STAGE_MANY(N) \
+extern "C" __global__ void mv_stage45_n##N(const unsigned *q, const unsigned char *hi, const float *scales, \
+        const float *offsets, const float *x, int stride, float *out, int cols, int rows, int) { \
+    STAGE_Q45(N,false); \
+}
+STAGE_MANY(1)
+STAGE_MANY(2)
+STAGE_MANY(3)
+STAGE_MANY(4)
+#undef STAGE_MANY
+#undef STAGE_Q45
+
 template <int N, typename S>
 static __device__ void mvn_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                const float * xs, float * __restrict__ out, int cols, int rows) {
