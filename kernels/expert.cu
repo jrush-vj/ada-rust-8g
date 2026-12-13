@@ -317,8 +317,7 @@ static __device__ __forceinline__ void tc_grouped(const uint64_t * words, const 
         for (int i = threadIdx.x; i < TC_ROWS * (TC_K / 8); i += blockDim.x) {
             const int row = i / (TC_K / 8), lw = i % (TC_K / 8), r = r0 + row;
             float v[8];
-            Dec::decode(w[((size_t) r * nsb + sb) * 32 + part * (TC_K / 8) + lw], grid, v);
-            const float s = sc[(size_t) r * nsb + sb];
+            const float s = ExpertRead<Dec>::load(w, sc, r*nsb + sb, part*(TC_K/8) + lw, grid, v);
             __half2 * a = (__half2 *) (A + row * TC_LD + lw * 8);
             #pragma unroll
             for (int j = 0; j < 4; ++j) a[j] = __floats2half2_rn(v[2 * j] * s, v[2 * j + 1] * s);
@@ -373,6 +372,10 @@ TC_KERNELS(iq2_xxs, Iq2<0>)
 TC_KERNELS(iq2_xs, Iq2<1>)
 TC_KERNELS(iq2_s, Iq2<2>)
 TC_KERNELS(iq1_m, Iq1m)
+TC_KERNELS(iq4_xs, NativeExpert<23>)
+TC_KERNELS(q4_k, NativeExpert<12>)
+TC_KERNELS(q5_k, NativeExpert<13>)
+TC_KERNELS(q6_k, NativeExpert<14>)
 
 
 // ------------------------------------------------------------------------------------------------ tensor-core experts, v2

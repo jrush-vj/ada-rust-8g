@@ -49,6 +49,8 @@ impl Lane {
 pub struct Cache {
     mem: Mem,
     slots: usize,
+    slot_bytes: usize,
+    native: bool,
     /// Transfers in the main stream, and fetches ahead of need in a side stream.
     main: Lane,
     ahead: Lane,
@@ -98,14 +100,20 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn new(gpu: &Gpu, bytes: usize) -> Res<Cache> {
-        let slots = (bytes / SLOT).max(64);
+    pub fn new(gpu: &Gpu, bytes: usize, native_bytes: Option<usize>) -> Res<Cache> {
+        let slot_bytes = native_bytes.unwrap_or(SLOT);
+        let slots = (bytes / slot_bytes).max(64);
+        if native_bytes.is_some() && slots < 2 * 768 {
+            return Err("native expert cache cannot fit two complete layers".into());
+        }
         let mut repack = HashMap::new();
         for (kind, name) in [(Kind::Iq2Xxs, "iq2_xxs"), (Kind::Iq2Xs, "iq2_xs"), (Kind::Iq3Xxs, "iq3_xxs"), (Kind::Iq3S, "iq3_s"), (Kind::Iq2S, "iq2_s"), (Kind::Iq1M, "iq1_m")] {
             repack.insert(kind, gpu.kernel(&format!("repack_{name}"))?);
         }
         Ok(Cache {
-            mem: Mem::new(slots * SLOT)?,
+            mem: Mem::new(slots * slot_bytes)?,
+            slot_bytes,
+            native: native_bytes.is_some(),
             slots,
             main: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::main())? } else { Lane::double(Stream::main())? },
             ahead: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::side()?)? } else { Lane::double(Stream::side()?)? },
@@ -145,7 +153,7 @@ impl Cache {
     pub fn lend(&mut self, bytes: usize) -> Res<u64> {
         self.give_back();
         self.release_spares();
-        let k = bytes.div_ceil(SLOT);
+        let k = bytes.div_ceil(self.slot_bytes);
         if k > self.lendable_slots() {
             return Err("the expert cache is too small to lend the prompt buffers".into());
         }
@@ -155,7 +163,7 @@ impl Cache {
             self.used[s] = u64::MAX;
         }
         self.lent = k;
-        Ok(self.mem.ptr + ((self.slots - k) * SLOT) as u64)
+        Ok(self.mem.ptr + ((self.slots - k) * self.slot_bytes) as u64)
     }
 
     /// The matrices cached now, outside lent slots (to bring them back with `refill` after a long prompt).
@@ -178,7 +186,7 @@ impl Cache {
             let (layer, m, e) = (key.0 as usize, key.1 as usize, key.2 as usize);
             let t = tensor(layer, m);
             let (p, n) = self.raw(model, t, layer, m, e);
-            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
         }
         let n = misses.len();
         self.transfer(gpu, MAIN, misses)?;
@@ -194,7 +202,7 @@ impl Cache {
 
     /// Bytes `lend` would give.
     pub fn lendable(&self) -> usize {
-        self.lendable_slots() * SLOT
+        self.lendable_slots() * self.slot_bytes
     }
 
     pub fn give_back(&mut self) {
@@ -265,7 +273,7 @@ impl Cache {
             let t = tensor(layer, m);
             self.attach((layer as u32, m as u32, e as u32), slot);
             let (p, n) = self.raw(model, t, layer, m, e);
-            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+            misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
         }
         let n = misses.len();
         self.transfer(gpu, MAIN, misses)?;
@@ -279,7 +287,7 @@ impl Cache {
         self.held.insert(key, slot);
         self.owner[slot] = Some(key);
         self.owner_id[slot] = id as u32;
-        self.table[id] = self.mem.ptr + (slot * SLOT) as u64;
+        self.table[id] = self.mem.ptr + (slot * self.slot_bytes) as u64;
         self.dirty = true;
     }
 
@@ -321,7 +329,7 @@ impl Cache {
             self.detach(slot);
             // reserved: never picked again until filled
             self.used[slot] = u64::MAX;
-            self.spares[i] = self.mem.ptr + (slot * SLOT) as u64;
+            self.spares[i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
         }
         let spares = std::mem::take(&mut self.spares);
         let r = self.main.ring.send(gpu, self.spares_mem.ptr, &spares);
@@ -342,7 +350,7 @@ impl Cache {
     pub fn release_spares(&mut self) {
         for i in 0..self.spares.len() {
             if self.spares[i] != 0 {
-                let slot = ((self.spares[i] - self.mem.ptr) as usize) / SLOT;
+                let slot = ((self.spares[i] - self.mem.ptr) as usize) / self.slot_bytes;
                 self.used[slot] = 0;
                 self.spares[i] = 0;
             }
@@ -358,14 +366,14 @@ impl Cache {
             for j in 0..filled {
                 let code = took[il * 8 + j] as u32;
                 let key = (il as u32, code / 256, code % 256);
-                let slot = ((self.spares[il * 8 + j] - self.mem.ptr) as usize) / SLOT;
+                let slot = ((self.spares[il * 8 + j] - self.mem.ptr) as usize) / self.slot_bytes;
                 self.spares[il * 8 + j] = 0;
                 // the device table already points here
                 let id = (il * 3) as usize * 256 + code as usize;
                 self.held.insert(key, slot);
                 self.owner[slot] = Some(key);
                 self.owner_id[slot] = id as u32;
-                self.table[id] = self.mem.ptr + (slot * SLOT) as u64;
+                self.table[id] = self.mem.ptr + (slot * self.slot_bytes) as u64;
                 self.misses += 1;
             }
             // a spare taken leaves the later spares of the layer in place: move them to the front
@@ -512,16 +520,20 @@ impl Cache {
 
     /// Copies every expert tensor into page-locked memory (about 12 GB for this model), in parallel.
     pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
-        let tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
+        let mut tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
         let direct = std::env::var("ADA_DIRECT_PIN").as_deref() == Ok("1");
+        // Leave RAM for PLE, host KV, the OS and pageable expert tails.
+        let budget = if self.native { 12usize << 30 } else { usize::MAX };
         let mut starts = Vec::with_capacity(120);
         let mut total = 0;
         for t in &tensors {
             // Preserve alignment of the GGUF payload within its first page.
             let head = if direct { t.offset % 4096 } else { 0 };
+            if total + (head + t.bytes).next_multiple_of(4096) > budget { break; }
             starts.push(total + head);
             total += (head + t.bytes).next_multiple_of(4096);
         }
+        tensors.truncate(starts.len());
         let mut host = Pinned::new(total)?;
         let base = host.as_mut_ptr() as usize;
         use rayon::prelude::*;
@@ -531,7 +543,7 @@ impl Cache {
                 .custom_flags(libc::O_DIRECT).open(p).ok()).collect::<Vec<_>>()
         } else { vec![] };
         let loaded = std::sync::atomic::AtomicUsize::new(0);
-        (0..120).into_par_iter().for_each(|i| {
+        (0..tensors.len()).into_par_iter().for_each(|i| {
             let t = tensors[i];
             if let Some(Some(f)) = files.get(t.file) {
                 let head = t.offset % 4096;
@@ -561,7 +573,7 @@ impl Cache {
             }
         });
         if direct {
-            eprintln!("direct expert reads: {} of 120 tensors", loaded.into_inner());
+            eprintln!("direct expert reads: {} of {} pinned tensors", loaded.into_inner(), tensors.len());
         }
         // per (layer, matrix): device address of the original blocks, then bytes per expert
         let dev = host.device_ptr()?;
@@ -572,7 +584,7 @@ impl Cache {
         }
         let m = Mem::new(240 * 8)?;
         m.write(0, &info)?;
-        self.raw_info = Some(m);
+        if tensors.len() == 120 { self.raw_info = Some(m); }
         self.source = Some((host, starts));
         Ok(total)
     }
@@ -582,8 +594,8 @@ impl Cache {
         let size = t.bytes / t.shape[2];
         match &self.source {
             // SAFETY: inside the allocation made by `hold_in_ram`.
-            Some((host, starts)) => (unsafe { (host.as_ptr() as *const u8).add(starts[layer * 3 + m] + e * size) }, size),
-            None => (model.data(t)[e * size..].as_ptr(), size),
+            Some((host, starts)) if layer * 3 + m < starts.len() => (unsafe { (host.as_ptr() as *const u8).add(starts[layer * 3 + m] + e * size) }, size),
+            _ => (model.data(t)[e * size..].as_ptr(), size),
         }
     }
 
@@ -603,7 +615,7 @@ impl Cache {
                 // Recent enough to survive until the layer it was fetched for.
                 self.used[slot] = self.clock;
                 let (p, n) = self.raw(model, t, layer, m, e);
-                misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * SLOT) as u64));
+                misses.push((t.kind, p as usize, n, self.mem.ptr + (slot * self.slot_bytes) as u64));
             }
         }
         if misses.is_empty() {
@@ -624,7 +636,7 @@ impl Cache {
                 self.often[id] += 1;
                 if let Some(&slot) = self.held.get(&key) {
                     self.used[slot] = self.clock;
-                    out[m][i] = self.mem.ptr + (slot * SLOT) as u64;
+                    out[m][i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
                     self.hits += 1;
                     continue;
                 }
@@ -634,7 +646,7 @@ impl Cache {
                 self.detach(slot);
                 self.attach(key, slot);
                 self.used[slot] = self.clock;
-                out[m][i] = self.mem.ptr + (slot * SLOT) as u64;
+                out[m][i] = self.mem.ptr + (slot * self.slot_bytes) as u64;
                 let (p, n) = self.raw(model, t, layer, m, e);
                 misses.push((t.kind, p as usize, n, out[m][i]));
             }
@@ -650,6 +662,26 @@ impl Cache {
             AHEAD => &mut self.ahead,
             _ => &mut self.miss,
         };
+        // The wider GGUF formats are already in kernel layout. A partial
+        // pin keeps the first layers resident. Stage pageable tails via the ring.
+        if self.native {
+            let pinned = self.source.as_ref().map(|(h, _)| {
+                let base = h.as_ptr() as usize;
+                base..base + h.len()
+            });
+            for (_, p, len, dst) in misses {
+                if len > self.slot_bytes { return Err("expert exceeds slot".into()); }
+                if pinned.as_ref().is_some_and(|r| r.contains(&p) && len <= r.end-p) {
+                    // SAFETY: the cache owns the entire allocation until GPU work is complete.
+                    unsafe { crate::cuda::copy_direct(dst, p as *const u8, len, &lane.stream)?; }
+                } else {
+                    // SAFETY: raw() obtained this range from the mapped GGUF tensor.
+                    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+                    lane.ring.send(gpu, dst, bytes)?;
+                }
+            }
+            return Ok(());
+        }
         // Grouped by type and size, so that each group is one launch of its repacker.
         misses.sort_by_key(|m| (m.0.id(), m.2));
         let buffers = lane.staging.len();

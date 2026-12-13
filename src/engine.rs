@@ -403,6 +403,10 @@ pub(crate) struct Tc2 {
     pub tall: [(Kernel, u32); 2],
 }
 
+fn native_expert(kind: Kind) -> bool {
+    matches!(kind, Kind::Iq4Xs | Kind::Q4K | Kind::Q5K | Kind::Q6K)
+}
+
 fn suffix(kind: Kind) -> Res<&'static str> {
     Ok(match kind {
         Kind::Iq2Xxs => "iq2_xxs",
@@ -411,6 +415,10 @@ fn suffix(kind: Kind) -> Res<&'static str> {
         Kind::Iq3S => "iq3_s",
         Kind::Iq2S => "iq2_s",
         Kind::Iq1M => "iq1_m",
+        Kind::Iq4Xs => "iq4_xs",
+        Kind::Q4K => "q4_k",
+        Kind::Q5K => "q5_k",
+        Kind::Q6K => "q6_k",
         _ => return Err(format!("no GPU decoder for {kind:?} experts").into()),
     })
 }
@@ -443,6 +451,11 @@ impl<'g> Engine<'g> {
         if arch != "qwen4exp" {
             return Err(format!("this engine runs qwen4exp models, not {arch}").into());
         }
+        let native = native_expert(model.tensor("blk.0.ffn_gate_exps.weight")?.kind);
+        if native && std::env::var("ADA_NATIVE_EXPERTS").as_deref() != Ok("1") {
+            return Err("set ADA_NATIVE_EXPERTS=1 for experimental IQ4_XS and K-quant experts".into());
+        }
+        let mut largest = 0;
         let window = if model.tensors.contains_key("blk.3.indexer.q_proj.weight") { window_for(context) } else { context };
         if window < context {
             eprintln!("context {context}: the last {window} positions on the GPU in FP16, all of them in 8 bits in page-locked RAM ({:.1} GB)", (context * 2 * KV_ROW * 2 * LAYERS / 4) as f64 / 1e9);
@@ -509,6 +522,13 @@ impl<'g> Engine<'g> {
             let experts = ["gate", "up", "down"].map(|m| model.tensor(&n(&format!("ffn_{m}_exps.weight"))).cloned());
             let [g, u, d] = experts;
             let experts = [g?, u?, d?];
+            for t in &experts {
+                if native != native_expert(t.kind) || t.shape.len() != 3 || t.shape[2] != 256
+                    || t.shape[0] * t.shape[1] != 2048 * 512 {
+                    return Err(format!("incompatible expert layout in {}", t.name).into());
+                }
+                largest = largest.max(t.bytes / 256);
+            }
             let expert_run = [
                 gpu.kernel(&format!("in_ada_{}", suffix(experts[0].kind)?))?,
                 gpu.kernel(&format!("in_ada_{}", suffix(experts[1].kind)?))?,
@@ -524,7 +544,7 @@ impl<'g> Engine<'g> {
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
                 shared_up: matrix(&n("ffn_up_shexp.weight"))?,
                 shared_down: matrix(&n("ffn_down_shexp.weight"))?,
-                expert_mixed: if experts[0].kind == experts[1].kind {
+                expert_mixed: if !native && experts[0].kind == experts[1].kind {
                     Some((
                         gpu.kernel(&format!("gu_mix_{}", suffix(experts[0].kind)?))?,
                         gpu.kernel(&format!("down_mix_{}", suffix(experts[2].kind)?))?,
@@ -542,7 +562,7 @@ impl<'g> Engine<'g> {
                     Some(gpu.kernel(&format!("ordered_ada_{}", suffix(experts[0].kind)?))?)
                 } else { None },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
-                expert_two: if experts[0].kind == experts[1].kind {
+                expert_two: if !native && experts[0].kind == experts[1].kind {
                     let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
                     let shapes: &[&str] = if std::env::var("ADA_FIXED_UNION").as_deref() == Ok("1") {
                         &["f2", "f3", "f4"]
@@ -556,7 +576,7 @@ impl<'g> Engine<'g> {
                 } else {
                     None
                 },
-                expert_tc2: if experts[0].kind == experts[1].kind {
+                expert_tc2: if !native && experts[0].kind == experts[1].kind {
                     let (a, b) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
                     Some(Tc2 {
                         gu: [(gpu.kernel(&format!("tc2_gu_{a}"))?, tc2_shared(2, experts[0].kind, 64, 64)), (gpu.kernel(&format!("tc3_gu_{a}"))?, tc2_shared(2, experts[0].kind, 128, 64))],
@@ -659,7 +679,7 @@ impl<'g> Engine<'g> {
         let blas = crate::blas::Blas::new()?;
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
-        let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache })?;
+        let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache }, native.then_some(largest))?;
         if std::env::var("ADA_DIRECT_PIN").as_deref() != Ok("1") {
             for l in &layers {
                 l.experts.iter().for_each(|t| model.prefetch(t));
@@ -680,7 +700,7 @@ impl<'g> Engine<'g> {
         let pin = match std::env::var("ADA_PIN").as_deref() {
             Ok("0") => false,
             Ok(_) => true,
-            Err(_) => available_ram() > experts_bytes + (5 << 30),
+            Err(_) => available_ram() > (if native { experts_bytes.min(12 << 30) } else { experts_bytes }) + (5 << 30),
         };
         if pin {
             let started = std::time::Instant::now();

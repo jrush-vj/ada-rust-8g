@@ -15,6 +15,10 @@ fn kernel_suffix(kind: Kind) -> Res<&'static str> {
         Kind::Iq3S => "iq3_s",
         Kind::Iq2S => "iq2_s",
         Kind::Iq1M => "iq1_m",
+        Kind::Iq4Xs => "iq4_xs",
+        Kind::Q4K => "q4_k",
+        Kind::Q5K => "q5_k",
+        Kind::Q6K => "q6_k",
         _ => return Err(format!("no GPU decoder for {kind:?} experts yet").into()),
     })
 }
@@ -39,6 +43,7 @@ struct Matrix {
     cols: usize,
     rows: usize,
     row_bytes: usize,
+    native: bool,
     run: Kernel,
 }
 
@@ -46,6 +51,7 @@ impl Matrix {
     fn load(gpu: &Gpu, model: &Model, name: &str, ids: &[usize; EXPERTS], prefix: &str, packed: bool) -> Res<Matrix> {
         let t = model.tensor(name)?;
         let (cols, rows) = (t.shape[0], t.shape[1]);
+        let native = matches!(t.kind, Kind::Iq4Xs | Kind::Q4K | Kind::Q5K | Kind::Q6K);
         let rb = row_bytes(t);
         let slice = rb * rows;
         let data = model.data(t);
@@ -76,12 +82,12 @@ impl Matrix {
                 pointers[i] = mem.ptr + (i * slice) as u64;
             }
             // ADA_RAW2: the engine's own kernels for the file's blocks (kernels/raw.cuh) instead of ggml's decoders
-            let raw = if std::env::var_os("ADA_RAW2").is_some() { "raw_" } else { "" };
+            let raw = if native { "ada_" } else if std::env::var_os("ADA_RAW2").is_some() { "raw_" } else { "" };
             (mem, None, format!("{prefix}_{raw}{}", kernel_suffix(t.kind)?))
         };
         table.write(0, &pointers)?;
         let run = gpu.kernel(&kernel)?;
-        Ok(Matrix { mem, table, scales, cols, rows, row_bytes: rb, run })
+        Ok(Matrix { native, mem, table, scales, cols, rows, row_bytes: rb, run })
     }
 
     fn bytes(&self) -> usize {
@@ -91,12 +97,15 @@ impl Matrix {
     /// Launches over `blocks` blocks with the matrix's arguments followed by `rest`.
     fn launch(&self, blocks: usize, threads: u32, rest: &[Arg]) -> Res<()> {
         let mut args = vec![Arg::Ptr(self.table.ptr)];
-        if let Some((_, st)) = &self.scales {
+        if self.native {
+            // The native layout embeds all subscales, the second table is unused.
+            args.push(Arg::Ptr(self.table.ptr));
+        } else if let Some((_, st)) = &self.scales {
             args.push(Arg::Ptr(st.ptr));
         }
         args.extend_from_slice(rest);
         args.extend_from_slice(&[Arg::I32(self.cols as i32), Arg::I32(self.rows as i32)]);
-        if self.scales.is_none() {
+        if !self.native && self.scales.is_none() {
             args.push(Arg::Size(self.row_bytes));
         }
         // The engine's own kernels keep their blocks alive and walk the rows, so the grid is the GPU's size, not the
@@ -140,7 +149,7 @@ impl Layer {
         let n = EXPERTS * self.gate.rows;
         self.silu.launch(n.div_ceil(256) as u32, 256, &[Arg::Ptr(self.g.ptr), Arg::Ptr(self.u.ptr), Arg::Ptr(self.h.ptr), Arg::I32(n as i32)])?;
         let d = &self.down;
-        if d.scales.is_some() {
+        if d.native || d.scales.is_some() {
             d.launch(d.rows.div_ceil(WARPS), threads, &[Arg::Ptr(self.h.ptr), Arg::Ptr(0), Arg::Ptr(score.ptr), Arg::Ptr(out.ptr)])
         } else {
             d.launch(d.rows.div_ceil(WARPS), threads, &[Arg::Ptr(self.h.ptr), Arg::Ptr(score.ptr), Arg::Ptr(out.ptr)])
@@ -175,7 +184,7 @@ pub fn profile(gpu: &Gpu, model: &Model, layer: usize, packed: bool) -> Res<()> 
         Ok(())
     };
     time("gate", &|| l.gate.launch((EXPERTS * l.gate.rows).div_ceil(WARPS), 256, &[Arg::Ptr(x.ptr), Arg::Ptr(l.g.ptr)]))?;
-    time("down", &|| if l.down.scales.is_some() { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(0), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) } else { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) })?;
+    time("down", &|| if l.down.native || l.down.scales.is_some() { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(0), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) } else { l.down.launch(l.down.rows.div_ceil(WARPS), 256, &[Arg::Ptr(l.h.ptr), Arg::Ptr(s.ptr), Arg::Ptr(o.ptr)]) })?;
     println!("  (8.4M multiply-adds each; layer {layer})");
     Ok(())
 }

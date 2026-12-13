@@ -1,3 +1,4 @@
+#include "native_expert.cuh"
 // The engine's own expert layout, made from IQ blocks at load time without loss.
 //
 // Per output row: one 32-bit word for every 8 weights, ordered so that the 32 lanes of a warp read the 32 words of a
@@ -13,8 +14,7 @@ static __device__ __forceinline__ float packed_row(const uint32_t * __restrict__
     float sum = 0.0f;
     #pragma unroll 8
     for (int sb = 0; sb < superblocks; ++sb) {
-        const uint32_t w = words[32 * sb + lane];
-        sum += Dec::dot(w, grid, xl + 256 * sb) * scales[sb];
+        sum += ExpertRead<Dec>::dot(words, scales, sb, lane, grid, xl + 256 * sb);
     }
     return sum;
 }
@@ -126,7 +126,7 @@ static __device__ void packed_in(const uint64_t * words, const uint64_t * scales
     const int nsb = cols / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < EXPERTS * rows; row += stride) {
         const int e = row / rows, r = row % rows;
-        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[e] + (size_t) r * nsb * 32,
+        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[e] + expert_offset<Dec>(r, nsb),
                                                  (const float *) scales[e] + (size_t) r * nsb, xs, grid, nsb, lane));
         if (lane == 0) out[row] = v;
     }
@@ -146,8 +146,8 @@ static __device__ void packed_gateup(const uint64_t * gw, const uint64_t * gs, c
     for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
         const int rank = row / 512, r = row % 512;
         const int e = Ordered ? int((order >> (rank * 3)) & 7u) : rank;
-        const float g = warp_sum(packed_row<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, grid, 8, lane));
-        const float u = warp_sum(packed_row<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, grid, 8, lane));
+        const float g = warp_sum(packed_row<Dec>((const uint32_t *) gw[e] + expert_offset<Dec>(r, 8), (const float *) gs[e] + (size_t) r * 8, xs, grid, 8, lane));
+        const float u = warp_sum(packed_row<Dec>((const uint32_t *) uw[e] + expert_offset<Dec>(r, 8), (const float *) us[e] + (size_t) r * 8, xs, grid, 8, lane));
         if (lane == 0) h[e * 512 + r] = g / (1.0f + expf(-g)) * u;
     }
 }
@@ -173,7 +173,7 @@ static __device__ void packed_down(const uint64_t * words, const uint64_t * scal
         #pragma unroll
         for (int e = 0; e < EXPERTS; ++e) {
             if (e >= n) break;
-            acc += score[e] * packed_row<Dec>((const uint32_t *) words[e] + (size_t) r * nsb * 32,
+            acc += score[e] * packed_row<Dec>((const uint32_t *) words[e] + expert_offset<Dec>(r, nsb),
                                               (const float *) scales[e] + (size_t) r * nsb, hs + e * inner, grid, nsb, lane);
         }
         const float v = warp_sum(acc);
@@ -191,7 +191,7 @@ static __device__ void packed_in_b(const uint64_t * words, const uint64_t * scal
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * EXPERTS * 512; w += stride) {
         const int t = w / (EXPERTS * 512), e = (w / 512) % EXPERTS, r = w % 512;
-        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + (size_t) r * 8 * 32,
+        const float v = warp_sum(packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + expert_offset<Dec>(r, 8),
                                                  (const float *) scales[t * EXPERTS + e] + (size_t) r * 8,
                                                  x + (size_t) t * 2048, grid, 8, lane));
         if (lane == 0) out[w] = v;
@@ -210,7 +210,7 @@ static __device__ void packed_down_b(const uint64_t * words, const uint64_t * sc
         float acc = 0.0f;
         #pragma unroll
         for (int e = 0; e < EXPERTS; ++e) {
-            acc += score[t * EXPERTS + e] * packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + (size_t) r * 2 * 32,
+            acc += score[t * EXPERTS + e] * packed_row<Dec>((const uint32_t *) words[t * EXPERTS + e] + expert_offset<Dec>(r, 2),
                                                             (const float *) scales[t * EXPERTS + e] + (size_t) r * 2,
                                                             h + ((size_t) t * EXPERTS + e) * 512, grid, 2, lane);
         }
@@ -293,10 +293,8 @@ static __device__ void grouped(const uint64_t * words, const uint64_t * scales, 
         for (int r = r0 + warp; r < r1; r += blockDim.x / 32) {
             float acc[GROUP_TILE] = {0, 0, 0, 0};
             for (int sb = 0; sb < nsb; ++sb) {
-                const uint32_t word = w[((size_t) r * nsb + sb) * 32 + lane];
-                const float s = sc[(size_t) r * nsb + sb];
                 float v[8];
-                Dec::decode(word, grid, v);
+                const float s = ExpertRead<Dec>::load(w, sc, r*nsb + sb, lane, grid, v);
                 #pragma unroll
                 for (int k = 0; k < GROUP_TILE; ++k) {
                     if (k < n) {
@@ -454,3 +452,11 @@ FEW_KERNELS(ada_iq2_xxs, Iq2<0>)
 FEW_KERNELS(ada_iq2_xs, Iq2<1>)
 FEW_KERNELS(ada_iq2_s, Iq2<2>)
 FEW_KERNELS(ada_iq1_m, Iq1m)
+
+#define NATIVE_KERNELS(name, F) \
+    PACKED_KERNELS(ada_##name, NativeExpert<F>) \
+    GROUPED(name, NativeExpert<F>)
+NATIVE_KERNELS(iq4_xs, 23)
+NATIVE_KERNELS(q4_k, 12)
+NATIVE_KERNELS(q5_k, 13)
+NATIVE_KERNELS(q6_k, 14)
