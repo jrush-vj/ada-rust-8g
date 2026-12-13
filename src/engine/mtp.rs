@@ -198,14 +198,15 @@ impl Engine<'_> {
                 self.each("copy_f32", WIDE, &[Arg::Ptr(self.s.res.ptr), Arg::Ptr(m.h_chain.ptr), Arg::I32(WIDE as i32)])?;
             }
             self.mix(&m.head)?;
-            self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
+            // ADA_DRAFT_VOCAB=n: draft among the first n words only (the tokenizer numbers words by merge order, so the
+            // common ones come first); a fraction of the output matrix to read per draft. The check still scores all.
+            let words = draft_vocab(self.vocab);
+            self.output.mul_first(self.s.mixed.ptr, self.s.logits.ptr, words)?;
             let best = if greedy {
-                let mut id = [0];
-                self.argmax(self.s.logits.ptr, &mut id)?;
-                id[0]
+                self.argmax_first(self.s.logits.ptr, words)?
             } else {
                 self.s.logits.read(&mut logits)?;
-                crate::select::best(&logits) as u32
+                crate::select::best(&logits[..words]) as u32
             };
             drafts.push(best);
             if best == self.eos {
@@ -363,4 +364,10 @@ impl Engine<'_> {
             }
         }
     }
+}
+
+/// How many of the first words a draft chooses among (ADA_DRAFT_VOCAB, default all of them).
+fn draft_vocab(vocab: usize) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    (*N.get_or_init(|| crate::flags::var("ADA_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))).clamp(1, vocab)
 }

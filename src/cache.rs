@@ -77,7 +77,9 @@ pub struct Cache {
     /// pointer back into a file offset), and a page-locked staging buffer with the event of its last copies out.
     files: Vec<Option<std::fs::File>>,
     file_maps: Vec<(usize, usize)>,
-    file_stage: Option<(Pinned, Event)>,
+    /// The SSD tier's page-locked stage (two halves), the events of the copies out of each, and their stream.
+    file_stage: Option<(Pinned, [Event; 2], Stream)>,
+    file_half: usize,
     pub file_bytes: u64,
     /// Reused per-layer lists: the misses of a lookup and the SSD reads among them (no allocation per layer).
     miss_buf: Vec<(Kind, usize, usize, u64)>,
@@ -150,6 +152,7 @@ impl Cache {
             files: Vec::new(),
             file_maps: Vec::new(),
             file_stage: None,
+            file_half: 0,
             file_bytes: 0,
             miss_buf: Vec::with_capacity(64),
             file_buf: Vec::with_capacity(64),
@@ -787,22 +790,31 @@ impl Cache {
     /// not fit the buffer waits for the previous part's copies to finish. A read that direct I/O refuses falls back
     /// to the mapping.
     fn read_from_files(&mut self, which: u8, list: &[(usize, usize, usize, u64)]) -> Res<()> {
-        const STAGE: usize = 256 << 20;
+        // Two halves: the reads into one overlap the copies out of the other. The copies run on a stream of their own,
+        // so a half is free again as soon as its own copies are done (not after the pinned experts' copies queued
+        // before them on the lane), and the lane's stream waits for the last of them at the end.
+        const STAGE: usize = 128 << 20;
+        if list.is_empty() {
+            return Ok(());
+        }
         if self.file_stage.is_none() {
-            self.file_stage = Some((Pinned::new(STAGE)?, Event::new()?));
+            self.file_stage = Some((Pinned::new(2 * STAGE)?, [Event::new()?, Event::new()?], Stream::side()?));
         }
         let (files, maps) = (&self.files, &self.file_maps);
-        let (stage, done) = self.file_stage.as_ref().expect("made above");
+        let (stage, halves, copies) = self.file_stage.as_ref().expect("made above");
         let stream = match which {
             MAIN => &self.main.stream,
             AHEAD => &self.ahead.stream,
             _ => &self.miss.stream,
         };
-        let base = stage.as_ptr() as usize;
+        let mut half = self.file_half;
+        let mut bytes = 0u64;
         use rayon::prelude::*;
         use std::os::fd::AsRawFd;
         let mut i = 0;
         while i < list.len() {
+            let base = stage.as_ptr() as usize + half * STAGE;
+            let done = &halves[half];
             // (file, aligned start, head, bytes, device address, offset in the stage, aligned span)
             let mut part = Vec::new();
             let mut used = 0usize;
@@ -821,7 +833,7 @@ impl Cache {
                 used += span;
                 i += 1;
             }
-            // the stage is free once the previous part's copies out of it have finished
+            // this half is free once the copies out of it (two parts ago) have finished
             done.synchronize()?;
             part.par_iter().for_each(|&(f, start, head, len, _, at, span)| {
                 let to = (base + at) as *mut u8;
@@ -840,12 +852,17 @@ impl Cache {
                 }
             });
             for &(_, _, head, len, dst, at, _) in &part {
-                // SAFETY: the stage stays untouched until `done` passes, after these copies.
-                unsafe { crate::cuda::copy_direct(dst, (base + at + head) as *const u8, len, stream)? };
+                // SAFETY: the half stays untouched until `done` passes, after these copies.
+                unsafe { crate::cuda::copy_direct(dst, (base + at + head) as *const u8, len, copies)? };
             }
-            done.record(stream)?;
-            self.file_bytes += part.iter().map(|p| p.3 as u64).sum::<u64>();
+            done.record(copies)?;
+            bytes += part.iter().map(|p| p.3 as u64).sum::<u64>();
+            half ^= 1;
         }
+        // the copy stream runs in order: waiting for its last copies covers all of them
+        halves[half ^ 1].wait_in(stream)?;
+        self.file_half = half;
+        self.file_bytes += bytes;
         Ok(())
     }
 

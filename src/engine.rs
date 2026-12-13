@@ -1700,14 +1700,22 @@ impl<'g> Engine<'g> {
     pub(crate) fn argmax(&self, ptr: u64, ids: &mut [u32]) -> Res<()> {
         assert!((1..=4).contains(&ids.len()));
         let n = ids.len() as u32;
-        self.select(ptr, n)?;
+        self.select(ptr, n, self.vocab)?;
         self.s.selected.read(ids)
     }
 
-    /// Queues the argmax of `n` rows of logits into `selected` (and resets the candidates' count).
-    fn select(&self, ptr: u64, n: u32) -> Res<()> {
+    /// The argmax of the first `cols` logits of one row (a draft over the first, most common, words).
+    pub(crate) fn argmax_first(&self, ptr: u64, cols: usize) -> Res<u32> {
+        self.select(ptr, 1, cols.min(self.vocab))?;
+        let mut id = [0u32];
+        self.s.selected.read(&mut id)?;
+        Ok(id[0])
+    }
+
+    /// Queues the argmax of `n` rows of `cols` logits into `selected` (and resets the candidates' count).
+    fn select(&self, ptr: u64, n: u32, cols: usize) -> Res<()> {
         self.k["select_tiles"].launch_2d(256, n, 256, &[
-            Arg::Ptr(ptr), Arg::Ptr(self.s.winners.ptr), Arg::I32(self.vocab as i32), Arg::Ptr(self.s.candidates.ptr)])?;
+            Arg::Ptr(ptr), Arg::Ptr(self.s.winners.ptr), Arg::I32(cols as i32), Arg::Ptr(self.s.candidates.ptr)])?;
         self.k["select_ids"].launch_2d(1, n, 256, &[
             Arg::Ptr(self.s.winners.ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(256)])
     }
@@ -1733,7 +1741,7 @@ impl<'g> Engine<'g> {
             self.argmax(self.s.logits.ptr, &mut id)?;
             return Ok(id[0]);
         }
-        self.select(self.s.logits.ptr, 1)?;
+        self.select(self.s.logits.ptr, 1, self.vocab)?;
         self.k["select_candidates"].launch(64, 256, &[Arg::Ptr(self.s.logits.ptr), Arg::Ptr(self.s.selected.ptr),
             Arg::F32(crate::run::Sampler::range(o)), Arg::Ptr(self.s.candidates.ptr), Arg::Ptr(self.s.candidates.ptr + 8),
             Arg::I32(self.vocab as i32), Arg::I32(CANDIDATES as i32)])?;

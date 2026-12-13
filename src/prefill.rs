@@ -564,12 +564,6 @@ impl Engine<'_> {
             let l = &self.layers[il];
             let slots = self.cache.get_all(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]])?;
             lap(1, &mut clock);
-            if il + 1 < LAYERS {
-                let all: Vec<usize> = (0..256).collect();
-                let next = &self.layers[il + 1];
-                self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
-            }
-            lap(2, &mut clock);
             let table: Vec<u64> = slots.iter().flatten().copied().collect();
             let at_host = il * 256 * 3 * 8;
             host.slice()[at_host..at_host + table.len() * 8].copy_from_slice(unsafe { std::slice::from_raw_parts(table.as_ptr().cast::<u8>(), table.len() * 8) });
@@ -602,7 +596,23 @@ impl Engine<'_> {
         let table = |i: usize| Arg::Ptr(base + (jobs.tables + i * j * 8) as u64);
         let (starts, pairs) = (Arg::Ptr(base + jobs.starts as u64), Arg::Ptr(base + jobs.pairs as u64));
         self.tc_experts(b, l, j, n, &table, starts, pairs, per == 128)?;
-        GROUPING.with(|g| g.borrow().as_ref().expect("made above").1[il].record(&Stream::main()))
+        GROUPING.with(|g| g.borrow().as_ref().expect("made above").1[il].record(&Stream::main()))?;
+        // The next layer's experts, on the copy engine, once this layer's kernels are queued: the SSD tier's reads block
+        // this thread, and before the launches they left the GPU idle. This layer's slots stay protected until the next
+        // `begin`, so nothing they hold is evicted.
+        self.layer_ahead(il)
+    }
+
+    /// Starts bringing all of layer `il + 1`'s experts in on the side stream (none past the last layer).
+    fn layer_ahead(&mut self, il: usize) -> Res<()> {
+        if il + 1 < LAYERS {
+            let mut clock = std::time::Instant::now();
+            let all: Vec<usize> = (0..256).collect();
+            let next = &self.layers[il + 1];
+            self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
+            lap(2, &mut clock);
+        }
+        Ok(())
     }
 
     /// The block's experts; returns how many tokens go on (fewer only in an MTP check that dropped trailing drafts).
@@ -638,11 +648,7 @@ impl Engine<'_> {
         // A large block uses nearly every expert of every layer: bring the next layer's in on the copy engine while this
         // layer computes. The next layer's lookups then wait only for what has not landed yet (see Cache::begin).
         lap(2, &mut clock);
-        if n >= 256 && il + 1 < LAYERS && !crate::flags::has("ADA_NO_LAYER_AHEAD") {
-            let all: Vec<usize> = (0..256).collect();
-            let next = &self.layers[il + 1];
-            self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
-        }
+        let ahead = n >= 256 && !crate::flags::has("ADA_NO_LAYER_AHEAD");
         lap(3, &mut clock);
         for (t, (ids, slots)) in routes.iter().zip(&slots).enumerate() {
             for (k, &e) in ids.iter().enumerate() {
@@ -688,6 +694,10 @@ impl Engine<'_> {
             }
             self.each("silu_mul", n * 4096, &[Arg::Ptr(b.g.ptr), Arg::Ptr(b.u.ptr), Arg::Ptr(b.h.ptr), Arg::I32((n * 4096) as i32)])?;
             l.expert_grouped[2].launch_2d(j as u32, 32, 256, &[table(4), table(5), starts, pairs, Arg::Ptr(b.h.ptr), Arg::I32(1), Arg::Ptr(b.parts.ptr), Arg::Ptr(b.scores.ptr), Arg::I32(512), Arg::I32(2048)])?;
+        }
+        // the next layer's experts once this layer's kernels are queued (see experts_grouped_on_gpu)
+        if ahead {
+            self.layer_ahead(il)?;
         }
         self.expert_tail(b, il, n).map(|()| n)
     }

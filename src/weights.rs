@@ -752,6 +752,14 @@ impl Matrix {
         self.mul_part(x, out, 0, self.rows)
     }
 
+    /// out[0 .. nrows] = W[0 .. nrows] x: the first rows only (all of them for the integer path, which has no part).
+    pub fn mul_first(&self, x: u64, out: u64, nrows: usize) -> Res<()> {
+        if self.integer.is_some() || nrows >= self.rows {
+            return self.mul(x, out);
+        }
+        self.mul_part(x, out, 0, nrows)
+    }
+
     /// out[0 .. rows] = W[row0 .. row0 + rows] x: a stretch of rows (one expert of a stacked expert tensor).
     pub fn mul_part(&self, x: u64, out: u64, row0: usize, nrows: usize) -> Res<()> {
         assert!(row0 + nrows <= self.rows);

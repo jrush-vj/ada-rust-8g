@@ -577,21 +577,33 @@ static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, 
     } else {                                                           // Q6_K: ql[128], qh[64], scales[16], d
         static_assert(F == 14);
         const int n = sub / 4, part = sub % 4;
-        // 16-bit loads: a block is 210 bytes, so always 2-byte aligned (and only sometimes 4)
-        const unsigned short * ql = reinterpret_cast<const unsigned short *>(b + 64 * n + 32 * (part % 2));
-        const unsigned short * qh = reinterpret_cast<const unsigned short *>(b + 128 + 32 * n);
-        const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192) + 8 * n + 2 * part;
-        const float d = f16(b + 208), d0 = d * sc[0], d1 = d * sc[1];
-        #pragma unroll
-        for (int l2 = 0; l2 < 16; ++l2) {
-            const unsigned lw = ql[l2], hw = qh[l2];
+        // A block is 210 bytes, so only 2-byte aligned: each 32-byte run is read as five aligned 8-byte words and
+        // shifted into place (12 loads for the sub-block instead of 34 two-byte ones). The words read past a run stay
+        // inside the block (ql ends by byte 136 of it, qh by 200).
+        auto load32 = [](const uint8_t * p, uint32_t (&out)[8]) {
+            const uint64_t * a = reinterpret_cast<const uint64_t *>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(7));
+            const int r = 8 * int(reinterpret_cast<uintptr_t>(p) & 7);
+            uint64_t w[5];
             #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int l = 2 * l2 + k, lb = (lw >> (8 * k)) & 255, hb = (hw >> (8 * k)) & 255;
-                const int lo = part < 2 ? lb & 15 : lb >> 4;
-                const int q = (lo | (((hb >> (2 * part)) & 3) << 4)) - 32;
-                v[l] = (l < 16 ? d0 : d1) * q;
+            for (int i = 0; i < 5; ++i) w[i] = a[i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint64_t s = r ? (w[j] >> r) | (w[j + 1] << (64 - r)) : w[j];
+                out[2 * j] = uint32_t(s);
+                out[2 * j + 1] = uint32_t(s >> 32);
             }
+        };
+        uint32_t lw[8], hw[8];
+        load32(b + 64 * n + 32 * (part % 2), lw);
+        load32(b + 128 + 32 * n, hw);
+        const unsigned short s2 = *reinterpret_cast<const unsigned short *>(b + 192 + 8 * n + 2 * part);
+        const float d = f16(b + 208), d0 = d * int8_t(s2 & 255), d1 = d * int8_t(s2 >> 8);
+        #pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            const int lb = (lw[l / 4] >> (8 * (l % 4))) & 255, hb = (hw[l / 4] >> (8 * (l % 4))) & 255;
+            const int lo = part < 2 ? lb & 15 : lb >> 4;
+            const int q = (lo | (((hb >> (2 * part)) & 3) << 4)) - 32;
+            v[l] = (l < 16 ? d0 : d1) * q;
         }
     }
 }
