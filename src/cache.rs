@@ -62,6 +62,15 @@ pub struct Cache {
     /// A page-locked copy of every expert tensor, and where each (layer, matrix) starts in it: misses are copied by
     /// the GPU alone.
     source: Option<(Pinned, Vec<usize>)>,
+    /// When experts are pinned one by one: each (layer, matrix, expert)'s offset in the page-locked copy, u64::MAX for
+    /// one left in the file. Empty when whole tensors are pinned.
+    pin_at: Vec<u64>,
+    /// The SSD tier for experts left in the file: the files opened for direct I/O, where each is mapped (to turn a
+    /// pointer back into a file offset), and a page-locked staging buffer with the event of its last copies out.
+    files: Vec<Option<std::fs::File>>,
+    file_maps: Vec<(usize, usize)>,
+    file_stage: Option<(Pinned, Event)>,
+    pub file_bytes: u64,
     repack: HashMap<Kind, Kernel>,
     /// (layer, matrix, expert) -> slot
     held: HashMap<(u32, u32, u32), usize>,
@@ -125,6 +134,11 @@ impl Cache {
             miss_done: Event::new()?,
             prefetched: 0,
             source: None,
+            pin_at: Vec::new(),
+            files: Vec::new(),
+            file_maps: Vec::new(),
+            file_stage: None,
+            file_bytes: 0,
             repack,
             held: HashMap::new(),
             owner: vec![None; slots],
@@ -582,12 +596,21 @@ impl Cache {
         Ok(out)
     }
 
-    /// Copies every expert tensor into page-locked memory (about 12 GB for this model), in parallel.
-    pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
+    /// Copies the expert tensors into page-locked memory, in parallel: all of them when they fit in `budget` bytes
+    /// (GSQ, about 12 GB), else the experts most used per byte by the saved `profile`, one by one.
+    pub fn hold_in_ram<'m>(&mut self, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor, budget: usize,
+                           profile: &std::path::Path) -> Res<usize> {
         let mut tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
+        let whole: usize = tensors.iter().map(|t| (t.offset % 4096 + t.bytes).next_multiple_of(4096)).sum();
+        if whole > budget && std::env::var("ADA_PIN_BY").as_deref() != Ok("file") {
+            let uses: Option<Vec<u32>> = std::fs::read(profile).ok().filter(|b| b.len() == 120 * 256 * 4)
+                .map(|b| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+            if let Some(uses) = uses {
+                return self.hold_experts_in_ram(model, &tensors, budget, &uses);
+            }
+            eprintln!("no expert profile yet at {}: pinning whole expert tensors in file order", profile.display());
+        }
         let direct = std::env::var("ADA_DIRECT_PIN").as_deref() == Ok("1");
-        // Leave RAM for PLE, host KV, the OS and pageable expert tails.
-        let budget = if self.native { 12usize << 30 } else { usize::MAX };
         let mut starts = Vec::with_capacity(120);
         let mut total = 0;
         for t in &tensors {
@@ -653,9 +676,165 @@ impl Cache {
         Ok(total)
     }
 
+    /// For a model whose experts do not all fit in `budget`: the experts most used per byte (by `uses`, the saved
+    /// profile), one by one, into page-locked memory. The rest stay in the mapped file (page cache or SSD). Reads use
+    /// direct I/O through an aligned buffer per worker, so the page cache stays free for the experts left in the file.
+    fn hold_experts_in_ram(&mut self, model: &Model, all: &[&Tensor], budget: usize, uses: &[u32]) -> Res<usize> {
+        let size = |i: usize| all[i / 256].bytes / all[i / 256].shape[2];
+        let mut order: Vec<usize> = (0..120 * 256).collect();
+        order.sort_by(|&a, &b| (uses[b] as f64 / size(b) as f64).total_cmp(&(uses[a] as f64 / size(a) as f64)));
+        let mut chosen = Vec::new();
+        let mut total = 0usize;
+        for &i in &order {
+            let s = size(i).next_multiple_of(4096);
+            if total + s <= budget {
+                chosen.push((i, total));
+                total += s;
+            }
+        }
+        let mut host = Pinned::new(total)?;
+        let base = host.as_mut_ptr() as usize;
+        use rayon::prelude::*;
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let files: Vec<Option<std::fs::File>> = model.paths.iter()
+            .map(|p| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(p).ok()).collect();
+        let largest = (0..120).map(|t| all[t].bytes / all[t].shape[2]).max().unwrap_or(0);
+        let direct = std::sync::atomic::AtomicUsize::new(0);
+        chosen.par_chunks(32).for_each(|part| {
+            // an aligned bounce buffer: the expert's file offset need not be page aligned
+            let mut bounce = vec![0u8; largest + 3 * 4096];
+            let buf = (bounce.as_mut_ptr() as usize).next_multiple_of(4096) as *mut u8;
+            for &(i, at) in part {
+                let (t, e, s) = (all[i / 256], i % 256, size(i));
+                // SAFETY: each expert owns its own stretch of `host`; nothing on the device reads it before this joins.
+                let dst = (base + at) as *mut u8;
+                let from = t.offset + e * s;
+                let (start, head) = (from & !4095, from & 4095);
+                let len = (head + s).next_multiple_of(4096);
+                let mut done = 0usize;
+                if let Some(Some(f)) = files.get(t.file) {
+                    while done < len {
+                        // SAFETY: `buf` has room for `len` bytes (largest expert plus two pages of slack).
+                        let got = unsafe { libc::pread(f.as_raw_fd(), buf.add(done) as *mut libc::c_void, len - done, (start + done) as libc::off_t) };
+                        if got <= 0 { break; }
+                        done += got as usize;
+                    }
+                }
+                if done >= head + s {
+                    // SAFETY: both ranges hold `s` bytes and do not overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(buf.add(head), dst, s) };
+                    direct.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let d = &model.data(t)[e * s..(e + 1) * s];
+                    // SAFETY: as above.
+                    unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), dst, s) };
+                }
+            }
+        });
+        let mut pin_at = vec![u64::MAX; 120 * 256];
+        let mut covered = 0u64;
+        for &(i, at) in &chosen {
+            pin_at[i] = at as u64;
+            covered += uses[i] as u64;
+        }
+        let all_uses: u64 = uses.iter().map(|&u| u as u64).sum();
+        let all_bytes: usize = (0..120).map(|t| all[t].bytes).sum();
+        eprintln!("pinned {} of {} expert matrices by usage ({:.1} of {:.1} GB; {:.1}% of the profiled uses; {} read directly)",
+            chosen.len(), 120 * 256, total as f64 / 1e9, all_bytes as f64 / 1e9,
+            100.0 * covered as f64 / all_uses.max(1) as f64, direct.into_inner());
+        self.pin_at = pin_at;
+        self.source = Some((host, Vec::new()));
+        // the rest is read from the files by `read_from_files`
+        self.files = files;
+        self.file_maps = model.map_ranges();
+        Ok(total)
+    }
+
+    /// The SSD tier: experts left in the file, as (file, offset, bytes, device address), read with parallel direct
+    /// I/O into a page-locked staging buffer and copied from there on `which`'s stream. A part of the list that does
+    /// not fit the buffer waits for the previous part's copies to finish. A read that direct I/O refuses falls back
+    /// to the mapping.
+    fn read_from_files(&mut self, which: u8, list: Vec<(usize, usize, usize, u64)>) -> Res<()> {
+        const STAGE: usize = 256 << 20;
+        if self.file_stage.is_none() {
+            self.file_stage = Some((Pinned::new(STAGE)?, Event::new()?));
+        }
+        let (files, maps) = (&self.files, &self.file_maps);
+        let (stage, done) = self.file_stage.as_ref().expect("made above");
+        let stream = match which {
+            MAIN => &self.main.stream,
+            AHEAD => &self.ahead.stream,
+            _ => &self.miss.stream,
+        };
+        let base = stage.as_ptr() as usize;
+        use rayon::prelude::*;
+        use std::os::fd::AsRawFd;
+        let mut i = 0;
+        while i < list.len() {
+            // (file, aligned start, head, bytes, device address, offset in the stage, aligned span)
+            let mut part = Vec::new();
+            let mut used = 0usize;
+            while i < list.len() {
+                let (f, off, len, dst) = list[i];
+                let start = off & !4095;
+                let head = off - start;
+                let span = (head + len).next_multiple_of(4096);
+                if used + span > STAGE && !part.is_empty() {
+                    break;
+                }
+                if span > STAGE {
+                    return Err("an expert is larger than the SSD staging buffer".into());
+                }
+                part.push((f, start, head, len, dst, used, span));
+                used += span;
+                i += 1;
+            }
+            // the stage is free once the previous part's copies out of it have finished
+            done.synchronize()?;
+            part.par_iter().for_each(|&(f, start, head, len, _, at, span)| {
+                let to = (base + at) as *mut u8;
+                let mut got = 0usize;
+                if let Some(Some(file)) = files.get(f) {
+                    while got < span {
+                        // SAFETY: each entry owns [at, at + span) of the stage; the stage is idle (synchronized above).
+                        let n = unsafe { libc::pread(file.as_raw_fd(), to.add(got) as *mut libc::c_void, span - got, (start + got) as libc::off_t) };
+                        if n <= 0 { break; }
+                        got += n as usize;
+                    }
+                }
+                if got < head + len {
+                    // SAFETY: the mapping covers the expert (it came from it); the stage range is this entry's.
+                    unsafe { std::ptr::copy_nonoverlapping((maps[f].0 + start + head) as *const u8, to.add(head), len) };
+                }
+            });
+            for &(_, _, head, len, dst, at, _) in &part {
+                // SAFETY: the stage stays untouched until `done` passes, after these copies.
+                unsafe { crate::cuda::copy_direct(dst, (base + at + head) as *const u8, len, stream)? };
+            }
+            done.record(stream)?;
+            self.file_bytes += part.iter().map(|p| p.3 as u64).sum::<u64>();
+        }
+        Ok(())
+    }
+
+    /// The file and offset of a pointer into a mapped model file, when the SSD tier is set up.
+    fn locate(&self, p: usize) -> Option<(usize, usize)> {
+        if self.files.is_empty() {
+            return None;
+        }
+        self.file_maps.iter().position(|&(b, l)| (b..b + l).contains(&p)).map(|f| (f, p - self.file_maps[f].0))
+    }
+
     /// The raw bytes of expert `e` of a tensor.
     pub(crate) fn raw<'m>(&self, model: &'m Model, t: &Tensor, layer: usize, m: usize, e: usize) -> (*const u8, usize) {
         let size = t.bytes / t.shape[2];
+        // pinned one by one (hold_experts_in_ram)
+        if let (Some((host, _)), Some(&at)) = (&self.source, self.pin_at.get((layer * 3 + m) * 256 + e)) {
+            if at != u64::MAX {
+                // SAFETY: inside the allocation made by `hold_experts_in_ram`.
+                return (unsafe { (host.as_ptr() as *const u8).add(at as usize) }, size);
+            }
+        }
         match &self.source {
             // SAFETY: inside the allocation made by `hold_in_ram`.
             Some((host, starts)) if layer * 3 + m < starts.len() => (unsafe { (host.as_ptr() as *const u8).add(starts[layer * 3 + m] + e * size) }, size),
@@ -721,6 +900,34 @@ impl Cache {
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
     fn transfer(&mut self, gpu: &Gpu, which: u8, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
         self.transfer_bytes += misses.iter().map(|m| m.2 as u64).sum::<u64>();
+        // The wider GGUF formats are already in kernel layout: pinned experts are copied straight from page-locked RAM,
+        // the rest come from the SSD tier (parallel direct reads) when it is set up, else through the ring.
+        if self.native && !self.files.is_empty() {
+            let pinned = self.source.as_ref().map(|(h, _)| {
+                let base = h.as_ptr() as usize;
+                base..base + h.len()
+            });
+            let mut from_files = Vec::new();
+            {
+                let stream = match which {
+                    MAIN => &self.main.stream,
+                    AHEAD => &self.ahead.stream,
+                    _ => &self.miss.stream,
+                };
+                for &(_, p, len, dst) in &misses {
+                    if len > self.slot_bytes { return Err("expert exceeds slot".into()); }
+                    if pinned.as_ref().is_some_and(|r| r.contains(&p) && len <= r.end - p) {
+                        // SAFETY: the cache owns the entire allocation until GPU work is complete.
+                        unsafe { crate::cuda::copy_direct(dst, p as *const u8, len, stream)?; }
+                    } else if let Some((f, off)) = self.locate(p) {
+                        from_files.push((f, off, len, dst));
+                    } else {
+                        return Err("an expert is neither pinned nor in a mapped model file".into());
+                    }
+                }
+            }
+            return self.read_from_files(which, from_files);
+        }
         let lane = match which {
             MAIN => &mut self.main,
             AHEAD => &mut self.ahead,

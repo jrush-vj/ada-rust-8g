@@ -711,14 +711,22 @@ impl<'g> Engine<'g> {
         // Every expert in page-locked RAM (about 12 GB, locked), so misses are copied by the GPU without the CPU: done
         // when RAM allows it, unless ADA_PIN=0.
         let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
+        // The larger quantizations pin what free RAM allows (less 5 GB for the OS, the services, the n-gram rows, the
+        // host KV tier and the page cache of the experts left in the file); ADA_PIN_GB fixes it.
+        let budget = match std::env::var("ADA_PIN_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(gb) => gb << 30,
+            None if native => available_ram().saturating_sub(5 << 30),
+            None => usize::MAX,
+        };
         let pin = match std::env::var("ADA_PIN").as_deref() {
             Ok("0") => false,
             Ok(_) => true,
-            Err(_) => available_ram() > (if native { experts_bytes.min(12 << 30) } else { experts_bytes }) + (5 << 30),
+            Err(_) if native => budget >= 4 << 30,
+            Err(_) => available_ram() > experts_bytes + (5 << 30),
         };
         if pin {
             let started = std::time::Instant::now();
-            let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m])?;
+            let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m], budget, &profile)?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();

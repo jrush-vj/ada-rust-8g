@@ -205,6 +205,12 @@ impl Model {
         &self.maps[t.file][t.offset..t.offset + t.bytes]
     }
 
+    /// Where each file is mapped: (address, length), in file order. A pointer into a mapping gives back its file
+    /// offset, so a reader can fetch the same bytes with direct I/O instead of a page fault.
+    pub fn map_ranges(&self) -> Vec<(usize, usize)> {
+        self.maps.iter().map(|m| (m.as_ptr() as usize, m.len())).collect()
+    }
+
     /// Asks the kernel to bring a tensor into the page cache in the background.
     pub fn prefetch(&self, t: &Tensor) {
         // Advice only: a failure changes nothing but speed.
