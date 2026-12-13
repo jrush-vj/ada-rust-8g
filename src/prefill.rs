@@ -184,6 +184,14 @@ mod tests {
 
 /// Expert lookups of small blocks (MTP checks) that missed / hit the cache.
 pub static SMALL_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Experts left out by ADA_TAIL_SKIP in MTP checks.
+pub static TAIL_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ADA_TAIL_SKIP=R: the rank (1 to 7) from which a missed expert that every token of a check routes that low is skipped.
+fn tail_skip() -> Option<usize> {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("ADA_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).filter(|r| (1..8).contains(r)))
+}
 pub static SMALL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// CPU time in the expert hand-off of prompt blocks (ns): router wait, routing, cache lookups, prefetch, tables.
@@ -733,6 +741,30 @@ impl Engine<'_> {
             routes.truncate(n);
             scores.truncate(n * 8);
         }
+        // ADA_TAIL_SKIP=R (like Vibed's STRATA_ROUTE_TAIL_SKIP; changes the output): in an MTP check, an expert that is not in
+        // VRAM and that every token of the window routes at rank R or lower (0 = the best) is neither copied nor computed.
+        // It stands in as the token's best expert at weight 0, which the union below counts once.
+        if let (true, Some(from)) = (self.mtp_check && n > 1, tail_skip()) {
+            let mut best = std::collections::HashMap::<usize, usize>::new();
+            for ids in &routes {
+                for (k, &e) in ids.iter().enumerate() {
+                    let r = best.entry(e).or_insert(k);
+                    *r = (*r).min(k);
+                }
+            }
+            let mut skipped = 0u64;
+            for (t, ids) in routes.iter_mut().enumerate() {
+                for k in 1..8 {
+                    let e = ids[k];
+                    if best[&e] >= from && !self.cache.is_cached(il, e) {
+                        ids[k] = ids[0];
+                        scores[t * 8 + k] = 0.0;
+                        skipped += 1;
+                    }
+                }
+            }
+            TAIL_SKIPPED.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+        }
         lap(1, &mut clock);
         self.cache.begin();
         let l = &self.layers[il];
@@ -755,7 +787,8 @@ impl Engine<'_> {
                 for k in 0..8 {
                     let slot = [slots[t][0][k], slots[t][1][k], slots[t][2][k]];
                     match entries.iter_mut().find(|e| e.0 == slot) {
-                        Some(e) => e.1[t] = scores[t * 8 + k],
+                        // (a skipped expert stands in as the token's best one at weight 0: add, do not replace)
+                        Some(e) => e.1[t] += scores[t * 8 + k],
                         None => {
                             let mut w = [0f32; 4];
                             w[t] = scores[t * 8 + k];
