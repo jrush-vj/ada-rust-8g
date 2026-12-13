@@ -35,6 +35,51 @@ fn bytes_form(kind: Kind) -> Option<usize> {
     }
 }
 
+/// Bitwise comparison of both Q6 head layouts, including partial rows and padded inputs.
+pub fn check_compact(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let t = model.tensor("output.weight")?;
+    if t.kind != Kind::Q6K || t.shape[0] % 256 != 0 { return Err("expected Q6_K output".into()); }
+    let mut a = Matrix::load_with_head(&gpu, &model, t, false)?;
+    let mut b = Matrix::load_with_head(&gpu, &model, t, true)?;
+    let size = |m: &Matrix| m.ranges().iter().map(|v| v.1).sum::<usize>();
+    if size(&b) + t.elements() / 256 * 44 != size(&a) {
+        return Err("compact layout inactive, unset ADA_DP4A and ADA_MV_V".into());
+    }
+    let stride = a.cols + 16;
+    let input = Mem::new(4 * stride * 4)?;
+    let x: Vec<f32> = (0..4*stride).map(|i| (i as f32 * 0.173).sin()).collect();
+    input.write(0, &x)?;
+    let rows = a.rows.min(257);
+    let out = Mem::new(4 * (a.rows * 4).max(a.cols * rows))?;
+    let compare = |l: &Matrix, r: &Matrix, bytes: usize, f: &dyn Fn(&Matrix) -> Res<()>| -> Res<()> {
+        let mut first = vec![0u8; bytes];
+        let mut second = vec![0u8; bytes];
+        f(l)?;
+        out.read(&mut first)?;
+        second.fill(0xff);
+        out.write(0, &second)?;
+        f(r)?;
+        out.read(&mut second)?;
+        if first != second { return Err("compact head output mismatch".into()); }
+        Ok(())
+    };
+    compare(&a, &b, a.rows * 4, &|m| m.mul(input.ptr, out.ptr))?;
+    compare(&a, &b, rows * 4, &|m| m.mul_part(input.ptr, out.ptr, m.rows - rows, rows))?;
+    for n in 1..=4 {
+        compare(&a, &b, a.rows * n * 4, &|m| m.mul_many(input.ptr, stride, out.ptr, n))?;
+    }
+    println!("head bytes {} -> {}, single, partial and batches 1..4 identical", size(&a), size(&b));
+    // Restrict expansion to the first rows to bound scratch and host memory.
+    a.rows = rows;
+    b.rows = rows;
+    compare(&a, &b, a.cols * rows * 4, &|m| m.expanded(out.ptr).map(|_| ()))?;
+    compare(&a, &b, a.cols * rows * 2, &|m| m.expanded_half(out.ptr))?;
+    println!("FP32 and FP16 expansion identical on {rows} rows");
+    Ok(())
+}
+
 /// Compare each specialization to the original kernels with both raw and
 /// reconstructed Q8 inputs. Include a padded stride, all-zero block and tails.
 pub fn check_dp4a(path: &str) -> Res<()> {
@@ -242,6 +287,10 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn load(gpu: &Gpu, model: &Model, t: &Tensor) -> Res<Matrix> {
+        Self::load_with_head(gpu, model, t, std::env::var("ADA_COMPACT_HEAD").as_deref() == Ok("1"))
+    }
+
+    fn load_with_head(gpu: &Gpu, model: &Model, t: &Tensor, compact_head: bool) -> Res<Matrix> {
         let cols = t.shape[0];
         let rows = t.elements() / cols;
         let data = model.data(t);
@@ -269,7 +318,32 @@ impl Matrix {
                 // Values were stored as v - 32; back to 0..63.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | ((((v as i32 + 32) as u32) & 15) << (4 * j)))).collect();
                 let hi: Vec<u16> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u16, |h, (j, &v)| h | (((((v as i32 + 32) as u16) >> 4) & 3) << (2 * j)))).collect();
-                Matrix { integer, data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales: upload(&b.scales)? }, cols, rows, run: gpu.kernel(&mv_name("mv_six"))?, run_many: many(gpu, "mv_six_n")?, expand: gpu.kernel("dequant_six")?, expand_half: gpu.kernel("dequant_six_h")? }
+                // Preserve the native signed subscales and the exact FP32 block multiplier.
+                // The packed integer and vector-load experiments expect expanded scales.
+                let compact = t.name == "output.weight" && integer.is_none()
+                    && std::env::var_os("ADA_MV_V").is_none()
+                    && compact_head;
+                let scales = if compact {
+                    let mut packed = Vec::with_capacity(rows * cols / 256 * 20);
+                    for block in data.chunks_exact(210) {
+                        packed.extend_from_slice(&half(block, 208).to_le_bytes());
+                        packed.extend_from_slice(&block[192..208]);
+                    }
+                    assert_eq!(packed.len(), rows * cols / 256 * 20);
+                    upload(&packed)?
+                } else {
+                    upload(&b.scales)?
+                };
+                let (mv, batch, expand, expand_half) = if compact {
+                    ("mv_compact".to_owned(), "mv_compact_n", "dequant_compact", "dequant_compact_h")
+                } else {
+                    (mv_name("mv_six"), "mv_six_n", "dequant_six", "dequant_six_h")
+                };
+                Matrix {
+                    integer, data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales }, cols, rows,
+                    run: gpu.kernel(&mv)?, run_many: many(gpu, batch)?,
+                    expand: gpu.kernel(expand)?, expand_half: gpu.kernel(expand_half)?,
+                }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
                 // Eight weights to a word.
                 let words: Vec<u32> = b.q.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u32, |w, (j, &v)| w | (((v as u32) & 15) << (4 * j)))).collect();
@@ -533,7 +607,7 @@ impl Matrix {
                     Arg::I32(i32::from(*iq4)),
                 ],
             ),
-            Data::Six { q, hi, scales } => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(q, c / 2)), Arg::Ptr(off(hi, c / 4)), Arg::Ptr(off(scales, c / 16 * 4)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
+            Data::Six { q, hi, scales } => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(q, c / 2)), Arg::Ptr(off(hi, c / 4)), Arg::Ptr(off(scales, scales.bytes / self.rows)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
             Data::Half(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(w, c * 2)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
             Data::Full(w) => self.run.launch_shared(blocks, 256, shared, &[Arg::Ptr(off(w, c * 4)), Arg::Ptr(x), Arg::Ptr(out), cols, rows]),
         }

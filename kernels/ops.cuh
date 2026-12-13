@@ -347,7 +347,20 @@ static __device__ __forceinline__ void six_values(unsigned w, unsigned h, float 
     for (int j = 0; j < 8; ++j) v[j] = s * (small_float(((w >> (4 * j)) & 15u) | (((h >> (2 * j)) & 3u) << 4)) - 32.0f);
 }
 
-extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+// 256 Q6_K weights per warp iteration. Recreate the same FP32 scale as the loader.
+struct CompactSix {
+    float d;
+    signed char sub[16];
+};
+static_assert(sizeof(CompactSix) == 20, "Q6 scale layout");
+static __device__ __forceinline__ float six_scale(const float * s, size_t i) { return s[i]; }
+static __device__ __forceinline__ float six_scale(const CompactSix * s, size_t i) {
+    const CompactSix & b = s[i >> 4];
+    return b.d * float(b.sub[i & 15]);
+}
+
+template <typename S>
+static __device__ __forceinline__ void mv_six_impl(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                   const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
     // the input straight from L1/L2: copying it into shared memory first cost as much as the weights for short matrices
     const float * __restrict__ xs = x;
@@ -358,7 +371,7 @@ extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigne
         #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             float v[8];
-            six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);
+            six_values(q[words + i], hi[words + i], six_scale(scales, (size_t) r * (cols / 16) + (i >> 1)), v);
             const float4 a = ((const float4 *) xs)[2 * i], b = ((const float4 *) xs)[2 * i + 1];
             sum += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * b.x + v[5] * b.y + v[6] * b.z + v[7] * b.w;
         }
@@ -366,15 +379,32 @@ extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigne
         if (lane == 0) out[r] = v;
     }
 }
+extern "C" __global__ void mv_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                  const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
+    mv_six_impl(q, hi, scales, x, out, cols, rows);
+}
+extern "C" __global__ void mv_compact(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const CompactSix * __restrict__ scales,
+                                  const float * __restrict__ x, float * __restrict__ out, int cols, int rows) {
+    mv_six_impl(q, hi, scales, x, out, cols, rows);
+}
 
 
-extern "C" __global__ void dequant_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+template <typename S>
+static __device__ __forceinline__ void dequant_six_impl(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                        float * __restrict__ out, int n) {
     GRID_1D(n) {
         const int word = i / 8, j = i % 8;
         const unsigned v = ((q[word] >> (4 * j)) & 15u) | (((hi[word] >> (2 * j)) & 3u) << 4);
-        out[i] = scales[i / 16] * (small_float(v) - 32.0f);
+        out[i] = six_scale(scales, i / 16) * (small_float(v) - 32.0f);
     }
+}
+extern "C" __global__ void dequant_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                       float * __restrict__ out, int n) {
+    dequant_six_impl(q, hi, scales, out, n);
+}
+extern "C" __global__ void dequant_compact(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const CompactSix * __restrict__ scales,
+                                       float * __restrict__ out, int n) {
+    dequant_six_impl(q, hi, scales, out, n);
 }
 
 // ---------------------------------------------------------------------------------------- fused steps (one token)
@@ -670,8 +700,8 @@ static __device__ void mvn_nib(const unsigned * __restrict__ q, const unsigned c
     }
 }
 
-template <int N>
-static __device__ void mvn_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+template <int N, typename S>
+static __device__ void mvn_six(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                const float * xs, float * __restrict__ out, int cols, int rows) {
     const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
     for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += step) {
@@ -680,7 +710,7 @@ static __device__ void mvn_six(const unsigned * __restrict__ q, const unsigned s
         #pragma unroll 4
         for (int i = lane; i < cols / 8; i += 32) {
             float v[8];
-            six_values(q[words + i], hi[words + i], scales[(size_t) r * (cols / 16) + (i >> 1)], v);
+            six_values(q[words + i], hi[words + i], six_scale(scales, (size_t) r * (cols / 16) + (i >> 1)), v);
             #pragma unroll
             for (int k = 0; k < N; ++k) {
                 const float4 a = ((const float4 *) xs)[k * (cols / 4) + 2 * i], b = ((const float4 *) xs)[k * (cols / 4) + 2 * i + 1];
@@ -736,6 +766,12 @@ static __device__ void mvn_wide(const void * __restrict__ w, const float * xs, f
         stage_n<N>(xs, x, stride, cols);                                                                           \
         mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                            \
     }                                                                                                              \
+    extern "C" __global__ void mv_compact_n##N(const unsigned * q, const unsigned short * hi, const CompactSix * scales, const float * x, \
+                                           int stride, float * out, int cols, int rows) {                          \
+        extern __shared__ __align__(16) float xs[];                                                                \
+        stage_n<N>(xs, x, stride, cols);                                                                           \
+        mvn_six<N>(q, hi, scales, xs, out, cols, rows);                                                            \
+    }                                                                                                              \
     extern "C" __global__ void mv_bf16_n##N(const uint2 * w, const float * x, int stride, float * out, int cols, int rows) { \
         extern __shared__ __align__(16) float xs[];                                                                \
         stage_n<N>(xs, x, stride, cols);                                                                           \
@@ -778,11 +814,12 @@ extern "C" __global__ void dequant_nib_h(const unsigned * __restrict__ q, const 
     }
 }
 
-extern "C" __global__ void dequant_six_h(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+template <typename S>
+static __device__ __forceinline__ void dequant_six_h_impl(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const S * __restrict__ scales,
                                          __half * __restrict__ out, int n) {
     GRID_1D(n / 8) {
         const unsigned w = q[i], h = hi[i];
-        const float sc = scales[i / 2];
+        const float sc = six_scale(scales, i / 2);
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] = sc * (small_float(((w >> (4 * j)) & 15u) | (((h >> (2 * j)) & 3u) << 4)) - 32.0f);
@@ -790,6 +827,14 @@ extern "C" __global__ void dequant_six_h(const unsigned * __restrict__ q, const 
         o.x = pack_half2(v[0], v[1]); o.y = pack_half2(v[2], v[3]); o.z = pack_half2(v[4], v[5]); o.w = pack_half2(v[6], v[7]);
         ((uint4 *) out)[i] = o;
     }
+}
+extern "C" __global__ void dequant_six_h(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const float * __restrict__ scales,
+                                         __half * __restrict__ out, int n) {
+    dequant_six_h_impl(q, hi, scales, out, n);
+}
+extern "C" __global__ void dequant_compact_h(const unsigned * __restrict__ q, const unsigned short * __restrict__ hi, const CompactSix * __restrict__ scales,
+                                         __half * __restrict__ out, int n) {
+    dequant_six_h_impl(q, hi, scales, out, n);
 }
 
 extern "C" __global__ void dequant_bf16_h(const unsigned short * __restrict__ w, __half * __restrict__ out, int n) {

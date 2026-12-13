@@ -206,6 +206,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
             };
             crate::server::serve(&mut engine, vision.as_ref(), &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
         }
+        "check-compact" => crate::weights::check_compact(need()?),
         "check-dp4a" => crate::weights::check_dp4a(need()?),
         "check-head" => crate::head_check::run(need()?, args.get(2).ok_or("give the capture directory")?),
         "mv-bench" => run::mv_bench(need()?),
