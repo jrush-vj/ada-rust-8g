@@ -430,7 +430,7 @@ const STAGE_BYTES: usize = 4096 * 110;
 const KERNELS: &[&str] = &[
     "select_tiles", "select_ids",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -1334,6 +1334,16 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
+    pub(crate) fn qsa_kernel(batch: bool) -> &'static str {
+        static SELECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let mode = SELECT.get_or_init(|| std::env::var("ADA_QSA_SCAN").unwrap_or_default());
+        if mode == "1" || mode == if batch { "prompt" } else { "decode" } {
+            "qsa_scan_select"
+        } else {
+            "qsa_select"
+        }
+    }
+
     fn qsa_cells_at(&self) -> u64 {
         self.qsa_layout()[4]
     }
@@ -1364,7 +1374,7 @@ impl<'g> Engine<'g> {
         self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
         self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
         let dump = std::env::var_os("ADA_QSA_DUMP");
-        self.run("qsa_select", 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
+        self.run(Self::qsa_kernel(false), 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
         // ADA_QSA_DUMP=dir: this layer's block scores and picks, overwritten each token (the last one stays)
         if let Some(dir) = dump {
             let (mut sc, mut fl) = (vec![0f32; nv], vec![0u8; nv]);

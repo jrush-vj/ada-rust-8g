@@ -140,11 +140,21 @@ extern "C" __global__ void qsa_relu_sum(const float * __restrict__ dots, int str
     }
 }
 
+static __device__ __forceinline__ unsigned qsa_scan(unsigned x, int lane) {
+    #pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+        unsigned lower = __shfl_up_sync(0xffffffffu, x, delta);
+        if (lane >= delta) x += lower;
+    }
+    return x;
+}
+
 // Marks the QSA_TOP best visible blocks of each query (ties to the lower block): flags[t * nb + b] = 1. One thread block
 // per query (any multiple of 32 threads up to 1024); nv = (pos + t + 1) / 4. Scores are sums of rectified values, so
 // their bits order like the values. With `list` set, the kept blocks of query t are also written in order to
 // list[t * QSA_TOP ..] when it sees more than QSA_TOP; flags may then be null.
-extern "C" __global__ void qsa_select(const float * __restrict__ score, unsigned char * __restrict__ flags, int nb, int pos,
+template<bool Parallel>
+static __device__ __forceinline__ void select_blocks(const float * __restrict__ score, unsigned char * __restrict__ flags, int nb, int pos,
                                       int * __restrict__ list) {
     __shared__ unsigned int hist[2048];
     __shared__ unsigned int sh_prefix, sh_need;
@@ -183,7 +193,32 @@ extern "C" __global__ void qsa_select(const float * __restrict__ score, unsigned
             }
         }
         __syncthreads();
-        if (tid < 32) {
+        if (Parallel) {
+            // Sum 32 ranges concurrently, then locate the rank inside its
+            // winning range with a second scan. Counts are exact integers.
+            const int per = bins / 32;
+            for (int group = wid; group < 32; group += nw) {
+                int d = bins - 1 - group * per - lane;
+                unsigned count = hist[d] + (per == 64 ? hist[d - 32] : 0);
+                unsigned sum = __reduce_add_sync(0xffffffffu, count);
+                if (lane == 0) w_gt[group] = sum;
+            }
+            __syncthreads();
+            if (wid == 0) {
+                unsigned end = qsa_scan(w_gt[lane], lane);
+                int group = __ffs(__ballot_sync(0xffffffffu, end >= need)) - 1;
+                unsigned above = __shfl_sync(0xffffffffu, end - w_gt[lane], group);
+                int d = bins - 1 - group * per - lane * (per / 32);
+                unsigned first = hist[d];
+                unsigned count = first + (per == 64 ? hist[d - 1] : 0);
+                unsigned before = above + qsa_scan(count, lane) - count;
+                if (before < need && before + count >= need) {
+                    bool second = before + first < need;
+                    sh_prefix = prefix | ((unsigned)(d - int(second)) << shift);
+                    sh_need = need - before - (second ? first : 0);
+                }
+            }
+        } else if (tid < 32) {
             // lane l holds the l-th group of bins / 32 digits counted from the top
             const int per = bins / 32, top = bins - 1 - per * tid;
             unsigned int mine = 0;
@@ -232,7 +267,13 @@ extern "C" __global__ void qsa_select(const float * __restrict__ score, unsigned
     }
     if (lane == 0) { w_gt[wid] = gt; w_eq[wid] = eq; }
     __syncthreads();
-    if (tid == 0) {
+    if (Parallel && wid == 0) {
+        int g = lane < nw ? w_gt[lane] : 0;
+        int e = lane < nw ? w_eq[lane] : 0;
+        int ties = qsa_scan(e, lane) - e;
+        w_ties[lane] = ties;
+        w_kept[lane] = qsa_scan(g, lane) - g + min(ties, (int)need);
+    } else if (!Parallel && tid == 0) {
         int ties = 0, kept = 0;
         for (int w = 0; w < nw; ++w) {
             w_ties[w] = ties;
@@ -258,6 +299,14 @@ extern "C" __global__ void qsa_select(const float * __restrict__ score, unsigned
         at += __popc(keeps);
     }
     if (f) for (int b = nv + tid; b < nb; b += blockDim.x) f[b] = 0;
+}
+
+extern "C" __global__ void qsa_select(const float *score, unsigned char *flags, int nb, int pos, int *list) {
+    select_blocks<false>(score, flags, nb, pos, list);
+}
+
+extern "C" __global__ void qsa_scan_select(const float *score, unsigned char *flags, int nb, int pos, int *list) {
+    select_blocks<true>(score, flags, nb, pos, list);
 }
 
 // One query (at position pos) after qsa_select: its attended cells in order, the 4 cells of each kept block, then its own
