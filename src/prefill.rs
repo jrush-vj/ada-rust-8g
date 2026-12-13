@@ -457,7 +457,7 @@ impl Engine<'_> {
                             self.each("f32_to_f16", cn * 512, &[Arg::Ptr(qi + (c0 * 512 * 4) as u64), Arg::Ptr(b.inputs_half.ptr), Arg::I32((cn * 512) as i32)])?;
                             self.blas.mul_half(x.pooled.ptr, nb, 128, b.inputs_half.ptr, dots, cn * 4)?;
                             self.each("qsa_relu_sum", cn * nb, &[Arg::Ptr(dots), Arg::I32(nb as i32), Arg::Ptr(scores), Arg::I32(cn as i32), Arg::I32((pos + c0) as i32), Arg::I32(nb as i32)])?;
-                            self.run(Self::qsa_kernel(true), cn, 256, &[Arg::Ptr(scores), Arg::Ptr(0), Arg::I32(nb as i32), Arg::I32((pos + c0) as i32), Arg::Ptr(list + (c0 * QSA_TOP * 4) as u64)])?;
+                            self.run(Self::qsa_kernel(Some(nb)), cn, 256, &[Arg::Ptr(scores), Arg::Ptr(0), Arg::I32(nb as i32), Arg::I32((pos + c0) as i32), Arg::Ptr(list + (c0 * QSA_TOP * 4) as u64)])?;
                         }
                     }
                 }

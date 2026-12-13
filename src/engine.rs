@@ -1334,10 +1334,15 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
-    pub(crate) fn qsa_kernel(batch: bool) -> &'static str {
+    pub(crate) fn qsa_kernel(prompt_blocks: Option<usize>) -> &'static str {
         static SELECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let mode = SELECT.get_or_init(|| std::env::var("ADA_QSA_SCAN").unwrap_or_default());
-        if mode == "1" || mode == if batch { "prompt" } else { "decode" } {
+        // Parallel scans help the single-query launch. For large prompt
+        // histograms the extra work lost to the original selector at 32K
+        // and 64K blocks. Keep the old path above the measured win range.
+        let batch = prompt_blocks.is_some();
+        if prompt_blocks.unwrap_or(0) <= 8192
+            && (mode == "1" || mode == if batch { "prompt" } else { "decode" }) {
             "qsa_scan_select"
         } else {
             "qsa_select"
@@ -1374,7 +1379,7 @@ impl<'g> Engine<'g> {
         self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
         self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
         let dump = std::env::var_os("ADA_QSA_DUMP");
-        self.run(Self::qsa_kernel(false), 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
+        self.run(Self::qsa_kernel(None), 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
         // ADA_QSA_DUMP=dir: this layer's block scores and picks, overwritten each token (the last one stays)
         if let Some(dir) = dump {
             let (mut sc, mut fl) = (vec![0f32; nv], vec![0u8; nv]);
