@@ -86,6 +86,8 @@ pub struct Cache {
     /// While a prompt is read: slots kept whatever happens (the most valuable experts), so that the prompt's pass over
     /// every expert of every layer streams through the rest instead of flushing the cache.
     protected: Vec<bool>,
+    /// Remaining slots reserved for tensors outside the pinned host prefix.
+    retain_pageable: usize,
     protecting: bool,
     /// For routing on the GPU: the packed-slot address of every (layer, matrix, expert), 0 when not cached, mirrored
     /// on the device; and, per (layer, matrix), the device address of its original blocks in the page-locked copy and
@@ -139,6 +141,7 @@ impl Cache {
             misses: 0,
             lent: 0,
             protected: vec![false; slots],
+            retain_pageable: 0,
             protecting: false,
             table: vec![0; 40 * 3 * 256],
             table_mem: Mem::new(40 * 3 * 256 * 8)?,
@@ -211,7 +214,18 @@ impl Cache {
         }
         self.lent = 0;
         self.protected.fill(false);
+        self.retain_pageable = 0;
         self.protecting = false;
+    }
+
+    /// A large block visits every expert. Keep a contiguous run of the
+    /// pageable tail resident between blocks instead of cycling it through
+    /// the filesystem. Always reserve two full layers and a victim margin.
+    pub fn retain_pageable(&mut self) {
+        if self.native && !self.protecting && self.source.is_some()
+            && std::env::var("ADA_KEEP_TAIL").as_deref() == Ok("1") {
+            self.retain_pageable = (self.slots - self.lent).saturating_sub(2 * 768 + 128);
+        }
     }
 
     /// (ADA_PROTECT=1; measured no gain: eviction already favours popular experts.) For the rest of the prompt: protects the most valuable cached matrices, leaving at least `stream` slots (empty
@@ -515,6 +529,20 @@ impl Cache {
             }
         }
         self.transfer(gpu, MAIN, misses)?;
+        if self.retain_pageable > 0 {
+            let pinned = self.source.as_ref().map_or(0, |(_, starts)| starts.len());
+            for m in 0..3 {
+                if layer * 3 + m < pinned { continue; }
+                for addresses in &out {
+                    let slot = (addresses[m] - self.mem.ptr) as usize / self.slot_bytes;
+                    if !self.protected[slot] {
+                        self.protected[slot] = true;
+                        self.retain_pageable -= 1;
+                        if self.retain_pageable == 0 { return Ok(out); }
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 

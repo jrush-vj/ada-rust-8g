@@ -866,6 +866,9 @@ impl Engine<'_> {
             self.batch = Some(Batch::carve(ctx, base, cap, stage));
             // room for three layers' experts to stream through (this layer's, the next one's, and a margin)
             self.cache.protect_for_prompt(3 * 768);
+            if group_on_gpu(n) && self.prompt_end > end {
+                self.cache.retain_pageable();
+            }
         }
         let b = self.batch.take().ok_or("batch buffers missing")?;
         let pos = self.tokens.len();
