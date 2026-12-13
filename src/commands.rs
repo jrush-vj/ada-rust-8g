@@ -199,6 +199,12 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let model = Model::open(need()?)?;
             let tokenizer = Tokenizer::load(&model)?;
             let mut engine = crate::engine::Engine::load(&gpu, &model, run::context(), run::cache_bytes())?;
+            // the system-prompt state an earlier run saved, if it still fits this model, binary and settings
+            engine.load_snapshot();
+            // the first request's one-time costs, paid before the server answers (ADA_NO_WARMUP=1 skips)
+            if let Err(e) = run::warm_up(&mut engine, &tokenizer) {
+                eprintln!("warm-up failed: {e}");
+            }
             // pictures when ADA_MMPROJ names the mmproj file
             let vision = match crate::vision::Vision::path() {
                 Some(p) => Some(crate::vision::Vision::open(&p)?),

@@ -16,13 +16,13 @@ fn qsa_chunk(context: usize) -> usize {
 /// Experts of a prompt on the tensor cores (FP16 inputs and weights, FP32 sums), unless ADA_TC=0.
 fn tensor_cores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ADA_TC").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| crate::flags::var("ADA_TC").map_or(true, |v| v != "0"))
 }
 
 /// Dense matrices of a prompt on the tensor cores too (FP16), unless ADA_TC=0 or ADA_DENSE32=1.
 fn half_dense() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| tensor_cores() && std::env::var_os("ADA_DENSE32").is_none())
+    *ON.get_or_init(|| tensor_cores() && !crate::flags::has("ADA_DENSE32"))
 }
 
 /// Prompts at least this long put the expert cache back as it was when they end (`Engine::end_prompt`).
@@ -30,13 +30,13 @@ const REFILL_AFTER: usize = 8192;
 
 fn hgemm16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ADA_HGEMM16").is_some())
+    *ON.get_or_init(|| crate::flags::has("ADA_HGEMM16"))
 }
 
 /// The largest prompt block (ADA_BLOCK, default 8192); `Engine::prompt_block` picks what fits.
 pub fn block_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| std::env::var("ADA_BLOCK").ok().and_then(|v| v.parse().ok()).map_or(8192, |v: usize| v.clamp(4, 8192)))
+    *SIZE.get_or_init(|| crate::flags::var("ADA_BLOCK").and_then(|v| v.parse().ok()).map_or(8192, |v: usize| v.clamp(4, 8192)))
 }
 
 /// Per-token working vectors, one block's worth of each.
@@ -190,7 +190,7 @@ pub static TAIL_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// ADA_TAIL_SKIP=R: the rank (1 to 7) from which a missed expert that every token of a check routes that low is skipped.
 fn tail_skip() -> Option<usize> {
     static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("ADA_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).filter(|r| (1..8).contains(r)))
+    *R.get_or_init(|| crate::flags::var("ADA_TAIL_SKIP").and_then(|v| v.parse().ok()).filter(|r| (1..8).contains(r)))
 }
 pub static SMALL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -231,7 +231,7 @@ impl Jobs {
 /// Experts of large blocks grouped on the GPU (no wait for the router each layer), unless ADA_CPU_GROUP is set.
 fn group_on_gpu(n: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    n >= 256 && *ON.get_or_init(|| tensor_cores() && std::env::var_os("ADA_CPU_GROUP").is_none())
+    n >= 256 && *ON.get_or_init(|| tensor_cores() && !crate::flags::has("ADA_CPU_GROUP"))
 }
 
 thread_local! {
@@ -278,7 +278,7 @@ impl Engine<'_> {
     // Only generated text and text-only micro-prompts have scalar RoPE positions.
     fn sparse_rows(&self, n: usize) -> bool {
         self.window < self.context && (self.mtp_check ||
-            (n <= 4 && self.images.is_empty() && std::env::var("ADA_SPARSE_TAIL").as_deref() == Ok("1")
+            (n <= 4 && self.images.is_empty() && crate::flags::is("ADA_SPARSE_TAIL", "1")
              && self.layers.iter().all(|l| !matches!(l.mix, Mix::Attention { qsa: None, .. }))))
     }
 
@@ -291,7 +291,7 @@ impl Engine<'_> {
     /// on the same inputs, or by rms_h).
     fn mm_from(&self, b: &Batch, w: &Matrix, x: u64, stride: usize, out: u64, n: usize, converted: bool) -> Res<()> {
         // A few tokens: read each weight once and skip expanding the matrix.
-        if n <= 8 && std::env::var_os("ADA_NO_MANY").is_none() {
+        if n <= 8 && !crate::flags::has("ADA_NO_MANY") {
             return w.mul_many(x, stride, out, n);
         }
         assert!(w.rows * w.cols * 4 <= b.weights.bytes, "matrix larger than the scratch space");
@@ -299,7 +299,7 @@ impl Engine<'_> {
             // Sizes padded to multiples of 8 (the mixers' 260), else cuBLAS leaves the tensor cores out.
             let (rows, cols) = (w.rows.next_multiple_of(8), w.cols.next_multiple_of(8));
             assert!(rows * cols * 2 <= b.weights_half.bytes && n * cols * 2 <= b.inputs_half.bytes, "larger than the scratch space");
-            if rows == w.rows && cols == w.cols && std::env::var_os("ADA_HALF_VIA_F32").is_none() {
+            if rows == w.rows && cols == w.cols && !crate::flags::has("ADA_HALF_VIA_F32") {
                 // decoded straight to FP16
                 w.expanded_half(b.weights_half.ptr)?;
             } else {
@@ -339,12 +339,12 @@ impl Engine<'_> {
     fn mix_block(&self, b: &Batch, m: &Mixer, n: usize, combine: bool) -> Res<()> {
         // A few tokens (MTP checks): decoding's fused mixers for up to 4 tokens, each weight read once
         if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
-            if std::env::var_os("ADA_MIXN_OFF").is_none() {
+            if !crate::flags::has("ADA_MIXN_OFF") {
                 self.run("mix_down_n", 4 * 33, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::I32(260), Arg::F32(EPS), Arg::I32(n as i32)])?;
                 return self.run("mix_up_n", 256, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
             }
         }
-        if half_dense() && n > 8 && std::env::var_os("ADA_MIX_OLD").is_none() {
+        if half_dense() && n > 8 && !crate::flags::has("ADA_MIX_OLD") {
             // the norm writes the FP16 inputs of the down product and each row's scale; the mixing recomputes the normed
             // values from the residual
             if combine {
@@ -381,7 +381,7 @@ impl Engine<'_> {
                 self.mm_from(b, beta_alpha, b.mixed.ptr, D, b.four.ptr, n, true)?;
                 self.each("delta_gates_b", n * 32, &[Arg::Ptr(b.four.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
                 // The convolution reads the 3 inputs before the block, then the block's own.
-                if std::env::var("ADA_DIRECT_CONV").as_deref() == Ok("1") {
+                if crate::flags::is("ADA_DIRECT_CONV", "1") {
                     let (at, slots) = (Arg::I32(pos as i32), Arg::I32(CONV_RING as i32));
                     self.each("conv_strided", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr),
                         Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), at, slots, count])?;
@@ -400,7 +400,7 @@ impl Engine<'_> {
                 }
                 self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
                 // 4096 state rows, a pair of threads each (ADA_DELTA_WARP=1: 4 to a warp)
-                if !self.mtp_check && std::env::var_os("ADA_DELTA_WARP").is_some() {
+                if !self.mtp_check && crate::flags::has("ADA_DELTA_WARP") {
                     self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
                 } else {
                     // MTP checks keep the state after each token but the last: slab t, then layer il - il / 4 among the
@@ -479,7 +479,7 @@ impl Engine<'_> {
                         // Scores are dead once all per-query selection lists exist.
                         // Never read the list for queries that saw <= TOP blocks.
                         if selecting && (pos + 1) / QSA_POOL > QSA_TOP && n <= self.window
-                            && std::env::var("ADA_KV_UNION").as_deref() == Ok("1") {
+                            && crate::flags::is("ADA_KV_UNION", "1") {
                             let blocks = historical.div_ceil(QSA_POOL);
                             let words = blocks.div_ceil(32);
                             mask = b.qsa.ptr + qs.scores as u64;
@@ -516,16 +516,16 @@ impl Engine<'_> {
     /// A layer's routed experts on the tensor cores: b.mixed -> b.parts (each pair's output times its weight).
     fn tc_experts(&self, b: &Batch, l: &Layer, j: usize, n: usize, table: &dyn Fn(usize) -> Arg, starts: Arg, pairs: Arg, wide: bool) -> Res<()> {
         match &l.expert_tc2 {
-            Some(k) if std::env::var_os("ADA_TC1").is_none() => {
+            Some(k) if !crate::flags::has("ADA_TC1") => {
                 // 64-token jobs: 128-row tiles unless ADA_TALL=0 (each staged input then serves twice the rows)
-                let threshold = std::env::var("ADA_TALL_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let tall = !wide && n >= threshold && std::env::var("ADA_TALL").map_or(true, |v| v != "0");
+                let threshold = crate::flags::var("ADA_TALL_FROM").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let tall = !wide && n >= threshold && crate::flags::var("ADA_TALL").map_or(true, |v| v != "0");
                 let ((gu, gu_shared), (down, down_shared)) = if tall { (&k.tall[0], &k.tall[1]) } else { (&k.gu[usize::from(wide)], &k.down[usize::from(wide)]) };
                 let rows = if tall { 128 } else { 64 };
                 // inputs in FP16 once; silu(gate) * up in FP16 into b.h's room
                 // The router converted exactly this matrix. Grouping uses
                 // jobs and scores, leaving the converted rows intact.
-                if n <= 8 || !half_dense() || std::env::var("ADA_REUSE_HALF").as_deref() != Ok("1") {
+                if n <= 8 || !half_dense() || !crate::flags::is("ADA_REUSE_HALF", "1") {
                     self.each("rows_to_half", n * D, &[Arg::Ptr(b.mixed.ptr), Arg::I32(D as i32), Arg::I32(D as i32), Arg::Ptr(b.inputs_half.ptr), Arg::I32(n as i32), Arg::I32(D as i32)])?;
                 }
                 gu.launch_2d_shared(j as u32, (512 / rows) as u32, 256, *gu_shared, &[table(0), table(1), table(2), table(3), starts, pairs, Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.h.ptr)])?;
@@ -580,7 +580,7 @@ impl Engine<'_> {
         })?;
         let j = jobs.jmax;
         // ADA_TOK128=1: 128 tokens to a job (each expert's weights decoded half as often, but fewer blocks run: slower)
-        let per = if self.layers[il].expert_tc2.is_some() && std::env::var_os("ADA_TC1").is_none() && std::env::var_os("ADA_TOK128").is_some() { 128 } else { 64 };
+        let per = if self.layers[il].expert_tc2.is_some() && !crate::flags::has("ADA_TC1") && crate::flags::has("ADA_TOK128") { 128 } else { 64 };
         self.run(
             "group_b",
             1,
@@ -612,7 +612,7 @@ impl Engine<'_> {
             self.experts_grouped_on_gpu(b, il, n)?;
             return self.expert_tail(b, il, n).map(|()| n);
         }
-        if n <= 4 && std::env::var_os("ADA_SMALL_TC").is_none() {
+        if n <= 4 && !crate::flags::has("ADA_SMALL_TC") {
             return self.expert_block_small(b, il, n);
         }
         let mut logits = vec![0f32; n * 256];
@@ -638,7 +638,7 @@ impl Engine<'_> {
         // A large block uses nearly every expert of every layer: bring the next layer's in on the copy engine while this
         // layer computes. The next layer's lookups then wait only for what has not landed yet (see Cache::begin).
         lap(2, &mut clock);
-        if n >= 256 && il + 1 < LAYERS && std::env::var_os("ADA_NO_LAYER_AHEAD").is_none() {
+        if n >= 256 && il + 1 < LAYERS && !crate::flags::has("ADA_NO_LAYER_AHEAD") {
             let all: Vec<usize> = (0..256).collect();
             let next = &self.layers[il + 1];
             self.cache.prefetch(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &all)?;
@@ -655,7 +655,7 @@ impl Engine<'_> {
         }
         self.mark("b expert fetch")?;
         // A popular expert's tokens are split into chunks, so that no single block of the GPU gets most of the work.
-        let chunk = std::env::var("ADA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if tensor_cores() { 64 } else { 8usize });
+        let chunk = crate::flags::var("ADA_CHUNK").and_then(|v| v.parse().ok()).unwrap_or(if tensor_cores() { 64 } else { 8usize });
         let jobs: Vec<([u64; 3], Vec<i32>)> = jobs.into_iter().flat_map(|(p, list)| list.chunks(chunk).map(|c| (p, c.to_vec())).collect::<Vec<_>>()).collect();
         // Tables: words and scales of each matrix (3 x 2 x J), job starts (J + 1), then the pairs.
         let j = jobs.len();
@@ -724,7 +724,7 @@ impl Engine<'_> {
         // over PCIe in this layer (the tokens before them stay exact). Measured slower at 0, 3 and 8 (fewer tokens a
         // step, same overhead), so off by default.
         let mut n = n;
-        let budget: Option<usize> = std::env::var("ADA_MTP_MISS").ok().and_then(|v| v.parse().ok());
+        let budget: Option<usize> = crate::flags::var("ADA_MTP_MISS").and_then(|v| v.parse().ok());
         if let (true, Some(budget)) = (self.mtp_check && n > 1, budget) {
             let mut needed: Vec<usize> = routes[0].to_vec();
             let mut extra = 0;
@@ -769,10 +769,10 @@ impl Engine<'_> {
         self.cache.begin();
         let l = &self.layers[il];
         let (h0, m0) = (self.cache.hits, self.cache.misses);
-        let few = l.expert_two.is_some() && (2..=4).contains(&n) && std::env::var_os("ADA_TWO_OFF").is_none();
+        let few = l.expert_two.is_some() && (2..=4).contains(&n) && !crate::flags::has("ADA_TWO_OFF");
         let mut pending = Vec::new();
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
-        let slots = if few && self.mtp_check && std::env::var("ADA_UNION_SPLIT").as_deref() == Ok("1") {
+        let slots = if few && self.mtp_check && crate::flags::is("ADA_UNION_SPLIT", "1") {
             self.cache.get_union_split(self.gpu, self.model, il, tensors, &routes, &mut pending)?
         } else {
             self.cache.get_block(self.gpu, self.model, il, tensors, &routes)?
@@ -891,7 +891,7 @@ impl Engine<'_> {
             self.end_prompt();
         }
         if self.batch.is_none() {
-            let cap = if std::env::var_os("ADA_FULL_BUFFERS").is_some() { block_size() } else { n.next_multiple_of(256).min(block_size()) };
+            let cap = if crate::flags::has("ADA_FULL_BUFFERS") { block_size() } else { n.next_multiple_of(256).min(block_size()) };
             let ctx = self.prompt_end.max(end).next_multiple_of(256).min(self.context);
             // MTP checks: buffers for 4 tokens reaching the whole context, lent once for the whole reply
             let (cap, ctx) = if self.mtp_check { (4, self.context) } else { (cap, ctx) };
@@ -924,7 +924,7 @@ impl Engine<'_> {
                 self.logits(out)
             }
             // the next block queues behind this one (ADA_BLOCK_SYNC=1: wait for it)
-            None if std::env::var_os("ADA_BLOCK_SYNC").is_some() => self.gpu.sync(),
+            None if crate::flags::has("ADA_BLOCK_SYNC") => self.gpu.sync(),
             None => Ok(()),
         });
         // MTP: a check keeps both tokens' hidden states; a prompt block fills the draft layer's cache
@@ -1006,8 +1006,8 @@ impl Engine<'_> {
             self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
         }
         let mut n = n;
-        let fuse = n > 8 && half_dense() && std::env::var_os("ADA_MIX_OLD").is_none()
-            && std::env::var("ADA_COMBINE_RMS").as_deref() == Ok("1");
+        let fuse = n > 8 && half_dense() && !crate::flags::has("ADA_MIX_OLD")
+            && crate::flags::is("ADA_COMBINE_RMS", "1");
         let mut pending = false;
         for il in 0..LAYERS {
             if self.layers[il].ple.is_some() {
@@ -1037,7 +1037,7 @@ impl Engine<'_> {
 
     /// Per-layer embeddings depend on the tokens before each one: done token by token (one layer has them).
     fn ple_block(&mut self, b: &Batch, il: usize, pos: usize, n: usize) -> Res<()> {
-        if std::env::var_os("ADA_PLE_ONE_BY_ONE").is_some() {
+        if crate::flags::has("ADA_PLE_ONE_BY_ONE") {
             return self.ple_tokens(b, il, pos, n);
         }
         // each token's embedding rows (hashed from it and the tokens before), read from the file in parallel and decoded:
@@ -1069,7 +1069,7 @@ impl Engine<'_> {
         // SAFETY: the buffer is rewritten only by the next block's call, after this block's work has finished (the
         // block ends with a synchronisation).
         unsafe { crate::cuda::copy_direct(b.mixed.ptr, pinned.as_ptr(), emb.len() * 4, &crate::cuda::Stream::main())? };
-        if std::env::var_os("ADA_SYNC_DEBUG").is_some() {
+        if crate::flags::has("ADA_SYNC_DEBUG") {
             self.gpu.sync().map_err(|e| format!("ple copy: {e}"))?;
         }
         let p = self.layers[il].ple.as_ref().expect("checked by the caller");
@@ -1130,7 +1130,7 @@ impl Engine<'_> {
         let fits = |size: usize| Batch::size(ctx, size, stage) <= self.cache.lendable();
         let cap = [8192, 7168, 6144, 5120, 4096, 3072, 2048, 1024, 512, 256].into_iter()
             .filter(|&s| s <= block_size()).find(|&s| fits(s)).unwrap_or(256).min(block_size());
-        if std::env::var("ADA_BALANCE").as_deref() == Ok("1") {
+        if crate::flags::is("ADA_BALANCE", "1") {
             balance(end.saturating_sub(self.tokens.len()), cap)
         } else { cap }
     }
@@ -1144,7 +1144,7 @@ impl Engine<'_> {
             let started = std::time::Instant::now();
             let layers = &self.layers;
             match self.cache.refill(self.gpu, self.model, &keys, |il, m| &layers[il].experts[m]) {
-                Ok(n) if std::env::var_os("ADA_PROFILE").is_some() => eprintln!("refilled {n} expert matrices in {:.0} ms", started.elapsed().as_secs_f64() * 1e3),
+                Ok(n) if crate::flags::has("ADA_PROFILE") => eprintln!("refilled {n} expert matrices in {:.0} ms", started.elapsed().as_secs_f64() * 1e3),
                 Ok(_) => {}
                 Err(e) => eprintln!("could not refill the expert cache: {e}"),
             }

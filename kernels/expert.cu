@@ -527,3 +527,191 @@ TC2_KERNELS(iq2_xxs, Iq2<0>)
 TC2_KERNELS(iq2_xs, Iq2<1>)
 TC2_KERNELS(iq2_s, Iq2<2>)
 TC2_KERNELS(iq1_m, Iq1m)
+
+// ------------------------------------------------------------------------------------------------ tensor-core experts, native
+//
+// tc2_grouped for the experts of UD-IQ4_XS and UD-Q4_K_XL, which stay in their GGUF blocks (IQ4_XS, Q4_K, Q5_K, Q6_K:
+// a scale, and a minimum for the K formats, every 32 weights; Q6_K blocks are 210 bytes, so not even word aligned).
+// The same tall tiles, fused gate/up and FP16 inputs streamed with cp.async; only the weights differ: each 32-wide
+// slice is decoded straight from the block (the GGUF decoders of ExpertRead<NativeExpert<F>>, which read the block's
+// bytes through L1), with no staging of packed words.
+
+// The 32 weights of sub-block `sub` (0..7) of one native 256-weight block, as llama.cpp's dequantizers give them. One
+// thread per sub-block: the block's scales are read once, the quants with wide loads where the block is aligned
+// (IQ4_XS 8 bytes, Q4_K and Q5_K 16 bytes; Q6_K's 210-byte blocks are only 2-byte aligned, so bytes).
+template <int F>
+static __device__ __forceinline__ void decode32(const uint8_t * __restrict__ b, int sub, const int * grid, float * v) {
+    auto f16 = [](const uint8_t * p) { return __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(p))); };
+    if constexpr (F == 23) {                                           // IQ4_XS: d, scales_h, scales_l[4], qs[128]
+        const int hi = b[2] | (int(b[3]) << 8);
+        const int ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 15) | (((hi >> (2 * sub)) & 3) << 4);
+        const float d = f16(b) * (ls - 32);
+        const uint2 q0 = *reinterpret_cast<const uint2 *>(b + 8 + 16 * sub);
+        const uint2 q1 = *reinterpret_cast<const uint2 *>(b + 16 + 16 * sub);
+        const uint32_t w[4] = {q0.x, q0.y, q1.x, q1.y};
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t byte = (w[j / 4] >> (8 * (j % 4))) & 255;
+            v[j] = d * grid[byte & 15];
+            v[j + 16] = d * grid[byte >> 4];
+        }
+    } else if constexpr (F == 12 || F == 13) {                         // Q4_K / Q5_K: d, dmin, scales[12], (qh[32]), qs[128]
+        const uint8_t * s = b + 4;
+        const int sc = sub < 4 ? s[sub] & 63 : (s[sub + 4] & 15) | ((s[sub - 4] >> 6) << 4);
+        const int mn = sub < 4 ? s[sub + 4] & 63 : (s[sub + 4] >> 4) | ((s[sub] >> 6) << 4);
+        const float d = f16(b) * sc, m = f16(b + 2) * mn;
+        const uint8_t * qs = b + (F == 13 ? 48 : 16) + 32 * (sub / 2);
+        const uint4 a0 = *reinterpret_cast<const uint4 *>(qs), a1 = *reinterpret_cast<const uint4 *>(qs + 16);
+        const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        uint32_t h[8] = {};
+        if constexpr (F == 13) {
+            const uint4 c0 = *reinterpret_cast<const uint4 *>(b + 16), c1 = *reinterpret_cast<const uint4 *>(b + 32);
+            h[0] = c0.x; h[1] = c0.y; h[2] = c0.z; h[3] = c0.w; h[4] = c1.x; h[5] = c1.y; h[6] = c1.z; h[7] = c1.w;
+        }
+        #pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            int q = (((w[l / 4] >> (8 * (l % 4))) & 255) >> (4 * (sub % 2))) & 15;
+            if constexpr (F == 13) q |= ((((h[l / 4] >> (8 * (l % 4))) & 255) >> sub) & 1) << 4;
+            v[l] = d * q - m;
+        }
+    } else {                                                           // Q6_K: ql[128], qh[64], scales[16], d
+        static_assert(F == 14);
+        const int n = sub / 4, part = sub % 4;
+        // 16-bit loads: a block is 210 bytes, so always 2-byte aligned (and only sometimes 4)
+        const unsigned short * ql = reinterpret_cast<const unsigned short *>(b + 64 * n + 32 * (part % 2));
+        const unsigned short * qh = reinterpret_cast<const unsigned short *>(b + 128 + 32 * n);
+        const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192) + 8 * n + 2 * part;
+        const float d = f16(b + 208), d0 = d * sc[0], d1 = d * sc[1];
+        #pragma unroll
+        for (int l2 = 0; l2 < 16; ++l2) {
+            const unsigned lw = ql[l2], hw = qh[l2];
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int l = 2 * l2 + k, lb = (lw >> (8 * k)) & 255, hb = (hw >> (8 * k)) & 255;
+                const int lo = part < 2 ? lb & 15 : lb >> 4;
+                const int q = (lo | (((hb >> (2 * part)) & 3) << 4)) - 32;
+                v[l] = (l < 16 ? d0 : d1) * q;
+            }
+        }
+    }
+}
+
+template <int F, int NMAT, bool DOWN, int TOK, int ROWS>
+static __device__ __forceinline__ void tc2n_grouped(const uint64_t * w0, const uint64_t * w1, const int * __restrict__ starts,
+                                                    const int * __restrict__ pairs, const __half * __restrict__ x, void * out,
+                                                    const float * __restrict__ score, int cols, int rows) {
+    using namespace nvcuda;
+    using Read = ExpertRead<NativeExpert<F>>;
+    constexpr int TPW = TOK / 2, NF = TPW / 16, RPW = ROWS / 4, RF = RPW / 16;
+    if (starts[blockIdx.x + 1] <= starts[blockIdx.x]) return;
+    extern __shared__ __align__(16) unsigned char smem[];
+    __half * A = (__half *) smem;                                      // [NMAT][ROWS][T2_LD]
+    __half * B = A + NMAT * ROWS * T2_LD;                              // [2][TOK][T2_LD]
+    int * grid = (int *) (B + 2 * TOK * T2_LD);                        // the IQ4 levels
+    float * C = (float *) A;                                           // [TOK][ROWS], at the end
+    __shared__ int pair[TOK];
+    const int tid = threadIdx.x, job = blockIdx.x, r0 = blockIdx.y * ROWS, warp = tid / 32;
+    const int from = starts[job], n = min(TOK, starts[job + 1] - from), nsb = cols / 256, nk = cols / T2_K;
+    for (int i = tid; i < NativeExpert<F>::GRID; i += blockDim.x) grid[i] = NativeExpert<F>::entry(i);
+    if (tid < TOK) pair[tid] = pairs[from + min(tid, n - 1)];
+    const uint32_t * wm[2] = {(const uint32_t *) w0[job], NMAT == 2 ? (const uint32_t *) w1[job] : nullptr};
+    __syncthreads();
+
+    auto issue = [&](int ks) {
+        const int st = ks % 2;
+        for (int i = tid; i < TOK * 4; i += blockDim.x) {
+            const int t = i / 4, q = i % 4, p = pair[t];
+            t2_cp16(B + (st * TOK + t) * T2_LD + q * 8, x + (size_t) (DOWN ? p : p / 8) * cols + ks * T2_K + q * 8);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NMAT][RF][NF];
+    #pragma unroll
+    for (int m = 0; m < NMAT; ++m)
+        #pragma unroll
+        for (int r = 0; r < RF; ++r)
+            #pragma unroll
+            for (int f = 0; f < NF; ++f) wmma::fill_fragment(acc[m][r][f], 0.0f);
+    const int wr = RPW * (warp / 2), wt = TPW * (warp % 2);
+
+    issue(0);
+    for (int ks = 0; ks < nk; ++ks) {
+        const int st = ks % 2, sb = (ks * T2_K) / 256, part = ((ks * T2_K) % 256) / 8;
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (ks + 1 < nk) issue(ks + 1);
+        // decode: one thread per (matrix, row): the 32 weights of this slice, which is one sub-block of the native block
+        (void) part;
+        for (int i = tid; i < NMAT * ROWS; i += blockDim.x) {
+            const int m = i / ROWS, row = i % ROWS;
+            const uint8_t * blk = reinterpret_cast<const uint8_t *>(wm[m]) + ((size_t) (r0 + row) * nsb + sb) * Read::BYTES;
+            float v[32];
+            decode32<F>(blk, ks % (256 / T2_K), grid, v);
+            uint4 * dst = (uint4 *) (A + (m * ROWS + row) * T2_LD);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint4 o;
+                o.x = pack_half2(v[8 * q], v[8 * q + 1]); o.y = pack_half2(v[8 * q + 2], v[8 * q + 3]);
+                o.z = pack_half2(v[8 * q + 4], v[8 * q + 5]); o.w = pack_half2(v[8 * q + 6], v[8 * q + 7]);
+                dst[q] = o;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < T2_K; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[NMAT][RF];
+            #pragma unroll
+            for (int m = 0; m < NMAT; ++m)
+                #pragma unroll
+                for (int r = 0; r < RF; ++r) wmma::load_matrix_sync(a[m][r], A + (m * ROWS + wr + 16 * r) * T2_LD + k, T2_LD);
+            #pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, B + (st * TOK + wt + 16 * f) * T2_LD + k, T2_LD);
+                #pragma unroll
+                for (int m = 0; m < NMAT; ++m)
+                    #pragma unroll
+                    for (int r = 0; r < RF; ++r) wmma::mma_sync(acc[m][r][f], a[m][r], b, acc[m][r][f]);
+            }
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < RF; ++r)
+        #pragma unroll
+        for (int f = 0; f < NF; ++f) {
+            if (NMAT == 2) {
+                #pragma unroll
+                for (int i = 0; i < acc[0][r][f].num_elements; ++i) {
+                    const float g = acc[0][r][f].x[i];
+                    acc[0][r][f].x[i] = g / (1.0f + __expf(-g)) * acc[NMAT - 1][r][f].x[i];
+                }
+            }
+            wmma::store_matrix_sync(C + (wt + 16 * f) * ROWS + wr + 16 * r, acc[0][r][f], ROWS, wmma::mem_col_major);
+        }
+    __syncthreads();
+    for (int i = tid; i < ROWS * n; i += blockDim.x) {
+        const int t = i / ROWS, row = i % ROWS, p = pair[t];
+        const float v = C[t * ROWS + row];
+        if (DOWN) ((float *) out)[(size_t) p * rows + r0 + row] = v * score[p];
+        else ((__half *) out)[(size_t) p * rows + r0 + row] = __float2half(v);
+    }
+}
+
+// The same signatures as the packed kernels (the scale tables are passed and unused), so the prompt path launches both.
+#define TC2N_ONE(prefix, name, F, TOK, ROWS)                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) prefix##_gu_##name(const uint64_t * w0, const uint64_t * s0, const uint64_t * w1, \
+            const uint64_t * s1, const int * starts, const int * pairs, const __half * x, __half * out) {          \
+        tc2n_grouped<F, 2, false, TOK, ROWS>(w0, w1, starts, pairs, x, out, nullptr, 2048, 512);                   \
+    }                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) prefix##_down_##name(const uint64_t * w0, const uint64_t * s0, \
+            const int * starts, const int * pairs, const __half * h, float * out, const float * score) {           \
+        tc2n_grouped<F, 1, true, TOK, ROWS>(w0, nullptr, starts, pairs, h, out, score, 512, 2048);                 \
+    }
+#define TC2N_KERNELS(name, F) TC2N_ONE(tc2, name, F, 64, 64) TC2N_ONE(tc3, name, F, 128, 64) TC2N_ONE(tc4, name, F, 64, 128)
+
+TC2N_KERNELS(iq4_xs, 23)
+TC2N_KERNELS(q4_k, 12)
+TC2N_KERNELS(q5_k, 13)
+TC2N_KERNELS(q6_k, 14)

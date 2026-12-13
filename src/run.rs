@@ -10,11 +10,11 @@ use std::time::Instant;
 /// Tokens of context (ADA_CONTEXT, default 32768). The key/value cache takes 20 KB per token in FP16.
 pub fn context() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("ADA_CONTEXT").ok().and_then(|v| v.parse().ok()).map_or(32768, |v: usize| v.clamp(256, 262144).next_multiple_of(4)))
+    *N.get_or_init(|| crate::flags::var("ADA_CONTEXT").and_then(|v| v.parse().ok()).map_or(32768, |v: usize| v.clamp(256, 262144).next_multiple_of(4)))
 }
 
 pub fn cache_bytes() -> usize {
-    std::env::var("ADA_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) << 20
+    crate::flags::var("ADA_CACHE_MB").and_then(|v| v.parse().ok()).unwrap_or(0usize) << 20
 }
 
 pub struct Options {
@@ -28,11 +28,21 @@ pub struct Options {
 /// Greedy at temperature 0, else nucleus sampling.
 pub struct Sampler {
     seed: u64,
+    /// Reused per token: the tokens worth sorting, as (id, logit) and then (id, weight). No allocation per token.
+    cands: Vec<(usize, f32)>,
 }
 
 impl Sampler {
     pub fn new() -> Sampler {
-        Sampler { seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1 }
+        Sampler {
+            seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1,
+            cands: Vec::with_capacity(crate::engine::CANDIDATES),
+        }
+    }
+
+    /// The logits a pick can use: anything 20 temperatures below the best has no chance worth sorting.
+    pub fn range(o: &Options) -> f32 {
+        20.0 * o.temperature
     }
 
     pub fn pick(&mut self, logits: &[f32], o: &Options) -> u32 {
@@ -41,8 +51,34 @@ impl Sampler {
             return best as u32;
         }
         let top = logits[best];
-        // Anything 20 temperatures below the best has no chance worth sorting.
-        let mut p: Vec<(usize, f32)> = logits.iter().enumerate().filter(|(_, &l)| l > top - 20.0 * o.temperature).map(|(i, &l)| (i, ((l - top) / o.temperature).exp())).collect();
+        let mut p = std::mem::take(&mut self.cands);
+        p.clear();
+        p.extend(logits.iter().enumerate().filter(|(_, &l)| l > top - Self::range(o)).map(|(i, &l)| (i, l)));
+        let t = self.pick_from(best, top, &mut p, o);
+        self.cands = p;
+        t
+    }
+
+    /// As `pick`, from the GPU's short list (`Engine::candidates`): the same tokens in any order, as (id, logit).
+    /// Sorted by id first, so the result is exactly what `pick` gives on the full logits.
+    pub fn pick_candidates(&mut self, best: usize, o: &Options) -> u32 {
+        let mut p = std::mem::take(&mut self.cands);
+        p.sort_unstable_by_key(|c| c.0);
+        let top = p.iter().find(|c| c.0 == best).map_or(f32::NAN, |c| c.1);
+        let t = if top.is_nan() { best as u32 } else { self.pick_from(best, top, &mut p, o) };
+        self.cands = p;
+        t
+    }
+
+    /// The candidates buffer `Engine::candidates` fills.
+    pub fn candidates_buf(&mut self) -> &mut Vec<(usize, f32)> {
+        &mut self.cands
+    }
+
+    fn pick_from(&mut self, best: usize, top: f32, p: &mut Vec<(usize, f32)>, o: &Options) -> u32 {
+        for v in p.iter_mut() {
+            v.1 = ((v.1 - top) / o.temperature).exp();
+        }
         p.sort_by(|a, b| b.1.total_cmp(&a.1));
         let total: f32 = p.iter().map(|v| v.1).sum();
         let mut kept = 0.0;
@@ -55,7 +91,7 @@ impl Sampler {
         self.seed ^= self.seed >> 7;
         self.seed ^= self.seed << 17;
         let mut r = (self.seed >> 40) as f32 / (1u64 << 24) as f32 * p.iter().map(|v| v.1).sum::<f32>();
-        for &(i, v) in &p {
+        for &(i, v) in p.iter() {
             r -= v;
             if r <= 0.0 {
                 return i as u32;
@@ -129,6 +165,30 @@ pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, 
     Ok((ids, spans))
 }
 
+/// Runs two short chats (greedy and sampled) before serving, so the first real request does not pay the one-time
+/// costs: kernels loaded on first use, first transfers and allocations. A saved system-prompt state is restored once
+/// too. The engine is left empty with its saved state kept. ADA_NO_WARMUP=1 skips this.
+pub fn warm_up(engine: &mut Engine, tokenizer: &Tokenizer) -> Res<()> {
+    if crate::flags::has("ADA_NO_WARMUP") {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let prompt = tokenizer.encode(&chat_prompt(&[("user".into(), "Say hello.".into())]))?;
+    for temperature in [0.0, 0.7] {
+        let o = Options { max_tokens: 3, temperature, top_p: 0.8, mtp: false };
+        engine.reset()?;
+        generate_with(engine, tokenizer, &prompt, Vec::new(), &o, &mut |_| true)?;
+    }
+    if let Some(s) = engine.saved.take() {
+        let restored = engine.restore(&s);
+        engine.saved = Some(s);
+        restored?;
+    }
+    engine.reset()?;
+    eprintln!("warmed up in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+    Ok(())
+}
+
 /// As `generate`, for a prompt with pictures (see `chat_tokens`).
 pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], images: Vec<ImageSpan>, o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
     // Reuse the state if the new prompt continues the conversation already in it, pictures included.
@@ -137,11 +197,16 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     engine.end_prompt();
     let draft_valid = engine.mtp.as_ref().is_none_or(|m| m.valid);
     let keep = engine.tokens.len();
-    let snapshots = std::env::var_os("ADA_NO_SNAPSHOT").is_none();
+    let snapshots = !crate::flags::has("ADA_NO_SNAPSHOT");
     let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
     let same_pictures = fed(&engine.images) == fed(&images);
     let mut images = images;
-    if draft_valid && keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
+    // How much of the prompt the saved system-prompt state already holds: when it holds more than the engine (an
+    // empty engine after a start or a reset continues every prompt), restoring it beats continuing.
+    let saved_len = engine.saved.as_ref()
+        .filter(|s| snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens))
+        .map_or(0, |s| s.tokens.len());
+    if draft_valid && keep >= saved_len && keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
         // the pictures already fed keep their positions
         for s in images.iter_mut() {
             if let Some(old) = engine.images.iter().find(|o| o.start == s.start && o.hash == s.hash) {
@@ -171,7 +236,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     let activity_prompt = activity::timestamp();
     let start = Instant::now();
     // ADA_KPROF_PROMPT=1: kernel times of the prompt, per token
-    let prompt_timing = std::env::var_os("ADA_KPROF_PROMPT").is_some();
+    let prompt_timing = crate::flags::has("ADA_KPROF_PROMPT");
     crate::cuda::KERNEL_TIMING.store(prompt_timing, std::sync::atomic::Ordering::Relaxed);
     // The start of the first user turn: the state there (the system prompts) is saved for the next conversation. Only
     // worth it for a real system prompt (b >= 64 below): the template's own effort line is about 10 tokens.
@@ -180,7 +245,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     match boundary {
         Some(b) if snapshots && b > from && b >= 64 && b <= engine.window && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
             feed(engine, &prompt[from..b], &mut logits)?;
-            engine.saved = Some(engine.snapshot()?);
+            let s = engine.snapshot()?;
+            engine.save_snapshot(&s);
+            engine.saved = Some(s);
             feed(engine, &prompt[b..], &mut logits)?;
         }
         _ => feed(engine, &prompt[from..], &mut logits)?,
@@ -201,11 +268,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     #[cfg(feature = "activity")]
     let activity_decode = activity::timestamp();
     let start = Instant::now();
-    let timing = std::env::var_os("ADA_KPROF").is_some();
+    let timing = crate::flags::has("ADA_KPROF");
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let mut pending = Vec::new();
     // A character can span tokens: only whole ones are passed on.
-    let trace = std::env::var_os("ADA_MTP_STATS").is_some();
+    let trace = crate::flags::has("ADA_MTP_STATS");
     let mut token_us = Vec::new();
     let mut say = |t: u32, pending: &mut Vec<u8>| -> bool {
         if trace { token_us.push(start.elapsed().as_micros() as u64); }
@@ -227,7 +294,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions]
     };
     let initial = counters(engine);
-    let greedy = o.temperature <= 0.0 && std::env::var("ADA_GPU_GREEDY").as_deref() == Ok("1");
+    let greedy = o.temperature <= 0.0 && crate::flags::is("ADA_GPU_GREEDY", "1");
     // Even if a check accepts every remaining draft, the following target
     // prediction must never consume a token beyond the context limit.
     let max_tokens = o.max_tokens.min(engine.context.saturating_sub(prompt.len()));
@@ -238,7 +305,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         // main model, keep the drafts the main model itself picks, and carry on from its own choice after the last kept
         // one (see engine/mtp.rs). The text is what plain decoding gives.
         // ADA_MTP_DRAFTS fixes how many; by default it follows how often drafts have been kept lately (1 to 3)
-        let fixed: Option<usize> = std::env::var("ADA_MTP_DRAFTS").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
+        let fixed: Option<usize> = crate::flags::var("ADA_MTP_DRAFTS").and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
         let spec = std::env::var("ADA_SPEC").unwrap_or_default();
         let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
@@ -247,9 +314,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let mut suffix = crate::spec::Suffix::default();
         // A short suffix often ends right before a new number or identifier.
         // Only speculate if there is enough evidence for a long copied span.
-        let minimum = std::env::var("ADA_COPY_MIN").ok()
+        let minimum = crate::flags::var("ADA_COPY_MIN")
             .and_then(|s| s.parse::<usize>().ok()).unwrap_or(12).clamp(4, 32);
-        let smart = copy && std::env::var("ADA_COPY_MATCH").as_deref() == Ok("1");
+        let smart = copy && crate::flags::is("ADA_COPY_MATCH", "1");
         let mut rate = 0.7f64;
         let mut scores = Vec::new();
         let mut times = [0f64; 3];
@@ -285,8 +352,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 else { want };
             if arm == 0 {
                 let choice = if greedy { engine.greedy_step(next)? } else {
-                    engine.step(next, Some(&mut logits))?;
-                    sampler.pick(&logits, o)
+                    engine.sample_step(next, &mut sampler, o, &mut logits)?
                 };
                 if !copy {
                     engine.mtp_advance(next)?;
@@ -396,11 +462,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         if !say(t, &mut pending) { break; }
         if stats.generated < max_tokens && engine.tokens.len() + 1 < engine.context {
-            if greedy {
-                selected = Some(engine.greedy_step(t)?);
-            } else {
-                engine.step(t, Some(&mut logits))?;
-            }
+            selected = Some(if greedy { engine.greedy_step(t)? } else { engine.sample_step(t, &mut sampler, o, &mut logits)? });
         } else {
             break;
         }
@@ -426,7 +488,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             eprintln!("  {name:24} {:6.1} launches {:6.3} ms per token", *count as f64 / n, ms / n);
         }
     }
-    if engine.guess_slots > 0 && std::env::var_os("ADA_GUESS").is_some() {
+    if engine.guess_slots > 0 && crate::flags::has("ADA_GUESS") {
         eprintln!("fetched ahead: {}", engine.cache.prefetched);
         eprintln!("next-layer guess: {:.1}% of experts in the top 8, {:.1}% in the top 12", 100.0 * engine.guess_right as f64 / engine.guess_slots as f64, 100.0 * engine.guess_right12 as f64 / engine.guess_slots as f64);
     }
@@ -434,7 +496,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     if let Err(e) = engine.save_profile() {
         eprintln!("could not save the expert profile: {e}");
     }
-    if std::env::var_os("ADA_LAUNCHES").is_some() {
+    if crate::flags::has("ADA_LAUNCHES") {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, ns) = (crate::cuda::LAUNCHES.load(Relaxed), crate::cuda::LAUNCH_NS.load(Relaxed));
         let tokens = (stats.prompt + stats.generated) as f64;
@@ -508,7 +570,7 @@ mod activity {
 
 pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[String]) -> Res<()> {
     #[cfg(feature = "activity")]
-    if std::env::var("ADA_ACTIVITY").as_deref() == Ok("1") { activity::start()?; }
+    if crate::flags::is("ADA_ACTIVITY", "1") { activity::start()?; }
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
     let tokenizer = Tokenizer::load(&model)?;
@@ -547,7 +609,7 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[
 /// Prompt pieces shorter than this go one token at a time (ADA_STEP_BELOW).
 fn step_below() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("ADA_STEP_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+    *N.get_or_init(|| crate::flags::var("ADA_STEP_BELOW").and_then(|v| v.parse().ok()).unwrap_or(4))
 }
 
 /// Feeds a prompt, in blocks where there is enough of it, and leaves the scores after its last token in `logits`.
@@ -591,7 +653,7 @@ pub fn check_scores(path: &str, dir: &str, file: &str) -> Res<()> {
     let mut e = Engine::load(&gpu, &model, context(), cache_bytes())?;
     let tokens: Vec<u32> = floats(&format!("{dir}/tokens.bin"))?.iter().map(|v| v.to_bits()).collect();
     let llama = floats(&format!("{dir}/39-result_output.bin"))?;
-    let new = std::env::var("ADA_RECORD_SCORES").as_deref() == Ok("1");
+    let new = crate::flags::is("ADA_RECORD_SCORES", "1");
     let mut fp = if new {
         std::fs::File::create_new(file)?
     } else { std::fs::File::open(file)? };
@@ -719,7 +781,7 @@ pub fn check_prefill(path: &str, text: &str) -> Res<()> {
     engine.reset()?;
     // Two calls, so the second starts from state the first left behind.
     let cut = ids.len() / 2 + 3;
-    let timing = std::env::var_os("ADA_KPROF").is_some();
+    let timing = crate::flags::has("ADA_KPROF");
     crate::cuda::KERNEL_TIMING.store(timing, std::sync::atomic::Ordering::Relaxed);
     let (misses0, ahead0) = (engine.cache.misses, engine.cache.prefetched);
     let start = Instant::now();
@@ -785,7 +847,7 @@ pub fn pass_cost(path: &str) -> Res<()> {
     }
     let single = start.elapsed().as_secs_f64() / reps as f64;
     println!("single token: {:.2} ms", single * 1e3);
-    let timing = std::env::var_os("ADA_KPROF").is_some();
+    let timing = crate::flags::has("ADA_KPROF");
     for n in 2..=4 {
         crate::cuda::KERNEL_TIMING.store(timing && n == 2, std::sync::atomic::Ordering::Relaxed);
         let start = Instant::now();
@@ -1062,4 +1124,39 @@ pub fn cpu_bench(path: &str) -> Res<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The GPU's short list (any order) gives exactly the token the full logits give, for the same seed.
+    #[test]
+    fn candidates_pick_like_full_logits() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for case in 0..200 {
+            let n = 1000 + case * 37;
+            let logits: Vec<f32> = (0..n).map(|i| rand() * 30.0 - 10.0 + if i % 97 == 0 { 8.0 } else { 0.0 }).collect();
+            let o = Options { max_tokens: 1, temperature: [0.3, 0.7, 1.0, 1.5][case % 4], top_p: [1.0, 0.95, 0.8, 0.5][case % 4], mtp: false };
+            let seed = 12345 + case as u64 * 2;
+            let mut full = Sampler { seed, cands: Vec::new() };
+            let want = full.pick(&logits, &o);
+            let best = crate::select::best(&logits);
+            let cut = logits[best] - Sampler::range(&o);
+            let mut short = Sampler { seed, cands: Vec::new() };
+            // as the GPU writes them: filtered, in an arbitrary order
+            let buf = short.candidates_buf();
+            buf.extend(logits.iter().enumerate().filter(|(_, &l)| l > cut).map(|(i, &l)| (i, l)).rev());
+            let len = buf.len();
+            buf.rotate_left(len / 3);
+            assert_eq!(short.pick_candidates(best, &o), want, "case {case}");
+            assert_eq!(short.seed, full.seed);
+        }
+    }
 }

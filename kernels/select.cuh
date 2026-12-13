@@ -36,9 +36,27 @@ static __device__ __forceinline__ void select_row(const unsigned *bits, const Wi
         }
     }
 }
-extern "C" __global__ void select_tiles(const unsigned *bits, Winner *out, int n) {
+// `count` (the sampling candidates' counter) is reset here, for free, ahead of select_candidates.
+extern "C" __global__ void select_tiles(const unsigned *bits, Winner *out, int n, unsigned *count) {
+    if (count && !blockIdx.x && !blockIdx.y && !threadIdx.x) *count = 0;
     select_row<false>(bits, nullptr, out, nullptr, n);
 }
 extern "C" __global__ void select_ids(const Winner *in, unsigned *ids, int n) {
     select_row<true>(nullptr, in, nullptr, ids, n);
+}
+
+// Sampling candidates: every logit above logits[best[0]] - range (the host sampler ignores the rest), as (id, bits)
+// pairs compacted with an atomic counter. More than `cap` are counted but not written; the caller then reads all logits.
+// The order is arbitrary: the host sorts by id before using them, so the result does not depend on it.
+extern "C" __global__ void select_candidates(const float * __restrict__ logits, const unsigned * __restrict__ best, float range,
+                                             unsigned * __restrict__ count, uint2 * __restrict__ out, int n, int cap) {
+    if (!blockIdx.x && !threadIdx.x) count[1] = best[0];  // beside the count: one read gives both
+    const float cut = logits[best[0]] - range;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float l = logits[i];
+        if (l > cut) {
+            const unsigned k = atomicAdd(count, 1u);
+            if (k < (unsigned) cap) out[k] = make_uint2((unsigned) i, __float_as_uint(l));
+        }
+    }
 }

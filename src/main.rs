@@ -6,6 +6,8 @@ mod cuda;
 mod dense;
 mod engine;
 mod expert;
+mod flags;
+mod saved;
 mod gguf;
 mod head_check;
 mod loader;

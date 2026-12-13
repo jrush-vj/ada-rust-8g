@@ -8,6 +8,14 @@ use crate::gguf::{Model, Tensor};
 use crate::quant::Kind;
 use std::collections::HashMap;
 
+/// An empty entry of the flat `held` table.
+const NONE: u32 = u32::MAX;
+
+/// The flat index of (layer, matrix, expert): the same numbering as the device table and the usage counts.
+fn key_index(k: (u32, u32, u32)) -> usize {
+    ((k.0 * 3 + k.1) * 256 + k.2) as usize
+}
+
 /// One 2048 x 512 expert matrix: 4096 blocks of 32 words, then one scale each.
 pub const WORDS_BYTES: usize = 4096 * 128;
 const SLOT: usize = WORDS_BYTES + 4096 * 4;
@@ -71,9 +79,13 @@ pub struct Cache {
     file_maps: Vec<(usize, usize)>,
     file_stage: Option<(Pinned, Event)>,
     pub file_bytes: u64,
+    /// Reused per-layer lists: the misses of a lookup and the SSD reads among them (no allocation per layer).
+    miss_buf: Vec<(Kind, usize, usize, u64)>,
+    file_buf: Vec<(usize, usize, usize, u64)>,
     repack: HashMap<Kind, Kernel>,
     /// (layer, matrix, expert) -> slot
-    held: HashMap<(u32, u32, u32), usize>,
+    /// Flat: index (layer * 3 + matrix) * 256 + expert, NONE when not cached (one array index per lookup, no hashing).
+    held: Vec<u32>,
     owner: Vec<Option<(u32, u32, u32)>>,
     /// The key number (see `id`) of what each slot holds, for the popularity lookup.
     owner_id: Vec<u32>,
@@ -127,8 +139,8 @@ impl Cache {
             slot_bytes,
             native: native_bytes.is_some(),
             slots,
-            main: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::main())? } else { Lane::double(Stream::main())? },
-            ahead: if std::env::var_os("ADA_SINGLE_BUFFER").is_some() { Lane::new(Stream::side()?)? } else { Lane::double(Stream::side()?)? },
+            main: if crate::flags::has("ADA_SINGLE_BUFFER") { Lane::new(Stream::main())? } else { Lane::double(Stream::main())? },
+            ahead: if crate::flags::has("ADA_SINGLE_BUFFER") { Lane::new(Stream::side()?)? } else { Lane::double(Stream::side()?)? },
             ahead_done: Event::new()?,
             miss: Lane::new(Stream::side()?)?,
             miss_done: Event::new()?,
@@ -139,14 +151,16 @@ impl Cache {
             file_maps: Vec::new(),
             file_stage: None,
             file_bytes: 0,
+            miss_buf: Vec::with_capacity(64),
+            file_buf: Vec::with_capacity(64),
             repack,
-            held: HashMap::new(),
+            held: vec![NONE; 40 * 3 * 256],
             owner: vec![None; slots],
             used: vec![0; slots],
             often: vec![0; 40 * 3 * 256],
             owner_id: vec![0; slots],
             rng: 0x9E37_79B9_7F4A_7C15,
-            bonus: std::env::var("ADA_BONUS").ok().and_then(|v| v.parse().ok()).unwrap_or(640),
+            bonus: crate::flags::var("ADA_BONUS").and_then(|v| v.parse().ok()).unwrap_or(640),
             clock: 0,
             evictions: 0,
             transfer_bytes: 0,
@@ -165,6 +179,12 @@ impl Cache {
             spares_mem: Mem::new(40 * 8 * 8)?,
             extra: Vec::new(),
         })
+    }
+
+    /// The slot holding (layer, matrix, expert), if it is cached.
+    fn slot_of(&self, key: (u32, u32, u32)) -> Option<usize> {
+        let s = self.held[key_index(key)];
+        (s != NONE).then_some(s as usize)
     }
 
     /// The device address of a slot.
@@ -255,7 +275,7 @@ impl Cache {
         let want: std::collections::HashSet<_> = keys.iter().copied().collect();
         let mut victims: Vec<usize> = (0..self.slots - self.lent).chain(self.slots..self.total()).filter(|&s| self.owner[s].is_none_or(|o| !want.contains(&o))).collect();
         victims.sort_by_key(|&s| (self.owner[s].is_some(), self.used[s]));
-        let lost: Vec<(u32, u32, u32)> = keys.iter().filter(|k| !self.held.contains_key(k)).copied().collect();
+        let lost: Vec<(u32, u32, u32)> = keys.iter().filter(|k| self.slot_of(**k).is_none()).copied().collect();
         let mut misses = Vec::new();
         for (key, slot) in lost.into_iter().zip(victims) {
             self.detach(slot);
@@ -267,7 +287,7 @@ impl Cache {
             misses.push((t.kind, p as usize, n, self.addr(slot)));
         }
         let n = misses.len();
-        self.transfer(gpu, MAIN, misses)?;
+        self.transfer(gpu, MAIN, &mut misses)?;
         gpu.sync()?;
         Ok(n)
     }
@@ -295,7 +315,7 @@ impl Cache {
     /// (ADA_PROTECT=1; measured no gain: eviction already favours popular experts.) For the rest of the prompt: protects the most valuable cached matrices, leaving at least `stream` slots (empty
     /// or least valuable) for the prompt to pass the other experts through. Ends with `give_back`.
     pub fn protect_for_prompt(&mut self, stream: usize) {
-        if self.protecting || std::env::var_os("ADA_PROTECT").is_none() {
+        if self.protecting || !crate::flags::has("ADA_PROTECT") {
             return;
         }
         self.protecting = true;
@@ -354,7 +374,7 @@ impl Cache {
             misses.push((t.kind, p as usize, n, self.addr(slot)));
         }
         let n = misses.len();
-        self.transfer(gpu, MAIN, misses)?;
+        self.transfer(gpu, MAIN, &mut misses)?;
         gpu.sync()?;
         Ok(n)
     }
@@ -362,7 +382,7 @@ impl Cache {
     /// Puts `key` into `slot` (which must be free), keeping the device table in step.
     fn attach(&mut self, key: (u32, u32, u32), slot: usize) {
         let id = ((key.0 * 3 + key.1) * 256 + key.2) as usize;
-        self.held.insert(key, slot);
+        self.held[key_index(key)] = slot as u32;
         self.owner[slot] = Some(key);
         self.owner_id[slot] = id as u32;
         self.table[id] = self.addr(slot);
@@ -373,7 +393,7 @@ impl Cache {
     fn detach(&mut self, slot: usize) {
         if let Some(old) = self.owner[slot].take() {
             self.evictions += 1;
-            self.held.remove(&old);
+            self.held[key_index(old)] = NONE;
             self.table[((old.0 * 3 + old.1) * 256 + old.2) as usize] = 0;
             self.dirty = true;
         }
@@ -448,7 +468,7 @@ impl Cache {
                 self.spares[il * 8 + j] = 0;
                 // the device table already points here
                 let id = (il * 3) as usize * 256 + code as usize;
-                self.held.insert(key, slot);
+                self.held[key_index(key)] = slot as u32;
                 self.owner[slot] = Some(key);
                 self.owner_id[slot] = id as u32;
                 self.table[id] = self.addr(slot);
@@ -463,7 +483,7 @@ impl Cache {
                 for &e in layer {
                     let e = e as usize;
                     self.often[(il * 3 + m) * 256 + e] += 1;
-                    if let Some(&slot) = self.held.get(&(il as u32, m as u32, e as u32)) {
+                    if let Some(slot) = self.slot_of((il as u32, m as u32, e as u32)) {
                         self.used[slot] = self.clock;
                         self.hits += 1;
                     }
@@ -513,25 +533,37 @@ impl Cache {
     /// Device addresses of the slots holding `ids` of the layer's three expert tensors (gate, up, down), loading what is
     /// missing. Nothing handed out since the last `begin` is evicted.
     pub fn get_layer(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8]) -> Res<[[u64; 8]; 3]> {
-        let mut misses = Vec::new();
-        let out = self.lookup(model, layer, tensors, ids, &mut misses)?;
-        self.transfer(gpu, MAIN, misses)?;
-        Ok(out)
+        // the per-layer miss list reuses one buffer (no allocation per layer of every token)
+        let mut misses = std::mem::take(&mut self.miss_buf);
+        misses.clear();
+        let out = self.lookup(model, layer, tensors, ids, &mut misses);
+        let sent = out.is_ok().then(|| self.transfer(gpu, MAIN, &mut misses));
+        self.miss_buf = misses;
+        if let Some(r) = sent { r?; }
+        out
     }
 
     /// As `get_layer`, but what is missing comes in beside the main stream: returns the slots and a mask of the
     /// entries (of 8) with a matrix still on its way. The main stream must `wait_misses` before reading those.
     /// Entries in `skip` are left out (computed elsewhere): no lookup, no transfer, not in the mask.
     pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8) -> Res<([[u64; 8]; 3], u8)> {
-        let mut misses = Vec::new();
+        let mut misses = std::mem::take(&mut self.miss_buf);
+        misses.clear();
+        let r = self.layer_split(gpu, model, layer, tensors, ids, skip, &mut misses);
+        self.miss_buf = misses;
+        r
+    }
+
+    fn layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8,
+                   misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<([[u64; 8]; 3], u8)> {
         let keep = (0..8).find(|&i| skip & (1 << i) == 0).unwrap_or(0);
         let looked: [usize; 8] = std::array::from_fn(|i| if skip & (1 << i) != 0 { ids[keep] } else { ids[i] });
-        let out = self.lookup(model, layer, tensors, &looked, &mut misses)?;
+        let out = self.lookup(model, layer, tensors, &looked, misses)?;
         if misses.is_empty() {
             return Ok((out, 0));
         }
         let mut mask = 0u8;
-        for m in &misses {
+        for m in misses.iter() {
             for i in 0..8 {
                 if skip & (1 << i) == 0 && (0..3).any(|k| out[k][i] == m.3) {
                     mask |= 1 << i;
@@ -545,7 +577,7 @@ impl Cache {
 
     /// Whether all three matrices of expert `e` of a layer are in VRAM.
     pub fn is_cached(&self, layer: usize, e: usize) -> bool {
-        (0..3).all(|m| self.held.contains_key(&(layer as u32, m as u32, e as u32)))
+        (0..3).all(|m| self.slot_of((layer as u32, m as u32, e as u32)).is_some())
     }
 
     /// Makes the main stream wait for the last `get_layer_split`'s transfers.
@@ -557,7 +589,7 @@ impl Cache {
     pub fn get_block(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], routes: &[[usize; 8]]) -> Res<Vec<[[u64; 8]; 3]>> {
         let mut misses = Vec::new();
         let out = routes.iter().map(|ids| self.lookup(model, layer, tensors, ids, &mut misses)).collect::<Res<Vec<_>>>()?;
-        self.transfer(gpu, MAIN, misses)?;
+        self.transfer(gpu, MAIN, &mut misses)?;
         Ok(out)
     }
 
@@ -571,7 +603,7 @@ impl Cache {
         if !misses.is_empty() {
             pending.extend(misses.iter().map(|m| m.3));
             self.ahead_done.wait_in(&self.miss.stream)?;
-            self.transfer(gpu, MISS, misses)?;
+            self.transfer(gpu, MISS, &mut misses)?;
             self.miss_done.record(&self.miss.stream)?;
         }
         Ok(out)
@@ -592,7 +624,7 @@ impl Cache {
                 self.often[(layer * 3 + m) * 256 + e] -= 1;
             }
         }
-        self.transfer(gpu, MAIN, misses)?;
+        self.transfer(gpu, MAIN, &mut misses)?;
         Ok(out)
     }
 
@@ -602,7 +634,7 @@ impl Cache {
                            profile: &std::path::Path) -> Res<usize> {
         let mut tensors: Vec<&Tensor> = (0..120).map(|i| tensor(i / 3, i % 3)).collect();
         let whole: usize = tensors.iter().map(|t| (t.offset % 4096 + t.bytes).next_multiple_of(4096)).sum();
-        if whole > budget && std::env::var("ADA_PIN_BY").as_deref() != Ok("file") {
+        if whole > budget && !crate::flags::is("ADA_PIN_BY", "file") {
             let uses: Option<Vec<u32>> = std::fs::read(profile).ok().filter(|b| b.len() == 120 * 256 * 4)
                 .map(|b| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
             if let Some(uses) = uses {
@@ -610,7 +642,7 @@ impl Cache {
             }
             eprintln!("no expert profile yet at {}: pinning whole expert tensors in file order", profile.display());
         }
-        let direct = std::env::var("ADA_DIRECT_PIN").as_deref() == Ok("1");
+        let direct = crate::flags::is("ADA_DIRECT_PIN", "1");
         let mut starts = Vec::with_capacity(120);
         let mut total = 0;
         for t in &tensors {
@@ -754,7 +786,7 @@ impl Cache {
     /// I/O into a page-locked staging buffer and copied from there on `which`'s stream. A part of the list that does
     /// not fit the buffer waits for the previous part's copies to finish. A read that direct I/O refuses falls back
     /// to the mapping.
-    fn read_from_files(&mut self, which: u8, list: Vec<(usize, usize, usize, u64)>) -> Res<()> {
+    fn read_from_files(&mut self, which: u8, list: &[(usize, usize, usize, u64)]) -> Res<()> {
         const STAGE: usize = 256 << 20;
         if self.file_stage.is_none() {
             self.file_stage = Some((Pinned::new(STAGE)?, Event::new()?));
@@ -848,7 +880,7 @@ impl Cache {
         'all: for (m, t) in tensors.iter().enumerate() {
             for &e in guess {
                 let key = (layer as u32, m as u32, e as u32);
-                if self.held.contains_key(&key) {
+                if self.slot_of(key).is_some() {
                     continue;
                 }
                 // Out of room: stop here, but still send what was given slots (they are marked as holding it).
@@ -865,7 +897,7 @@ impl Cache {
             return Ok(());
         }
         self.prefetched += misses.len() as u64;
-        self.transfer(gpu, AHEAD, misses)?;
+        self.transfer(gpu, AHEAD, &mut misses)?;
         self.ahead_done.record(&self.ahead.stream)
     }
 
@@ -877,7 +909,7 @@ impl Cache {
                 let key = (layer as u32, m as u32, e as u32);
                 let id = (layer * 3 + m) * 256 + e;
                 self.often[id] += 1;
-                if let Some(&slot) = self.held.get(&key) {
+                if let Some(slot) = self.slot_of(key) {
                     self.used[slot] = self.clock;
                     out[m][i] = self.addr(slot);
                     self.hits += 1;
@@ -898,7 +930,7 @@ impl Cache {
     }
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
-    fn transfer(&mut self, gpu: &Gpu, which: u8, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
+    fn transfer(&mut self, gpu: &Gpu, which: u8, misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<()> {
         self.transfer_bytes += misses.iter().map(|m| m.2 as u64).sum::<u64>();
         // The wider GGUF formats are already in kernel layout: pinned experts are copied straight from page-locked RAM,
         // the rest come from the SSD tier (parallel direct reads) when it is set up, else through the ring.
@@ -907,14 +939,15 @@ impl Cache {
                 let base = h.as_ptr() as usize;
                 base..base + h.len()
             });
-            let mut from_files = Vec::new();
+            let mut from_files = std::mem::take(&mut self.file_buf);
+            from_files.clear();
             {
                 let stream = match which {
                     MAIN => &self.main.stream,
                     AHEAD => &self.ahead.stream,
                     _ => &self.miss.stream,
                 };
-                for &(_, p, len, dst) in &misses {
+                for &(_, p, len, dst) in misses.iter() {
                     if len > self.slot_bytes { return Err("expert exceeds slot".into()); }
                     if pinned.as_ref().is_some_and(|r| r.contains(&p) && len <= r.end - p) {
                         // SAFETY: the cache owns the entire allocation until GPU work is complete.
@@ -926,7 +959,9 @@ impl Cache {
                     }
                 }
             }
-            return self.read_from_files(which, from_files);
+            let r = self.read_from_files(which, &from_files);
+            self.file_buf = from_files;
+            return r;
         }
         let lane = match which {
             MAIN => &mut self.main,
@@ -940,7 +975,7 @@ impl Cache {
                 let base = h.as_ptr() as usize;
                 base..base + h.len()
             });
-            for (_, p, len, dst) in misses {
+            for &(_, p, len, dst) in misses.iter() {
                 if len > self.slot_bytes { return Err("expert exceeds slot".into()); }
                 if pinned.as_ref().is_some_and(|r| r.contains(&p) && len <= r.end-p) {
                     // SAFETY: the cache owns the entire allocation until GPU work is complete.

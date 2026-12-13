@@ -62,7 +62,7 @@ fn host_tier(window: usize, context: usize) -> Res<Option<HostKv>> {
 
 /// Old blocks per layer that decoding keeps on the GPU: ADA_FAR (default 2048, 16 MB per layer).
 fn far_slots() -> usize {
-    std::env::var("ADA_FAR").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).max(1)
+    crate::flags::var("ADA_FAR").and_then(|v| v.parse().ok()).unwrap_or(2048usize).max(1)
 }
 
 /// Bytes per (position, key head) in the host tier: 256 int8 and 8 FP16 scales.
@@ -71,7 +71,7 @@ pub(crate) const KV_ROW: usize = 272;
 /// Positions kept on the GPU in FP16 when the context is longer: ADA_WINDOW (default 32768; at least a prompt block, and
 /// more than the 2051 positions a query sees before QSA starts selecting).
 pub(crate) fn window_for(context: usize) -> usize {
-    let w = std::env::var("ADA_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(32768usize).max(crate::prefill::block_size().max(2560));
+    let w = crate::flags::var("ADA_WINDOW").and_then(|v| v.parse().ok()).unwrap_or(32768usize).max(crate::prefill::block_size().max(2560));
     if qsa_off() { context } else { w.min(context) }
 }
 
@@ -89,7 +89,7 @@ pub(crate) struct Qsa {
 /// ADA_NO_QSA=1: every earlier token, as before QSA was implemented (for comparison).
 pub(crate) fn qsa_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("ADA_NO_QSA").is_some())
+    *OFF.get_or_init(|| crate::flags::has("ADA_NO_QSA"))
 }
 
 /// Blocks a query attends to at most (2048 tokens), and tokens per block.
@@ -184,6 +184,8 @@ struct Scratch {
     logits: Mem,
     winners: Mem,
     selected: Mem,
+    /// Sampling candidates: a count, then up to CANDIDATES (id, logit bits) pairs.
+    candidates: Mem,
 }
 
 pub struct Engine<'g> {
@@ -284,7 +286,10 @@ impl ImageSpan {
 /// attention keys and values so far, and the per-layer embedding history.
 pub struct Snapshot {
     pub tokens: Vec<u32>,
-    parts: Vec<Vec<u8>>,
+    /// Every part back to back in one buffer, at `ranges`: read straight from the GPU into place, or a saved file's
+    /// buffer exactly as read from disk (loading copies nothing).
+    data: std::sync::Arc<Vec<u8>>,
+    ranges: Vec<(usize, usize)>,
     mpos: Vec<[i32; 3]>,
     pos_next: i32,
 }
@@ -324,18 +329,18 @@ impl PleHash {
 /// Experts fetched ahead per layer (ADA_AHEAD; off by default: it raised the hit rate 4 points but not the speed).
 fn guess_size() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("ADA_AHEAD").ok().and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
+    *K.get_or_init(|| crate::flags::var("ADA_AHEAD").and_then(|v| v.parse().ok()).map_or(0, |k: usize| k.min(12)))
 }
 
 /// Cached experts computed while the uncached ones come in, unless ADA_NO_SPLIT is set.
 fn split_misses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ADA_NO_SPLIT").is_none())
+    *ON.get_or_init(|| !crate::flags::has("ADA_NO_SPLIT"))
 }
 
 /// Threads for experts computed on the CPU (ADA_CPU_EXPERTS=n; 0 = off). Off by default until measured.
 fn cpu_threads() -> Option<usize> {
-    std::env::var("ADA_CPU_EXPERTS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0)
+    crate::flags::var("ADA_CPU_EXPERTS").and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0)
 }
 
 /// Blocks for the experts' input and down products (ADA_EXPERT_BLOCKS=in,down).
@@ -349,9 +354,15 @@ fn expert_blocks() -> (u32, u32) {
 }
 
 /// The fused mixer kernels, unless ADA_FUSED_MIX=0.
+/// ADA_DEBUG_SKIP_MISSES, read once (the per-layer path used to read the environment every layer of every token).
+fn debug_skip_misses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::flags::has("ADA_DEBUG_SKIP_MISSES"))
+}
+
 fn fused_mixers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ADA_FUSED_MIX").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| crate::flags::var("ADA_FUSED_MIX").map_or(true, |v| v != "0"))
 }
 
 /// MemAvailable from /proc/meminfo, in bytes (0 if unknown).
@@ -364,10 +375,17 @@ fn available_ram() -> usize {
 
 /// ~/.cache/ada/<first model file>.experts
 fn profile_path(model: &Model) -> std::path::PathBuf {
+    saved_path(model, "experts")
+}
+
+/// ~/.cache/ada/<first model file>.<what>
+fn saved_path(model: &Model, what: &str) -> std::path::PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| ".".into(), std::path::PathBuf::from);
     let name = model.paths[0].file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
-    home.join(".cache/ada").join(format!("{name}.experts"))
+    home.join(".cache/ada").join(format!("{name}.{what}"))
 }
+
+const SNAPSHOT_MAGIC: &[u8; 8] = b"ADASNAP\0";
 
 fn vector(model: &Model, name: &str) -> Res<Mem> {
     let t = model.tensor(name)?;
@@ -396,6 +414,12 @@ fn tc2_shared(mats: usize, kind: Kind, tok: usize, rows: usize) -> u32 {
     };
     let (raw, tiles) = (2 * mats * rows * 4 * 4 + 2 * mats * rows * 4, (mats * rows + 2 * tok) * 40 * 2);
     (raw + (tiles + grid).max(tok * rows * 4)) as u32
+}
+
+/// Shared memory of tc2n_grouped (native GGUF experts): the FP16 weight and input tiles and the 16 IQ4 levels, or the
+/// output tile that reuses them at the end, whichever is larger.
+fn tc2n_shared(mats: usize, tok: usize, rows: usize) -> u32 {
+    (((mats * rows + 2 * tok) * 40 * 2 + 16 * 4).max(tok * rows * 4)) as u32
 }
 
 /// The pipelined prompt expert kernels of a layer and their shared memory: [64-token jobs, 128-token jobs].
@@ -428,9 +452,11 @@ fn suffix(kind: Kind) -> Res<&'static str> {
 
 /// Bytes per staged expert matrix: the largest original form here (IQ3_S, 4096 blocks of 110 bytes).
 const STAGE_BYTES: usize = 4096 * 110;
+/// The most sampling candidates read back from the GPU; with more, the whole logits are read.
+pub const CANDIDATES: usize = 4096;
 
 const KERNELS: &[&str] = &[
-    "select_tiles", "select_ids",
+    "select_tiles", "select_ids", "select_candidates",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
@@ -455,7 +481,7 @@ impl<'g> Engine<'g> {
             return Err(format!("this engine runs qwen4exp models, not {arch}").into());
         }
         let native = native_expert(model.tensor("blk.0.ffn_gate_exps.weight")?.kind);
-        if native && std::env::var("ADA_NATIVE_EXPERTS").as_deref() != Ok("1") {
+        if native && !crate::flags::is("ADA_NATIVE_EXPERTS", "1") {
             return Err("set ADA_NATIVE_EXPERTS=1 for experimental IQ4_XS and K-quant experts".into());
         }
         let mut largest = 0;
@@ -561,13 +587,13 @@ impl<'g> Engine<'g> {
                     if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gun_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                     gpu.kernel(&format!("downn_ada_{}", suffix(experts[2].kind)?))?,
                 ),
-                ordered_gateup: if experts[0].kind == experts[1].kind && std::env::var("ADA_ORDERED").as_deref() == Ok("1") {
+                ordered_gateup: if experts[0].kind == experts[1].kind && crate::flags::is("ADA_ORDERED", "1") {
                     Some(gpu.kernel(&format!("ordered_ada_{}", suffix(experts[0].kind)?))?)
                 } else { None },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 expert_two: if !native && experts[0].kind == experts[1].kind {
                     let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
-                    let shapes: &[&str] = if std::env::var("ADA_FIXED_UNION").as_deref() == Ok("1") {
+                    let shapes: &[&str] = if crate::flags::is("ADA_FIXED_UNION", "1") {
                         &["f2", "f3", "f4"]
                     } else { &["4"] };
                     let mut kernels = Vec::with_capacity(shapes.len());
@@ -579,12 +605,15 @@ impl<'g> Engine<'g> {
                 } else {
                     None
                 },
-                expert_tc2: if !native && experts[0].kind == experts[1].kind {
+                // Native GGUF experts (UD-IQ4_XS, UD-Q4_K_XL) have their own pipelined kernels (tc2n_grouped);
+                // ADA_NATIVE_TC2=0 keeps them on the older unpipelined ones.
+                expert_tc2: if experts[0].kind == experts[1].kind && (!native || crate::flags::var("ADA_NATIVE_TC2").map_or(true, |v| v != "0")) {
                     let (a, b) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
+                    let sh = |mats: usize, kind: Kind, tok: usize, rows: usize| if native { tc2n_shared(mats, tok, rows) } else { tc2_shared(mats, kind, tok, rows) };
                     Some(Tc2 {
-                        gu: [(gpu.kernel(&format!("tc2_gu_{a}"))?, tc2_shared(2, experts[0].kind, 64, 64)), (gpu.kernel(&format!("tc3_gu_{a}"))?, tc2_shared(2, experts[0].kind, 128, 64))],
-                        down: [(gpu.kernel(&format!("tc2_down_{b}"))?, tc2_shared(1, experts[2].kind, 64, 64)), (gpu.kernel(&format!("tc3_down_{b}"))?, tc2_shared(1, experts[2].kind, 128, 64))],
-                        tall: [(gpu.kernel(&format!("tc4_gu_{a}"))?, tc2_shared(2, experts[0].kind, 64, 128)), (gpu.kernel(&format!("tc4_down_{b}"))?, tc2_shared(1, experts[2].kind, 64, 128))],
+                        gu: [(gpu.kernel(&format!("tc2_gu_{a}"))?, sh(2, experts[0].kind, 64, 64)), (gpu.kernel(&format!("tc3_gu_{a}"))?, sh(2, experts[0].kind, 128, 64))],
+                        down: [(gpu.kernel(&format!("tc2_down_{b}"))?, sh(1, experts[2].kind, 64, 64)), (gpu.kernel(&format!("tc3_down_{b}"))?, sh(1, experts[2].kind, 128, 64))],
+                        tall: [(gpu.kernel(&format!("tc4_gu_{a}"))?, sh(2, experts[0].kind, 64, 128)), (gpu.kernel(&format!("tc4_down_{b}"))?, sh(1, experts[2].kind, 64, 128))],
                     })
                 } else {
                     None
@@ -608,7 +637,7 @@ impl<'g> Engine<'g> {
         let vocab = output.rows;
         // the draft layer before the expert cache takes what VRAM is left
         let mtp = if std::env::var_os("ADA_MTP").is_some_and(|v| v != "0") && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight")) {
-            if window < context && (std::env::var("ADA_TIERED_MTP").as_deref() != Ok("1") ||
+            if window < context && (!crate::flags::is("ADA_TIERED_MTP", "1") ||
                 layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
                 eprintln!("MTP with a host KV tier requires QSA and ADA_TIERED_MTP=1: off");
                 None
@@ -626,11 +655,11 @@ impl<'g> Engine<'g> {
         } else {
             None
         };
-        let copy = std::env::var("ADA_SPEC").as_deref() == Ok("copy");
+        let copy = crate::flags::is("ADA_SPEC", "copy");
         if copy && mtp.is_some() {
             return Err("ADA_SPEC=copy requires ADA_MTP=0".into());
         }
-        if copy && window < context && (std::env::var("ADA_TIERED_MTP").as_deref() != Ok("1") ||
+        if copy && window < context && (!crate::flags::is("ADA_TIERED_MTP", "1") ||
             layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
             return Err("tiered lookup requires QSA and ADA_TIERED_MTP=1".into());
         }
@@ -672,6 +701,7 @@ impl<'g> Engine<'g> {
             logits: f(vocab)?,
             winners: Mem::new(4 * 256 * 8)?,
             selected: Mem::new(4 * 4)?,
+            candidates: Mem::new(8 * (CANDIDATES + 1))?,
         };
         let mut k = HashMap::new();
         for name in KERNELS.iter().copied().chain(["silu_mul"]) {
@@ -694,7 +724,7 @@ impl<'g> Engine<'g> {
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
         let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache }, native.then_some(largest))?;
-        if std::env::var("ADA_DIRECT_PIN").as_deref() != Ok("1") {
+        if !crate::flags::is("ADA_DIRECT_PIN", "1") {
             for l in &layers {
                 l.experts.iter().for_each(|t| model.prefetch(t));
             }
@@ -713,7 +743,7 @@ impl<'g> Engine<'g> {
         let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
         // The larger quantizations pin what free RAM allows (less 5 GB for the OS, the services, the n-gram rows, the
         // host KV tier and the page cache of the experts left in the file); ADA_PIN_GB fixes it.
-        let budget = match std::env::var("ADA_PIN_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let budget = match crate::flags::var("ADA_PIN_GB").and_then(|v| v.parse::<usize>().ok()) {
             Some(gb) => gb << 30,
             None if native => available_ram().saturating_sub(5 << 30),
             None => usize::MAX,
@@ -729,7 +759,7 @@ impl<'g> Engine<'g> {
             let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m], budget, &profile)?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
-        let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && std::env::var_os("ADA_GPU_ROUTE").is_some();
+        let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
         Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
@@ -755,8 +785,8 @@ impl<'g> Engine<'g> {
     /// 4096 positions) are lent to the expert cache until a later token needs them. ADA_KV_LEND=0 turns it off.
     pub fn kv_lend(&mut self) -> Res<()> {
         static ON: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
-        let (on, margin) = *ON.get_or_init(|| (std::env::var("ADA_KV_LEND").as_deref() != Ok("0"),
-            std::env::var("ADA_KV_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)));
+        let (on, margin) = *ON.get_or_init(|| (!crate::flags::is("ADA_KV_LEND", "0"),
+            crate::flags::var("ADA_KV_MARGIN").and_then(|v| v.parse().ok()).unwrap_or(4096)));
         if !on || self.cache.extra() > 0 {
             return Ok(());
         }
@@ -825,41 +855,103 @@ impl<'g> Engine<'g> {
         if pos > self.window {
             return Err("a snapshot holds at most the GPU window of positions".into());
         }
-        let read = |m: &Mem, bytes: usize| -> Res<Vec<u8>> {
-            let mut v = vec![0u8; bytes];
-            m.read_at(0, &mut v)?;
-            Ok(v)
-        };
-        let mut parts = Vec::new();
+        let parts = self.snapshot_parts(pos);
+        // one buffer for all of it, each GPU buffer read straight into its place
+        let mut data = vec![0u8; parts.iter().map(|p| p.1).sum()];
+        let mut ranges = Vec::with_capacity(parts.len());
+        let mut at = 0;
+        for (m, n) in parts {
+            m.read_at(0, &mut data[at..at + n])?;
+            ranges.push((at, n));
+            at += n;
+        }
+        Ok(Snapshot { tokens: self.tokens.clone(), data: std::sync::Arc::new(data), ranges, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
+    }
+
+    /// What a snapshot at `pos` positions holds, in order: each GPU buffer and how many of its bytes.
+    fn snapshot_parts(&self, pos: usize) -> Vec<(&Mem, usize)> {
+        let mut parts: Vec<(&Mem, usize)> = Vec::new();
         for l in &self.layers {
             match &l.mix {
                 Mix::Delta { history, state, .. } => {
-                    parts.push(read(history, history.bytes)?);
-                    parts.push(read(state, state.bytes)?);
+                    parts.push((history, history.bytes));
+                    parts.push((state, state.bytes));
                 }
                 Mix::Attention { keys, values, qsa, .. } => {
-                    parts.push(read(keys, pos * 512 * 2)?);
-                    parts.push(read(values, pos * 512 * 2)?);
+                    parts.push((keys, pos * 512 * 2));
+                    parts.push((values, pos * 512 * 2));
                     if let Some(x) = qsa {
-                        parts.push(read(&x.ring, x.ring.bytes)?);
-                        parts.push(read(&x.pooled, pos / QSA_POOL * 128 * 2)?);
+                        parts.push((&x.ring, x.ring.bytes));
+                        parts.push((&x.pooled, pos / QSA_POOL * 128 * 2));
                     }
                 }
             }
             if let Some(p) = &l.ple {
-                parts.push(read(&p.history, p.history.bytes)?);
+                parts.push((&p.history, p.history.bytes));
             }
         }
         if let Some(m) = &self.mtp {
-            parts.push(read(&m.h_prev, m.h_prev.bytes)?);
+            parts.push((&m.h_prev, m.h_prev.bytes));
             if let Mix::Attention { keys, values, qsa: Some(x), .. } = &m.mix {
-                parts.push(read(keys, pos * 1024)?);
-                parts.push(read(values, pos * 1024)?);
-                parts.push(read(&x.ring, x.ring.bytes)?);
-                parts.push(read(&x.pooled, pos / QSA_POOL * 256)?);
+                parts.push((keys, pos * 1024));
+                parts.push((values, pos * 1024));
+                parts.push((&x.ring, x.ring.bytes));
+                parts.push((&x.pooled, pos / QSA_POOL * 256));
             }
         }
-        Ok(Snapshot { tokens: self.tokens.clone(), parts, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
+        parts
+    }
+
+    /// Writes a snapshot to ~/.cache/ada/<model>.snapshot in the background (one file: header, then the state as it
+    /// lies in memory, then checksums), so the next start can begin from it. ADA_NO_SNAPSHOT_FILE=1 turns it off.
+    pub fn save_snapshot(&self, s: &Snapshot) {
+        if crate::flags::has("ADA_NO_SNAPSHOT_FILE") {
+            return;
+        }
+        let path = saved_path(self.model, "snapshot");
+        let id = crate::saved::identity(&self.model.paths);
+        let words = [s.tokens.len() as u64, s.pos_next as i64 as u64, s.mpos.len() as u64];
+        let tokens: Vec<u8> = s.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let mpos: Vec<u8> = s.mpos.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let (data, ranges) = (s.data.clone(), s.ranges.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut parts: Vec<&[u8]> = vec![&tokens, &mpos];
+            parts.extend(ranges.iter().map(|&(o, n)| &data[o..o + n]));
+            match crate::saved::write(&path, SNAPSHOT_MAGIC, id, &words, &parts) {
+                Ok(()) => eprintln!("saved the system-prompt state ({} tokens, {} MB) in {:.0} ms", words[0], data.len() >> 20, started.elapsed().as_secs_f64() * 1e3),
+                Err(e) => eprintln!("could not save the system-prompt state: {e}"),
+            }
+        });
+    }
+
+    /// Takes the snapshot an earlier run saved, if it was written by this same model, binary and settings and every
+    /// check passes; it is used as any snapshot is, for a conversation that starts with the same tokens.
+    pub fn load_snapshot(&mut self) -> bool {
+        if crate::flags::has("ADA_NO_SNAPSHOT") || crate::flags::has("ADA_NO_SNAPSHOT_FILE") {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let path = saved_path(self.model, "snapshot");
+        let Some(l) = crate::saved::read(&path, SNAPSHOT_MAGIC, crate::saved::identity(&self.model.paths)) else { return false };
+        let &[n, pos_next, m] = &l.words[..] else { return false };
+        let (n, m) = (n as usize, m as usize);
+        if n == 0 || n > self.window || l.parts.len() < 2 || l.parts[0].1 != 4 * n || l.parts[1].1 != 12 * m {
+            return false;
+        }
+        let want: Vec<usize> = self.snapshot_parts(n).iter().map(|p| p.1).collect();
+        if l.parts[2..].iter().map(|p| p.1).ne(want.iter().copied()) {
+            return false;
+        }
+        let at = |(o, len): (usize, usize)| &l.bytes[o..o + len];
+        let tokens: Vec<u32> = at(l.parts[0]).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let flat: Vec<i32> = at(l.parts[1]).chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+        let mpos: Vec<[i32; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let ranges = l.parts[2..].to_vec();
+        let mb = l.bytes.len() >> 20;
+        self.saved = Some(Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, mpos, pos_next: pos_next as i64 as i32 });
+        eprintln!("loaded the saved system-prompt state ({n} tokens, {mb} MB) in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+        true
     }
 
     /// Puts back the state of a `snapshot`.
@@ -867,7 +959,7 @@ impl<'g> Engine<'g> {
         self.end_prompt();
         self.kv_need(s.tokens.len())?;
         self.forget_far()?;
-        let mut parts = s.parts.iter();
+        let mut parts = s.ranges.iter().map(|&(o, n)| &s.data[o..o + n]);
         let mut next = || parts.next().ok_or("snapshot does not fit this engine");
         for l in &self.layers {
             match &l.mix {
@@ -1069,7 +1161,7 @@ impl<'g> Engine<'g> {
             Some((at, rx)) if at == self.tokens.len() => rx.recv().map_err(|_| "per-layer embedding job failed")?,
             _ => self.ple_job(self.ple_hash.rows(&self.tokens))?(),
         };
-        if std::env::var_os("ADA_PLE_TIME").is_some() {
+        if crate::flags::has("ADA_PLE_TIME") {
             eprintln!("ple rows: waited {:.0} us", started.elapsed().as_secs_f64() * 1e6);
         }
         let s = &self.s;
@@ -1173,7 +1265,7 @@ impl<'g> Engine<'g> {
     fn prefetch_next(&self, il: usize) -> Res<()> {
         static BUDGET: std::sync::OnceLock<(usize, i32)> = std::sync::OnceLock::new();
         let (budget, mode) = *BUDGET.get_or_init(|| {
-            (std::env::var("ADA_L2").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20, std::env::var("ADA_L2_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            (crate::flags::var("ADA_L2").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20, crate::flags::var("ADA_L2_MODE").and_then(|v| v.parse().ok()).unwrap_or(0))
         });
         if budget == 0 || il + 1 >= LAYERS {
             return Ok(());
@@ -1209,7 +1301,7 @@ impl<'g> Engine<'g> {
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
         // The next layer's router on this layer's input: a guess at which experts it will want.
         // Only worth a second router pass when fetching ahead is on (or its accuracy is being measured).
-        let guessing = il + 1 < LAYERS && (guess_size() > 0 || std::env::var_os("ADA_GUESS").is_some());
+        let guessing = il + 1 < LAYERS && (guess_size() > 0 || crate::flags::has("ADA_GUESS"));
         if guessing {
             self.layers[il + 1].router.mul(s.mixed.ptr, s.logits8.ptr + 256 * 4)?;
         }
@@ -1267,17 +1359,21 @@ impl<'g> Engine<'g> {
         self.mark("expert fetch")?;
         let hits = !missed & !on_cpu;
         // One launch per group, the cached experts first; the uncached ones once their transfers have landed.
-        let mut groups: Vec<(u8, bool)> = Vec::new();
+        // (at most two groups: a fixed array, no allocation on this per-layer path)
+        let mut group_list = [(0u8, false); 2];
+        let mut ngroups = 0;
         if hits != 0 {
-            groups.push((hits, false));
+            group_list[ngroups] = (hits, false);
+            ngroups += 1;
         }
-        if missed != 0 && std::env::var_os("ADA_DEBUG_SKIP_MISSES").is_none() {
-            groups.push((missed, true));
+        if missed != 0 && !debug_skip_misses() {
+            group_list[ngroups] = (missed, true);
+            ngroups += 1;
         }
         // CUDA reductions over two partial sums depend on which matrices
         // happened to be cached. Scatter the gate/up products to router
         // rank instead, and run the ordinary eight-expert down kernel once.
-        if groups.len() == 2 && on_cpu == 0 {
+        if ngroups == 2 && on_cpu == 0 {
             let (s, l) = (&self.s, &self.layers[il]);
             if let Some(gu) = &l.ordered_gateup {
                 let mut tables = [0u64; 48];
@@ -1290,7 +1386,7 @@ impl<'g> Engine<'g> {
                 self.ring.send(self.gpu, s.tables.ptr, &tables)?;
                 self.ring.send(self.gpu, s.scores.ptr, &scores)?;
                 let table = |i: u64| Arg::Ptr(s.tables.ptr + i*64);
-                for &(mask, late) in &groups {
+                for &(mask, late) in &group_list[..ngroups] {
                     if late { self.cache.wait_misses()?; }
                     let count = mask.count_ones();
                     let mut order = 0i32;
@@ -1303,11 +1399,11 @@ impl<'g> Engine<'g> {
                 }
                 l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr),
                     Arg::Ptr(0), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
-                groups.clear();
+                ngroups = 0;
             }
         }
         let mut cpu_done = on_cpu == 0;
-        for (part, &(group, late)) in groups.iter().enumerate() {
+        for (part, &(group, late)) in group_list[..ngroups].iter().enumerate() {
             if late {
                 if !cpu_done {
                     self.cpu_expert(il, &ids, &scores, on_cpu)?;
@@ -1316,8 +1412,14 @@ impl<'g> Engine<'g> {
                 self.cache.wait_misses()?;
             }
             // the group's entries first; a kernel for n entries reads no others
-            let members: Vec<usize> = (0..8).filter(|&i| group & (1 << i) != 0).collect();
-            let count = members.len();
+            let mut members = [0usize; 8];
+            let mut count = 0;
+            for i in 0..8 {
+                if group & (1 << i) != 0 {
+                    members[count] = i;
+                    count += 1;
+                }
+            }
             let mut tables = [0u64; 48];
             let mut weights = [0f32; 8];
             for i in 0..8 {
@@ -1359,7 +1461,7 @@ impl<'g> Engine<'g> {
         self.mark("expert maths")?;
         let s = &self.s;
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
-        let second = if groups.len() > 1 { s.a2.ptr } else { 0 };
+        let second = if ngroups > 1 { s.a2.ptr } else { 0 };
         let third = if on_cpu != 0 { s.a3.ptr } else { 0 };
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second), Arg::Ptr(third)])
@@ -1437,7 +1539,7 @@ impl<'g> Engine<'g> {
         let rp = self.mpos_host.get(pos).map_or(pos as i32, |p| p[0]);
         self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
         self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
-        let dump = std::env::var_os("ADA_QSA_DUMP");
+        let dump = crate::flags::var("ADA_QSA_DUMP");
         self.run(Self::qsa_kernel(None), 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
         // ADA_QSA_DUMP=dir: this layer's block scores and picks, overwritten each token (the last one stays)
         if let Some(dir) = dump {
@@ -1468,7 +1570,7 @@ impl<'g> Engine<'g> {
             crate::cpu::expert(self.cpu_pool.as_ref().expect("checked by the caller"), mats, &x, &mut out);
             total.iter_mut().zip(&out).for_each(|(t, o)| *t += scores[i] * o);
         }
-        if std::env::var_os("ADA_CPU_TIME").is_some() {
+        if crate::flags::has("ADA_CPU_TIME") {
             eprintln!("cpu expert: {:.0} us", started.elapsed().as_secs_f64() * 1e6);
         }
         self.ring.send(self.gpu, self.s.a3.ptr, &total)
@@ -1598,11 +1700,57 @@ impl<'g> Engine<'g> {
     pub(crate) fn argmax(&self, ptr: u64, ids: &mut [u32]) -> Res<()> {
         assert!((1..=4).contains(&ids.len()));
         let n = ids.len() as u32;
-        self.k["select_tiles"].launch_2d(256, n, 256, &[
-            Arg::Ptr(ptr), Arg::Ptr(self.s.winners.ptr), Arg::I32(self.vocab as i32)])?;
-        self.k["select_ids"].launch_2d(1, n, 256, &[
-            Arg::Ptr(self.s.winners.ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(256)])?;
+        self.select(ptr, n)?;
         self.s.selected.read(ids)
+    }
+
+    /// Queues the argmax of `n` rows of logits into `selected` (and resets the candidates' count).
+    fn select(&self, ptr: u64, n: u32) -> Res<()> {
+        self.k["select_tiles"].launch_2d(256, n, 256, &[
+            Arg::Ptr(ptr), Arg::Ptr(self.s.winners.ptr), Arg::I32(self.vocab as i32), Arg::Ptr(self.s.candidates.ptr)])?;
+        self.k["select_ids"].launch_2d(1, n, 256, &[
+            Arg::Ptr(self.s.winners.ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(256)])
+    }
+
+    /// Feeds one token and samples the next from a short list built on the GPU: the best token and every logit
+    /// within `Sampler::range` of it, instead of copying all the logits to the host. The pick is exactly what
+    /// `step` + `Sampler::pick` give; past CANDIDATES tokens the whole logits are read as before.
+    pub fn sample_step(&mut self, token: u32, sampler: &mut crate::run::Sampler, o: &crate::run::Options, logits: &mut [f32]) -> Res<u32> {
+        self.embed(token)?;
+        for il in 0..LAYERS { self.layer(il, true)?; }
+        self.mark("other")?;
+        self.mix(&self.head)?;
+        self.output.mul(self.s.mixed.ptr, self.s.logits.ptr)?;
+        let picked = self.sample_from_head(sampler, o, logits)?;
+        self.mark("output head")?;
+        self.after_token()?;
+        Ok(picked)
+    }
+
+    fn sample_from_head(&mut self, sampler: &mut crate::run::Sampler, o: &crate::run::Options, logits: &mut [f32]) -> Res<u32> {
+        if o.temperature <= 0.0 {
+            let mut id = [0];
+            self.argmax(self.s.logits.ptr, &mut id)?;
+            return Ok(id[0]);
+        }
+        self.select(self.s.logits.ptr, 1)?;
+        self.k["select_candidates"].launch(64, 256, &[Arg::Ptr(self.s.logits.ptr), Arg::Ptr(self.s.selected.ptr),
+            Arg::F32(crate::run::Sampler::range(o)), Arg::Ptr(self.s.candidates.ptr), Arg::Ptr(self.s.candidates.ptr + 8),
+            Arg::I32(self.vocab as i32), Arg::I32(CANDIDATES as i32)])?;
+        // two small reads: the count with the best id beside it, then just the list
+        let mut head = [0u32; 2];
+        self.s.candidates.read_at(0, &mut head)?;
+        let (count, best) = (head[0] as usize, head[1] as usize);
+        if count > CANDIDATES {
+            self.s.logits.read(logits)?;
+            return Ok(sampler.pick(logits, o));
+        }
+        let buf = sampler.candidates_buf();
+        buf.clear();
+        let mut raw = [[0u32; 2]; CANDIDATES];
+        self.s.candidates.read_at(8, &mut raw[..count])?;
+        buf.extend(raw[..count].iter().map(|r| (r[0] as usize, f32::from_bits(r[1]))));
+        Ok(sampler.pick_candidates(best, o))
     }
 
     pub fn greedy_step(&mut self, token: u32) -> Res<u32> {

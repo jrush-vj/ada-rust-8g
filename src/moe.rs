@@ -96,10 +96,16 @@ fn sigmoid(x: f32) -> f32 {
 
 /// The 8 most probable experts and their probabilities, renormalised to sum to one.
 pub fn route(logits: &[f32]) -> ([usize; EXPERTS], [f32; EXPERTS]) {
-    let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.select_nth_unstable_by(EXPERTS - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
-    order[..EXPERTS].sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-    let ids: [usize; EXPERTS] = std::array::from_fn(|i| order[i]);
+    // on the stack: this runs for every layer of every token, on the path the GPU waits for
+    let mut all = [0u16; 256];
+    assert!(logits.len() <= all.len(), "more than 256 experts");
+    let order = &mut all[..logits.len()];
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i as u16;
+    }
+    order.select_nth_unstable_by(EXPERTS - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    order[..EXPERTS].sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    let ids: [usize; EXPERTS] = std::array::from_fn(|i| order[i] as usize);
     // Softmax over the chosen eight equals softmax over all, then renormalised.
     let top = logits[ids[0]];
     let e: [f32; EXPERTS] = std::array::from_fn(|i| (logits[ids[i]] - top).exp());
