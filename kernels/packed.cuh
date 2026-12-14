@@ -181,6 +181,67 @@ static __device__ void packed_down(const uint64_t * words, const uint64_t * scal
     }
 }
 
+// The down projection of n experts, each on its own: out[rank * rows + r] = score[m] * dot(W_down[m][r], h[m]), where
+// rank is the expert's router rank (3 bits of `order` per entry m). Decoding computes the cached experts and the ones
+// still being copied in separate launches; with every expert in its own row, the sum (combine_moe_parts, in rank order)
+// is the same whichever were cached.
+template <class Dec>
+static __device__ void packed_down_parts(const uint64_t * words, const uint64_t * scales, const float * __restrict__ h,
+                                         const float * __restrict__ u, const float * __restrict__ score, float * __restrict__ out,
+                                         int inner, int rows, int n, unsigned order) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float hs[EXPERTS * 512];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    if (u) {
+        for (int i = threadIdx.x; i < n * inner; i += blockDim.x) hs[i] = h[i] / (1.0f + expf(-h[i])) * u[i];
+    } else {
+        share(hs, h, n * inner);
+    }
+    __syncthreads();
+    const int nsb = inner / 256, lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += stride) {
+        // each lane's partial dot product per router rank (0 for ranks not in this launch)
+        float a[EXPERTS];
+        #pragma unroll
+        for (int k = 0; k < EXPERTS; ++k) a[k] = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < EXPERTS; ++m) {
+            if (m >= n) break;
+            const float p = packed_row<Dec>((const uint32_t *) words[m] + expert_offset<Dec>(r, nsb),
+                                            (const float *) scales[m] + (size_t) r * nsb, hs + m * inner, grid, nsb, lane);
+            const unsigned rk = (order >> (3 * m)) & 7u;
+            #pragma unroll
+            for (int k = 0; k < EXPERTS; ++k) {
+                if (rk == (unsigned) k) a[k] = p;
+            }
+        }
+        // All 8 ranks reduced across the warp at once (9 shuffles instead of 5 per expert): halves of the ranks move
+        // to halves of the lanes (16, then 8, then 4 apart), and each group of 4 lanes adds up its one rank. Each rank's
+        // tree is the same whichever experts are in this launch, so the sum does not depend on what was cached.
+        float b[4], c[2];
+        const bool lo16 = (lane & 16) == 0, lo8 = (lane & 8) == 0, lo4 = (lane & 4) == 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = (lo16 ? a[j] : a[j + 4]) + __shfl_xor_sync(0xffffffff, lo16 ? a[j + 4] : a[j], 16);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) c[j] = (lo8 ? b[j] : b[j + 2]) + __shfl_xor_sync(0xffffffff, lo8 ? b[j + 2] : b[j], 8);
+        float d = (lo4 ? c[0] : c[1]) + __shfl_xor_sync(0xffffffff, lo4 ? c[1] : c[0], 4);
+        d += __shfl_xor_sync(0xffffffff, d, 2);
+        d += __shfl_xor_sync(0xffffffff, d, 1);
+        // lanes 4k .. 4k+3 now hold rank k = (lane >> 4) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1)
+        const int k = lane >> 2;
+        float s = 0.0f;
+        bool here = false;
+        #pragma unroll
+        for (int m = 0; m < EXPERTS; ++m) {
+            if (m < n && ((order >> (3 * m)) & 7u) == (unsigned) k) {
+                here = true;
+                s = score[m];
+            }
+        }
+        if ((lane & 3) == 0 && here) out[k * rows + r] = s * d;
+    }
+}
+
 // A block of tokens: the words/scales tables hold 8 entries per token.
 template <class Dec>
 static __device__ void packed_in_b(const uint64_t * words, const uint64_t * scales, const float * __restrict__ x,
@@ -220,6 +281,10 @@ static __device__ void packed_down_b(const uint64_t * words, const uint64_t * sc
 }
 
 #define PACKED_KERNELS(name, Dec)                                                                                  \
+    extern "C" __global__ void downp_##name(const uint64_t * w, const uint64_t * sc, const float * h, const float * u, \
+            const float * s, float * out, int inner, int rows, int n, unsigned order) {                          \
+        packed_down_parts<Dec>(w, sc, h, u, s, out, inner, rows, n, order);                                       \
+    }                                                                                                             \
     extern "C" __global__ void ordered_##name(const uint64_t *gw, const uint64_t *gs, const uint64_t *uw,         \
             const uint64_t *us, const float *x, float *h, int n, unsigned order) {                               \
         packed_gateup<Dec, true>(gw, gs, uw, us, x, h, n, order);                                                 \

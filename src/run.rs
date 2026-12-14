@@ -261,6 +261,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         eprintln!("prompt: {:.1} us per token, of which GPU kernels {:.1} us", stats.prompt_seconds * 1e6 / n, busy * 1e3 / n);
         let laps: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.1}", c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / n)).collect();
         eprintln!("  CPU per token (us): wait for the last layer, cache lookups, prefetch, tables: {}", laps.join(" / "));
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let s: Vec<u64> = crate::cache::SSD_NS.iter().map(|c| c.swap(0, Relaxed)).collect();
+            eprintln!("  expert tiers per token: waiting for a stage half {:.0} us, parallel reads {:.0} us, queueing copies {:.0} us; {:.0} KB read from files, {:.0} KB copied from pinned RAM", s[0] as f64 / 1e3 / n, s[1] as f64 / 1e3 / n, s[2] as f64 / 1e3 / n, s[3] as f64 / 1e3 / n, s[4] as f64 / 1e3 / n);
+        }
         for (name, count, ms) in times.iter().take(30) {
             eprintln!("  {name:24} {:8.0} launches {:7.2} us per token", *count as f64, ms * 1e3 / n);
         }
@@ -620,6 +625,11 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     let done = feed_blocks(engine, prompt, logits);
     engine.feeding.clear();
     done?;
+    if crate::flags::has("ADA_AUDIT") {
+        let layers = &engine.layers;
+        let (checked, bad) = engine.cache.audit(engine.gpu, engine.model, |il, m| &layers[il].experts[m])?;
+        eprintln!("audit after the prompt: {bad} of {checked} cached expert matrices differ from their source");
+    }
     // the reply decodes with the attention ring's unused rows lent to the expert cache
     engine.kv_lend()
 }

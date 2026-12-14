@@ -630,6 +630,8 @@ impl Engine<'_> {
 
     /// Starts bringing all of layer `il + 1`'s experts in on the side stream (none past the last layer).
     fn layer_ahead(&mut self, il: usize) -> Res<()> {
+        // (also the last layer's on a block that skips its experts: skipping that changed 128K IQ4_XS answers on
+        // 2026-12-14 although every cached expert stayed byte-identical; see docs/2026-12-14.md)
         if il + 1 < LAYERS {
             let mut clock = std::time::Instant::now();
             let all: Vec<usize> = (0..256).collect();
@@ -807,7 +809,7 @@ impl Engine<'_> {
         let few = l.expert_two.is_some() && (2..=4).contains(&n) && !crate::flags::has("ADA_TWO_OFF");
         let mut pending = Vec::new();
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
-        let slots = if few && self.mtp_check && crate::flags::is("ADA_UNION_SPLIT", "1") {
+        let slots = if few && self.mtp_check && !crate::flags::is("ADA_UNION_SPLIT", "0") {
             self.cache.get_union_split(self.gpu, self.model, il, tensors, &routes, &mut pending)?
         } else {
             self.cache.get_block(self.gpu, self.model, il, tensors, &routes)?
@@ -1040,6 +1042,8 @@ impl Engine<'_> {
             let first = &self.layers[0];
             self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
         }
+        // An intermediate block skips the last layer's experts: its prefetch must not fetch them either.
+        self.last_experts = need_last || self.mtp_check || self.mtp.is_some();
         let mut n = n;
         let fuse = n > 8 && half_dense() && !crate::flags::has("ADA_MIX_OLD")
             && crate::flags::is("ADA_COMBINE_RMS", "1");
@@ -1053,7 +1057,7 @@ impl Engine<'_> {
             self.mark("b mixers")?;
             self.sequence_block(b, &self.layers[il].mix, il, pos, n)?;
             self.mark(if il % 4 == 3 { "b attention" } else { "b deltanet" })?;
-            let experts = il + 1 < LAYERS || need_last || self.mtp_check || self.mtp.is_some();
+            let experts = il + 1 < LAYERS || self.last_experts;
             if !fuse || !experts { self.combine_block(b, n)?; }
             // The last layer's experts only matter for the token whose scores are wanted.
             // (MTP needs every token's last hidden state)

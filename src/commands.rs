@@ -205,6 +205,11 @@ pub fn run(args: Vec<String>) -> Res<()> {
             if let Err(e) = run::warm_up(&mut engine, &tokenizer) {
                 eprintln!("warm-up failed: {e}");
             }
+            // ADA_MAIN_CPU=4,6 or 4-7: the serving thread (it routes every layer of every token) on those CPUs. Set after
+            // loading, so the worker pools made during loading keep every CPU; threads started later inherit this set.
+            if let Some(list) = crate::flags::var("ADA_MAIN_CPU") {
+                pin_main(list);
+            }
             // pictures when ADA_MMPROJ names the mmproj file
             let vision = match crate::vision::Vision::path() {
                 Some(p) => Some(crate::vision::Vision::open(&p)?),
@@ -252,4 +257,28 @@ pub fn run(args: Vec<String>) -> Res<()> {
             Ok(())
         }
     }
+}
+
+/// Pins the calling thread to the CPUs in `list` ("4,6", "0-11" or a mix).
+fn pin_main(list: &str) {
+    let mut cpus = Vec::new();
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                    cpus.extend(a..=b);
+                }
+            }
+            None => cpus.extend(part.parse::<usize>().ok()),
+        }
+    }
+    // SAFETY: CPU_SET on a zeroed set, applied to the calling thread.
+    let ok = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in &cpus {
+            libc::CPU_SET(c, &mut set);
+        }
+        !cpus.is_empty() && libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) == 0
+    };
+    eprintln!("serving thread on CPUs {cpus:?}{}", if ok { "" } else { " (could not set)" });
 }

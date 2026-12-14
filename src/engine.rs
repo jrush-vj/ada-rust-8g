@@ -129,6 +129,8 @@ pub(crate) struct Layer {
     /// Gate and up together, when they have the same type.
     pub expert_gateup: Option<Kernel>,
     ordered_gateup: Option<Kernel>,
+    /// The down projection with each expert in the row of its router rank (decoding's exact, cache-independent sum).
+    expert_parts: Kernel,
     /// The same two for the first n of the 8 entries (gate+up when they share a type, else None; down).
     pub expert_few: (Option<Kernel>, Kernel),
     /// For routing on the GPU: gate+up and down kernels that read uncached experts from host memory, and the bytes of
@@ -159,6 +161,8 @@ struct Scratch {
     a2: Mem,
     /// The routed experts computed on the CPU.
     a3: Mem,
+    /// The 8 routed experts' outputs, each in the row of its router rank (summed in that order by combine_moe_parts).
+    parts8: Mem,
     b: Mem,
     c: Mem,
     d: Mem,
@@ -255,6 +259,8 @@ pub struct Engine<'g> {
     /// layer by layer, when their experts would mostly have to come over PCIe).
     pub(crate) check_n: usize,
     pub(crate) check_rows: usize,
+    /// Whether the block being fed runs the last layer's experts (only the block with the wanted scores, MTP and checks).
+    pub(crate) last_experts: bool,
     /// Each token's M-RoPE position (t, h, w) on the host and the GPU; text has t = h = w. `pos_next` is the next text
     /// position: after a picture it jumps by the larger side of its grid, not by its token count.
     pub(crate) mpos_host: Vec<[i32; 3]>,
@@ -353,13 +359,19 @@ fn expert_blocks() -> (u32, u32) {
     })
 }
 
-/// The fused mixer kernels, unless ADA_FUSED_MIX=0.
+/// Decoding's routed experts summed in router rank order whatever is cached (ADA_EXACT_SUM=0: the old cached-first sums).
+fn exact_sum() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::flags::is("ADA_EXACT_SUM", "0"))
+}
+
 /// ADA_DEBUG_SKIP_MISSES, read once (the per-layer path used to read the environment every layer of every token).
 fn debug_skip_misses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::flags::has("ADA_DEBUG_SKIP_MISSES"))
 }
 
+/// The fused mixer kernels, unless ADA_FUSED_MIX=0.
 fn fused_mixers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::flags::var("ADA_FUSED_MIX").map_or(true, |v| v != "0"))
@@ -468,7 +480,7 @@ const KERNELS: &[&str] = &[
     "shared_in",
     "mix_down", "mix_up", "mix_up_six", "mix_up_compact",
     "attn_scores_old", "attn_apply_old",
-    "conv4_in", "delta_fused", "rms_gate", "combine_moe",
+    "conv4_in", "delta_fused", "rms_gate", "combine_moe", "combine_moe_parts",
     "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "hc_combine_rms", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "conv_strided", "conv_save", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
     "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2", "sum8",
@@ -587,6 +599,7 @@ impl<'g> Engine<'g> {
                     if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gun_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                     gpu.kernel(&format!("downn_ada_{}", suffix(experts[2].kind)?))?,
                 ),
+                expert_parts: gpu.kernel(&format!("downp_ada_{}", suffix(experts[2].kind)?))?,
                 ordered_gateup: if experts[0].kind == experts[1].kind && crate::flags::is("ADA_ORDERED", "1") {
                     Some(gpu.kernel(&format!("ordered_ada_{}", suffix(experts[0].kind)?))?)
                 } else { None },
@@ -678,6 +691,7 @@ impl<'g> Engine<'g> {
             a: f(D)?,
             a2: f(D)?,
             a3: f(D)?,
+            parts8: f(if exact_sum() { 8 * D } else { 1 })?,
             b: f(D)?,
             c: f(D)?,
             d: f(64)?,
@@ -760,7 +774,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -1370,10 +1384,14 @@ impl<'g> Engine<'g> {
             group_list[ngroups] = (missed, true);
             ngroups += 1;
         }
+        // Exact sums (the default, ADA_EXACT_SUM=0 restores the old ones): every expert's down projection goes to its own
+        // row and the rows are added in router rank order, so the result does not depend on which experts happened to be
+        // cached, while the cached ones still compute as the others come in. (Not with experts computed on the CPU.)
+        let parts = exact_sum() && on_cpu == 0 && !debug_skip_misses();
         // CUDA reductions over two partial sums depend on which matrices
         // happened to be cached. Scatter the gate/up products to router
         // rank instead, and run the ordinary eight-expert down kernel once.
-        if ngroups == 2 && on_cpu == 0 {
+        if ngroups == 2 && on_cpu == 0 && !parts {
             let (s, l) = (&self.s, &self.layers[il]);
             if let Some(gu) = &l.ordered_gateup {
                 let mut tables = [0u64; 48];
@@ -1435,23 +1453,39 @@ impl<'g> Engine<'g> {
             self.ring.send(self.gpu, tables_at, &tables)?;
             self.ring.send(self.gpu, scores_at, &weights)?;
             let table = |i: usize| Arg::Ptr(tables_at + (i * 64) as u64);
+            // exact: each member's down projection into the row of its router rank (the routes are in rank order)
+            let order = (0..count).fold(0i32, |o, i| o | ((members[i] as i32) << (3 * i)));
+            let down_parts = |h: u64, u: u64| l.expert_parts.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(h), Arg::Ptr(u),
+                Arg::Ptr(scores_at), Arg::Ptr(s.parts8.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32), Arg::I32(order)]);
             match (&l.expert_gateup, &l.expert_few.0) {
                 // fewer than 8: only those read (blocks in proportion)
                 (_, Some(gu)) if count < 8 => {
                     let blocks = |b: u32| (b * count as u32).div_ceil(8).max(36);
                     gu.launch(blocks(expert_blocks().0), 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr), Arg::I32(count as i32)])?;
-                    l.expert_few.1.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32)])?;
+                    if parts {
+                        down_parts(s.experts_g.ptr, 0)?;
+                    } else {
+                        l.expert_few.1.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32)])?;
+                    }
                 }
                 // h = silu(gate) * up straight from one kernel; down reads it as is.
                 (Some(k), _) => {
                     k.launch(expert_blocks().0, 256, &[table(0), table(1), table(2), table(3), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
-                    l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                    if parts {
+                        down_parts(s.experts_g.ptr, 0)?;
+                    } else {
+                        l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(0), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                    }
                 }
                 (None, _) => {
                     for (m, o) in [(0usize, &s.experts_g), (1, &s.experts_u)] {
                         l.expert_run[m].launch(expert_blocks().0, 256, &[table(2 * m), table(2 * m + 1), Arg::Ptr(s.mixed.ptr), Arg::Ptr(o.ptr), Arg::I32(D as i32), Arg::I32(512)])?;
                     }
-                    l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                    if parts {
+                        down_parts(s.experts_g.ptr, s.experts_u.ptr)?;
+                    } else {
+                        l.expert_run[2].launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.experts_u.ptr), Arg::Ptr(scores_at), Arg::Ptr(out.ptr), Arg::I32(512), Arg::I32(D as i32)])?;
+                    }
                 }
             }
         }
@@ -1461,6 +1495,10 @@ impl<'g> Engine<'g> {
         self.mark("expert maths")?;
         let s = &self.s;
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
+        if parts {
+            // the 8 rows added in rank order: the same sum whichever experts were cached
+            return self.each("combine_moe_parts", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.parts8.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)]);
+        }
         let second = if ngroups > 1 { s.a2.ptr } else { 0 };
         let third = if on_cpu != 0 { s.a3.ptr } else { 0 };
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)

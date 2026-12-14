@@ -23,6 +23,9 @@ const SLOT: usize = WORDS_BYTES + 4096 * 4;
 const RAW_MAX: usize = 4096 * 110;
 /// Misses sent in one transfer.
 const STAGED: usize = 64;
+/// The SSD tier, in ns and bytes since the last report (ADA_KPROF_PROMPT): waiting for a stage half to be free, the parallel
+/// reads, queueing the copies out of the stage, the bytes read from files, and the pinned experts copied straight.
+pub static SSD_NS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// The lanes transfers go through.
 const MAIN: u8 = 0;
 const AHEAD: u8 = 1;
@@ -834,7 +837,9 @@ impl Cache {
                 i += 1;
             }
             // this half is free once the copies out of it (two parts ago) have finished
+            let t0 = std::time::Instant::now();
             done.synchronize()?;
+            let t1 = std::time::Instant::now();
             part.par_iter().for_each(|&(f, start, head, len, _, at, span)| {
                 let to = (base + at) as *mut u8;
                 let mut got = 0usize;
@@ -851,12 +856,18 @@ impl Cache {
                     unsafe { std::ptr::copy_nonoverlapping((maps[f].0 + start + head) as *const u8, to.add(head), len) };
                 }
             });
+            let t2 = std::time::Instant::now();
             for &(_, _, head, len, dst, at, _) in &part {
                 // SAFETY: the half stays untouched until `done` passes, after these copies.
                 unsafe { crate::cuda::copy_direct(dst, (base + at + head) as *const u8, len, copies)? };
             }
             done.record(copies)?;
             bytes += part.iter().map(|p| p.3 as u64).sum::<u64>();
+            use std::sync::atomic::Ordering::Relaxed;
+            SSD_NS[0].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+            SSD_NS[1].fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
+            SSD_NS[2].fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+            SSD_NS[3].fetch_add(part.iter().map(|p| p.3 as u64).sum::<u64>(), Relaxed);
             half ^= 1;
         }
         // the copy stream runs in order: waiting for its last copies covers all of them
@@ -969,6 +980,7 @@ impl Cache {
                     if pinned.as_ref().is_some_and(|r| r.contains(&p) && len <= r.end - p) {
                         // SAFETY: the cache owns the entire allocation until GPU work is complete.
                         unsafe { crate::cuda::copy_direct(dst, p as *const u8, len, stream)?; }
+                        SSD_NS[4].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                     } else if let Some((f, off)) = self.locate(p) {
                         from_files.push((f, off, len, dst));
                     } else {
@@ -1064,5 +1076,39 @@ impl Cache {
             }
         }
         Ok(())
+    }
+}
+
+impl Cache {
+    /// (ADA_AUDIT=1) Compares every cached native expert's bytes in VRAM with its source (page-locked copy or the
+    /// file): (checked, differing). Prints the first few that differ. Packed slots are repacked, so not compared.
+    pub fn audit<'m>(&self, gpu: &Gpu, model: &'m Model, tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<(usize, usize)> {
+        if !self.native {
+            return Ok((0, 0));
+        }
+        gpu.sync()?;
+        let (mut checked, mut bad) = (0, 0);
+        let mut buf = vec![0u8; self.slot_bytes];
+        for s in 0..self.total() {
+            if s < self.slots && s >= self.slots - self.lent {
+                continue;
+            }
+            let Some(key) = self.owner[s] else { continue };
+            let (l, m, e) = (key.0 as usize, key.1 as usize, key.2 as usize);
+            let (p, n) = self.raw(model, tensor(l, m), l, m, e);
+            Mem::view(self.addr(s), n).read_at(0, &mut buf[..n])?;
+            // SAFETY: `raw` points at n readable bytes of the expert (page-locked copy or the mapped file).
+            let src = unsafe { std::slice::from_raw_parts(p, n) };
+            checked += 1;
+            if buf[..n] != *src {
+                bad += 1;
+                if bad <= 8 {
+                    let first = buf[..n].iter().zip(src).position(|(a, b)| a != b).unwrap_or(0);
+                    eprintln!("audit: slot {s}{} holds layer {l} matrix {m} expert {e}: differs from byte {first} of {n}",
+                        if s >= self.slots { " (borrowed)" } else { "" });
+                }
+            }
+        }
+        Ok((checked, bad))
     }
 }
