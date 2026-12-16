@@ -13,6 +13,7 @@ mod head_check;
 mod loader;
 mod moe;
 mod pack;
+mod ple_io;
 mod prefill;
 mod probe;
 mod profile;

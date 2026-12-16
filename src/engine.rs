@@ -230,6 +230,8 @@ pub struct Engine<'g> {
     pub tokens: Vec<u32>,
     eos: u32,
     ple_hash: PleHash,
+    /// Direct reads of the per-layer embedding rows with a row cache (None: through the file mapping)
+    ple_io: Option<std::sync::Arc<crate::ple_io::PleReader>>,
     /// The next token's per-layer embedding rows, read from the file on another thread while layer 0 computes.
     ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     /// The state after a system prompt, kept to start later conversations that begin with it.
@@ -729,8 +731,11 @@ impl<'g> Engine<'g> {
         }
         let eos = model.int("tokenizer.ggml.eos_token_id")? as u32;
         let list = |key: &str| -> Res<Vec<u64>> { Ok(model.ints(key)?.into_iter().map(|v| v as u64).collect()) };
+        let mut ple_io = None;
         if let Ok(t) = model.tensor("per_layer_token_embd.weight") {
             model.advise_random(t);
+            let (values, bytes) = t.kind.block();
+            ple_io = crate::ple_io::PleReader::open(&model.paths[t.file], t.offset, t.shape[0] / values * bytes).map(std::sync::Arc::new);
         }
         let ple_hash = PleHash {
             multipliers: list("qwen4exp.ple.layer_multipliers")?,
@@ -743,7 +748,9 @@ impl<'g> Engine<'g> {
         let blas = crate::blas::Blas::new()?;
         // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
         let free = gpu.free_memory()?;
-        let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(350 << 20) } else { expert_cache }, native.then_some(largest))?;
+        // ADA_VRAM_MARGIN_MIB: the VRAM left out of the cache for what is allocated after it (default 350)
+        let margin = crate::flags::var("ADA_VRAM_MARGIN_MIB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(350) << 20;
+        let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(margin) } else { expert_cache }, native.then_some(largest))?;
         if !crate::flags::is("ADA_DIRECT_PIN", "1") {
             for l in &layers {
                 l.experts.iter().for_each(|t| model.prefetch(t));
@@ -780,7 +787,7 @@ impl<'g> Engine<'g> {
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -1155,11 +1162,21 @@ impl<'g> Engine<'g> {
         // SAFETY: the model's mapping lives as long as the engine, and every job is waited for within the step or block
         // that made it.
         let (ptr, len) = (data.as_ptr() as usize, data.len());
+        let io = self.ple_io.clone();
         Ok(move || {
             let data: &[u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
             let mut emb = vec![0f32; rows.len() * dim];
             use rayon::prelude::*;
-            emb.par_chunks_mut(dim).zip(rows.par_iter()).with_min_len(1).for_each(|(out, &r)| quant::decode(kind, &data[r * row..(r + 1) * row], out));
+            match &io {
+                // direct reads into the row cache; a row whose read fails comes through the mapping
+                Some(io) => emb.par_chunks_mut(dim).zip(rows.par_iter()).with_min_len(1).for_each_init(
+                    || vec![0u8; row],
+                    |raw, (out, &r)| {
+                        let bytes = if io.get(r, raw).is_ok() { &raw[..] } else { &data[r * row..(r + 1) * row] };
+                        quant::decode(kind, bytes, out)
+                    }),
+                None => emb.par_chunks_mut(dim).zip(rows.par_iter()).with_min_len(1).for_each(|(out, &r)| quant::decode(kind, &data[r * row..(r + 1) * row], out)),
+            }
             emb
         })
     }

@@ -266,6 +266,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let s: Vec<u64> = crate::cache::SSD_NS.iter().map(|c| c.swap(0, Relaxed)).collect();
             eprintln!("  expert tiers per token: waiting for a stage half {:.0} us, parallel reads {:.0} us, queueing copies {:.0} us; {:.0} KB read from files, {:.0} KB copied from pinned RAM", s[0] as f64 / 1e3 / n, s[1] as f64 / 1e3 / n, s[2] as f64 / 1e3 / n, s[3] as f64 / 1e3 / n, s[4] as f64 / 1e3 / n);
         }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mb = crate::ple_io::READ_BYTES.swap(0, Relaxed) as f64 / 1e6;
+            eprintln!("  per-layer embeddings: {mb:.1} MB read directly ({:.1} KB per token)", mb * 1e3 / n);
+        }
         for (name, count, ms) in times.iter().take(30) {
             eprintln!("  {name:24} {:8.0} launches {:7.2} us per token", *count as f64, ms * 1e3 / n);
         }

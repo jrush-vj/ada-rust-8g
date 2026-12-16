@@ -999,7 +999,44 @@ impl Engine<'_> {
             self.mm(b, &m.eh_proj, at(&b.parts, r0 * 4096), 4096, at(&b.res, r0 * D), k)?;
         }
         self.mix_block(b, &m.attn_mixer, n, false)?;
-        self.sequence_block(b, &m.mix, LAYERS, pos, n)
+        // Only the draft layer's caches outlive a prompt block (its attention output is never read), so by default only
+        // what fills them runs: keys, values and the indexer's keys. ADA_MTP_FILL_FULL=1: the whole layer, as before.
+        if crate::flags::has("ADA_MTP_FILL_FULL") {
+            return self.sequence_block(b, &m.mix, LAYERS, pos, n);
+        }
+        self.attention_cache_block(b, &m.mix, pos, n)
+    }
+
+    /// An attention layer's cache writes for tokens `pos..pos + n` without its output: the keys and values (normed,
+    /// rotated, into the GPU ring and the host tier) and the QSA indexer's keys (its ring and pooled blocks). Matches
+    /// what `sequence_block` writes to the caches, op for op.
+    fn attention_cache_block(&self, b: &Batch, mix: &Mix, pos: usize, n: usize) -> Res<()> {
+        let Mix::Attention { k, v, k_norm, keys, values, host, qsa, .. } = mix else {
+            return Err("the draft layer is not an attention layer".into());
+        };
+        if pos + n > self.context {
+            return Err("the context is full".into());
+        }
+        let count = Arg::I32(n as i32);
+        self.mm_from(b, k, b.mixed.ptr, D, b.keys.ptr, n, true)?;
+        self.norm(b.keys.ptr, k_norm.ptr, b.sg.ptr, n * 512, 256, 256)?;
+        self.mm_from(b, v, b.mixed.ptr, D, b.su.ptr, n, true)?;
+        let pos3 = Arg::Ptr(self.mpos.ptr + (pos * 12) as u64);
+        self.each("rope_mb", n * 2 * 32, &[Arg::Ptr(b.sg.ptr), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), pos3, Arg::F32(ROPE_BASE)])?;
+        let end = pos + n;
+        let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
+        self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count])?;
+        if let Some(x) = qsa {
+            let qs = Qsa::new(b.cap, b.ctx);
+            let raw = b.qsa.ptr + qs.raw as u64;
+            self.mm_from(b, &x.k, b.mixed.ptr, D, raw, n, true)?;
+            let new_blocks = end / QSA_POOL - pos / QSA_POOL;
+            if new_blocks > 0 {
+                self.run("qsa_pool", new_blocks, 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32), Arg::Ptr(x.k_norm.ptr), Arg::Ptr(x.pooled.ptr), Arg::F32(EPS), Arg::F32(ROPE_BASE), Arg::Ptr(self.mpos.ptr)])?;
+            }
+            self.each("qsa_ring", QSA_POOL * 128, &[Arg::Ptr(raw), Arg::Ptr(x.ring.ptr), Arg::I32(pos as i32), Arg::I32(end as i32)])?;
+        }
+        Ok(())
     }
 
     fn run_block(&mut self, b: &Batch, tokens: &[u32], need_last: bool) -> Res<()> {
