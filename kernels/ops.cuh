@@ -482,12 +482,14 @@ extern "C" __global__ void combine_moe(float * __restrict__ res, const float * _
 // As combine_moe, with the routed experts as 8 rows of `parts` (one per router rank), added in rank order: the same
 // sum whichever experts were cached when they were computed.
 extern "C" __global__ void combine_moe_parts(float * __restrict__ res, const float * __restrict__ parts, const float * __restrict__ shared,
-                                             const float * __restrict__ pick, const float * __restrict__ inject, float * __restrict__ block) {
+                                             const float * __restrict__ pick, const float * __restrict__ inject, float * __restrict__ block,
+                                             unsigned present) {
     GRID_1D(8192) {
         const int j = i % 2048;
         float routed = 0.0f;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) routed += parts[e * 2048 + j];
+        for (int e = 0; e < 8; ++e)
+            if ((present >> e) & 1u) routed += parts[e * 2048 + j];   // (a rank left out by tail skip has no row)
         const float v = routed + shared[j] / (1.0f + expf(-pick[0]));
         res[i] += v * 2.0f / (1.0f + expf(-inject[i / 2048]));
         if (i < 2048) block[i] = v;

@@ -208,6 +208,15 @@ impl Engine<'_> {
                 self.s.logits.read(&mut logits)?;
                 crate::select::best(&logits[..words]) as u32
             };
+            // ADA_DRAFT_MIN_P=p (Strata's --spec-min-p): a draft after the first is kept only while the drafter gives its
+            // pick at least p; the window stops growing at the first unsure one.
+            if i > 0 {
+                if let Some(min_p) = draft_min_p() {
+                    if greedy && self.top_prob(self.s.logits.ptr, words)? < min_p {
+                        break;
+                    }
+                }
+            }
             drafts.push(best);
             if best == self.eos {
                 break;
@@ -372,4 +381,10 @@ fn draft_vocab(vocab: usize) -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = *N.get_or_init(|| crate::flags::var("ADA_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(131_072));
     if n == 0 { vocab } else { n.clamp(1, vocab) }
+}
+
+/// ADA_DRAFT_MIN_P: the least probability the drafter must give a draft after the first (off by default).
+fn draft_min_p() -> Option<f32> {
+    static P: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| crate::flags::var("ADA_DRAFT_MIN_P").and_then(|v| v.parse().ok()).filter(|p: &f32| *p > 0.0 && *p < 1.0))
 }

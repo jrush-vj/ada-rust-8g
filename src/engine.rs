@@ -359,6 +359,12 @@ fn expert_blocks() -> (u32, u32) {
     })
 }
 
+/// ADA_DECODE_TAIL_SKIP=R (1 to 7): missed experts at router rank R or lower are skipped in decoding (Strata's route tail skip).
+pub(crate) fn decode_tail_skip() -> Option<usize> {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| crate::flags::var("ADA_DECODE_TAIL_SKIP").and_then(|v| v.parse().ok()).filter(|r: &usize| (1..8).contains(r)))
+}
+
 /// Decoding's routed experts summed in router rank order whatever is cached (ADA_EXACT_SUM=0: the old cached-first sums).
 fn exact_sum() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -468,7 +474,7 @@ const STAGE_BYTES: usize = 4096 * 110;
 pub const CANDIDATES: usize = 4096;
 
 const KERNELS: &[&str] = &[
-    "select_tiles", "select_ids", "select_candidates",
+    "select_tiles", "select_ids", "select_candidates", "select_top_prob",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
@@ -1365,13 +1371,24 @@ impl<'g> Engine<'g> {
                 on_cpu = 1 << pick;
             }
         }
+        // ADA_DECODE_TAIL_SKIP=R (Strata's STRATA_ROUTE_TAIL_SKIP, changes the output): an expert at router rank R or lower
+        // (0 = the best) that is not in VRAM is neither copied nor computed; its weight is dropped, not given to the others.
+        let mut skipped = 0u8;
+        if let Some(from) = decode_tail_skip() {
+            for k in from..8 {
+                if on_cpu & (1 << k) == 0 && !self.cache.is_cached(il, ids[k]) {
+                    skipped |= 1 << k;
+                }
+            }
+            crate::prefill::TAIL_SKIPPED.fetch_add(u64::from(skipped.count_ones()), std::sync::atomic::Ordering::Relaxed);
+        }
         let (slots, missed) = if split_misses() {
-            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids, on_cpu)?
+            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids, on_cpu | skipped)?
         } else {
             (self.cache.get_layer(self.gpu, self.model, il, tensors, &ids)?, 0)
         };
         self.mark("expert fetch")?;
-        let hits = !missed & !on_cpu;
+        let hits = !missed & !on_cpu & !skipped;
         // One launch per group, the cached experts first; the uncached ones once their transfers have landed.
         // (at most two groups: a fixed array, no allocation on this per-layer path)
         let mut group_list = [(0u8, false); 2];
@@ -1497,7 +1514,7 @@ impl<'g> Engine<'g> {
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
         if parts {
             // the 8 rows added in rank order: the same sum whichever experts were cached
-            return self.each("combine_moe_parts", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.parts8.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr)]);
+            return self.each("combine_moe_parts", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.parts8.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::I32(i32::from(!skipped))]);
         }
         let second = if ngroups > 1 { s.a2.ptr } else { 0 };
         let third = if on_cpu != 0 { s.a3.ptr } else { 0 };
@@ -1748,6 +1765,16 @@ impl<'g> Engine<'g> {
         let mut id = [0u32];
         self.s.selected.read(&mut id)?;
         Ok(id[0])
+    }
+
+    /// The probability the softmax of the first `cols` logits gives its argmax (call right after `argmax_first`).
+    pub(crate) fn top_prob(&self, ptr: u64, cols: usize) -> Res<f32> {
+        // (the candidates buffer is free between samples: its third word holds the result)
+        let out = self.s.candidates.ptr + 8;
+        self.k["select_top_prob"].launch(1, 1024, &[Arg::Ptr(ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(cols.min(self.vocab) as i32), Arg::Ptr(out)])?;
+        let mut p = [0f32];
+        Mem::view(out, 4).read(&mut p)?;
+        Ok(p[0])
     }
 
     /// Queues the argmax of `n` rows of `cols` logits into `selected` (and resets the candidates' count).

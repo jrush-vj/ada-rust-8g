@@ -60,3 +60,21 @@ extern "C" __global__ void select_candidates(const float * __restrict__ logits, 
         }
     }
 }
+
+// The probability of the argmax (best[0]) among the first n logits: 1 / sum_j exp(l_j - l_best), into out[0]. One block
+// (a draft's confidence, read once per draft: small).
+extern "C" __global__ void select_top_prob(const float * __restrict__ logits, const unsigned * __restrict__ best, int n,
+                                           float * __restrict__ out) {
+    __shared__ float part[32];
+    const float top = logits[best[0]];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += __expf(logits[i] - top);
+    for (int o = 16; o; o >>= 1) s += __shfl_down_sync(0xffffffff, s, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (int) (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
+        for (int o = 16; o; o >>= 1) s += __shfl_down_sync(0xffffffff, s, o);
+        if (threadIdx.x == 0) out[0] = 1.0f / s;
+    }
+}
