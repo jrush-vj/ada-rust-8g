@@ -7,7 +7,8 @@
 //! per 130K prompt against 0.6 GiB at 15K). Here a row costs one aligned 4 KiB read (two when it crosses a block) and
 //! its bytes in a fixed-size cache; the page cache is not touched.
 //!
-//! ADA_PLE_IO=mmap: the old path. ADA_PLE_CACHE_MB: the row cache's size (default 256).
+//! ADA_PLE_IO=direct turns it on (off by default: no gain measured, see `open`). ADA_PLE_CACHE_MB: the row cache's
+//! size (default 256).
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -43,7 +44,9 @@ impl PleReader {
     /// A reader of the table at byte `base` of `path`, rows of `row` bytes, or None when the old path is asked for or
     /// direct I/O cannot be used on this file.
     pub fn open(path: &std::path::Path, base: usize, row: usize) -> Option<PleReader> {
-        if crate::flags::var("ADA_PLE_IO").is_some_and(|v| v == "mmap") || row == 0 || row > ALIGN {
+        // opt-in: measured on 2026-12-16 (120K IQ4_XS) it read as much from the SSD as the mapping did (36.9 against
+        // 35.8-37.6 GiB) and left the file-backed memory at ~4 GiB, so the PLE pages were not what crowded the experts out
+        if crate::flags::var("ADA_PLE_IO") != Some("direct") || row == 0 || row > ALIGN {
             return None;
         }
         let file = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?;
