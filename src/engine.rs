@@ -393,6 +393,29 @@ fn available_ram() -> usize {
         .map_or(0, |kb| kb * 1024)
 }
 
+/// RAM left unpinned when the experts are pinned by what is available (ADA_PIN_RESERVE_MB overrides it). The budget is
+/// measured after the host KV tier is page-locked (it is allocated with the layers, so it is already out of
+/// MemAvailable) and before anything else of size is allocated, so the reserve covers only what comes later:
+/// - 1 GiB for the OS, the services and the kernel's free-page watermarks;
+/// - a prompt block's host buffers (embeddings and per-layer embeddings: page-locked copies and the decoded rows,
+///   about 0.5 GiB at 8,192 tokens) and the SSD staging buffer (256 MiB);
+/// - the file-backed memory that remains: per-layer embedding rows read through the mapping (peaks of ~1.1 GiB of page
+///   cache during a 120K prompt, reclaimed as it goes), or the row cache of ADA_PLE_IO=direct.
+/// Experts are read from the file with direct I/O, so their page cache needs no room. Until 2026-12-17 this was a flat
+/// 5 GB, which left ~4.3 GiB unused during a 120K prompt and 1.7 GB of experts in the file (read again from the SSD by
+/// every prompt block: ~36 GiB per 120K prompt).
+fn pin_reserve() -> usize {
+    if let Some(mb) = crate::flags::var("ADA_PIN_RESERVE_MB").and_then(|v| v.parse::<usize>().ok()) {
+        return mb << 20;
+    }
+    let block = crate::prefill::block_size() * D * 4;
+    let prompt = 4 * block + (256 << 20) + (256 << 20);
+    let ple = if crate::flags::var("ADA_PLE_IO") == Some("direct") {
+        crate::flags::var("ADA_PLE_CACHE_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20
+    } else { 1 << 30 };
+    (1 << 30) + prompt + ple
+}
+
 /// ~/.cache/ada/<first model file>.experts
 fn profile_path(model: &Model) -> std::path::PathBuf {
     saved_path(model, "experts")
@@ -750,29 +773,40 @@ impl<'g> Engine<'g> {
         let free = gpu.free_memory()?;
         // ADA_VRAM_MARGIN_MIB: the VRAM left out of the cache for what is allocated after it (default 350)
         let margin = crate::flags::var("ADA_VRAM_MARGIN_MIB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(350) << 20;
-        let cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(margin) } else { expert_cache }, native.then_some(largest))?;
+        let mut cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(margin) } else { expert_cache }, native.then_some(largest))?;
         if !crate::flags::is("ADA_DIRECT_PIN", "1") {
             for l in &layers {
                 l.experts.iter().for_each(|t| model.prefetch(t));
             }
         }
         gpu.sync()?;
-        let mut engine_cache = cache;
         let profile = profile_path(model);
-        let started = std::time::Instant::now();
-        let warmed = engine_cache.warm(gpu, model, &profile, |il, m| &layers[il].experts[m])?;
-        if warmed > 0 {
-            eprintln!("expert cache warmed with {warmed} matrices from {} in {:.1} s", profile.display(), started.elapsed().as_secs_f64());
+        // The VRAM cache is warmed after the experts are pinned, so the warm copies come from page-locked RAM (or
+        // direct reads) instead of faulting ~3.6 GB of experts in through the mapping: those pages were the ~4 GiB of
+        // file-backed memory seen at the start of a long prompt. ADA_WARM_FIRST=1 restores the old order.
+        let warm_first = crate::flags::is("ADA_WARM_FIRST", "1");
+        let warm = |cache: &mut Cache| -> Res<()> {
+            let started = std::time::Instant::now();
+            let warmed = cache.warm(gpu, model, &profile, |il, m| &layers[il].experts[m])?;
+            if warmed > 0 {
+                eprintln!("expert cache warmed with {warmed} matrices from {} in {:.1} s", profile.display(), started.elapsed().as_secs_f64());
+            }
+            Ok(())
+        };
+        if warm_first {
+            warm(&mut cache)?;
         }
-        let mut cache = engine_cache;
         // Every expert in page-locked RAM (about 12 GB, locked), so misses are copied by the GPU without the CPU: done
         // when RAM allows it, unless ADA_PIN=0.
         let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
-        // The larger quantizations pin what free RAM allows (less 5 GB for the OS, the services, the n-gram rows, the
-        // host KV tier and the page cache of the experts left in the file); ADA_PIN_GB fixes it.
+        // The larger quantizations pin what free RAM allows, less `pin_reserve()`; ADA_PIN_GB fixes it.
         let budget = match crate::flags::var("ADA_PIN_GB").and_then(|v| v.parse::<usize>().ok()) {
             Some(gb) => gb << 30,
-            None if native => available_ram().saturating_sub(5 << 30),
+            None if native => {
+                let (avail, reserve) = (available_ram(), pin_reserve());
+                eprintln!("pinning budget: {:.2} GiB available less {:.2} GiB reserve", avail as f64 / (1u64 << 30) as f64, reserve as f64 / (1u64 << 30) as f64);
+                avail.saturating_sub(reserve)
+            }
             None => usize::MAX,
         };
         let pin = match std::env::var("ADA_PIN").as_deref() {
@@ -785,6 +819,19 @@ impl<'g> Engine<'g> {
             let started = std::time::Instant::now();
             let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m], budget, &profile)?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
+        }
+        if !warm_first {
+            warm(&mut cache)?;
+        }
+        // The dense weights now live in VRAM: unmap their pages (~0.8 GiB of file-backed memory that stayed mapped for
+        // the engine's life). Only the experts (pinned, or read with direct I/O), the per-layer embedding table and the
+        // token embedding are read from the mapping after this. Opt-in with ADA_RELEASE_DENSE=1: not yet GPU-checked.
+        if crate::flags::is("ADA_RELEASE_DENSE", "1") {
+            for t in model.tensors.values() {
+                if !t.name.contains("_exps.") && t.name != "per_layer_token_embd.weight" && t.name != "token_embd.weight" {
+                    model.release(t);
+                }
+            }
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
         Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })

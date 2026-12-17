@@ -1,10 +1,11 @@
 //! Per-layer embedding rows read with direct I/O into a bounded row cache (Strata's `--ple-io direct` with
 //! `--ple-row-cache`), instead of faulting them in through the file mapping.
 //!
-//! Each token reads a few dozen small rows scattered over a 20 GB table. Through the mapping every row costs a page of
-//! page cache that stays mapped into the engine: at 128K tokens that was 4.1-4.4 GiB of file-backed memory, which pushed
-//! the experts that are not pinned out of the page cache, so every prompt block read them from the SSD again (55-59 GiB
-//! per 130K prompt against 0.6 GiB at 15K). Here a row costs one aligned 4 KiB read (two when it crosses a block) and
+//! Each token reads a few dozen small rows scattered over an 11.5 GB table. Through the mapping every row costs a page of
+//! page cache mapped into the engine: up to ~1.3 GiB during a 120K prompt, reclaimed as it goes. (The ~4 GiB of
+//! file-backed memory once blamed on it was the expert cache being warmed through the mapping, plus the dense weights;
+//! the ~36 GiB of SSD reads per 120K prompt were the experts left unpinned, read again with direct I/O by every prompt
+//! block. See `pin_reserve` in engine.rs.) Here a row costs one aligned 4 KiB read (two when it crosses a block) and
 //! its bytes in a fixed-size cache; the page cache is not touched.
 //!
 //! ADA_PLE_IO=direct turns it on (off by default: no gain measured, see `open`). ADA_PLE_CACHE_MB: the row cache's

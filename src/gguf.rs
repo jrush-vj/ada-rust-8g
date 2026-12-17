@@ -217,6 +217,18 @@ impl Model {
         let _ = self.maps[t.file].advise_range(memmap2::Advice::WillNeed, t.offset, t.bytes);
     }
 
+    /// Unmaps a tensor's pages from this process, for weights that were copied to the GPU and are not read from the
+    /// file again. The pages stay in the page cache, unmapped and so cheap to reclaim; a later read faults them in again.
+    pub fn release(&self, t: &Tensor) {
+        // Only whole pages inside the tensor: neighbours that share a page keep it.
+        let (start, end) = (t.offset.next_multiple_of(4096), (t.offset + t.bytes) & !4095);
+        if end <= start {
+            return;
+        }
+        // SAFETY: a read-only file mapping; MADV_DONTNEED only drops its pages, which refault unchanged from the file.
+        let _ = unsafe { self.maps[t.file].unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start) };
+    }
+
     /// Read-ahead off for a tensor read in small random pieces (each page fault then reads one page, not 128 KiB).
     pub fn advise_random(&self, t: &Tensor) {
         let _ = self.maps[t.file].advise_range(memmap2::Advice::Random, t.offset, t.bytes);
