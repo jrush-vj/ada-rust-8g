@@ -17,6 +17,7 @@ mod ple_io;
 mod prefill;
 mod probe;
 mod profile;
+mod qsa_check;
 mod quant;
 mod run;
 mod select;

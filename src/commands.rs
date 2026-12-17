@@ -235,6 +235,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "load" => load(need()?),
         "tokenize" => tokenize(need()?),
         "probe" => probe::run(&Gpu::new()?, path),
+        "check-qsa" => crate::qsa_check::run(),
         "verify" | "verify-packed" => {
             let failed = expert::verify(&Gpu::new()?, &Model::open(need()?)?, 40, command.ends_with("packed"))?;
             if failed > 0 {

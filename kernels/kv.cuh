@@ -42,13 +42,24 @@ __device__ __forceinline__ void q8_get_row(const unsigned char * __restrict__ ro
 // set, into the host tier. One warp per (token, head, key or value).
 extern "C" __global__ void kv_put(const float * __restrict__ k, const float * __restrict__ v, __half * __restrict__ ring_k,
                                   __half * __restrict__ ring_v, int window, unsigned char * __restrict__ host_k,
-                                  unsigned char * __restrict__ host_v, int pos, int n) {
+                                  unsigned char * __restrict__ host_v, int pos, int n, int round8) {
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < n * 4; w += stride) {
         const int t = w / 4, head = (w / 2) % 2, isv = w % 2, cell = pos + t;
         const float * src = (isv ? v : k) + ((size_t) t * 2 + head) * 256;
         __half * dst = (isv ? ring_v : ring_k) + ((size_t) (cell % window) * 2 + head) * 256;
-        const float4 a = ((const float4 *) src)[2 * lane], b = ((const float4 *) src)[2 * lane + 1];
+        float4 a = ((const float4 *) src)[2 * lane], b = ((const float4 *) src)[2 * lane + 1];
+        if (round8) {
+            // ADA_KV_ROUND8=1 (diagnosis): the ring holds what the host tier would give back, q8 rounding included
+            float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                            fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            const float d = __half2float(__float2half(m / 127.0f)), inv = d > 0.0f ? 1.0f / d : 0.0f;
+            auto r = [&](float x) { return (float) __float2int_rn(fminf(fmaxf(x * inv, -127.0f), 127.0f)) * d; };
+            a = make_float4(r(a.x), r(a.y), r(a.z), r(a.w));
+            b = make_float4(r(b.x), r(b.y), r(b.z), r(b.w));
+        }
         uint4 o;
         o.x = pack_half2(a.x, a.y); o.y = pack_half2(a.z, a.w); o.z = pack_half2(b.x, b.y); o.w = pack_half2(b.z, b.w);
         ((uint4 *) dst)[lane] = o;

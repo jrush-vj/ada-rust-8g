@@ -60,9 +60,16 @@ fn host_tier(window: usize, context: usize) -> Res<Option<HostKv>> {
     }))
 }
 
-/// Old blocks per layer that decoding keeps on the GPU: ADA_FAR (default 2048, 16 MB per layer).
+/// Old blocks per layer that decoding keeps on the GPU: ADA_FAR (default 2048, 16 MB per layer; 0: none, every old
+/// block is read from the host tier).
 fn far_slots() -> usize {
-    crate::flags::var("ADA_FAR").and_then(|v| v.parse().ok()).unwrap_or(2048usize).max(1)
+    crate::flags::var("ADA_FAR").and_then(|v| v.parse().ok()).unwrap_or(2048usize)
+}
+
+/// ADA_KV_ROUND8=1 (diagnosis): the GPU ring holds keys and values rounded as the q8 host tier stores them.
+pub(crate) fn kv_round8() -> i32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    i32::from(*ON.get_or_init(|| crate::flags::has("ADA_KV_ROUND8")))
 }
 
 /// Bytes per (position, key head) in the host tier: 256 int8 and 8 FP16 scales.
@@ -1247,7 +1254,7 @@ impl<'g> Engine<'g> {
                 self.each("rope", 2 * 32, &[Arg::Ptr(s.b.ptr), Arg::I32(2), Arg::I32(256), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
                 // this token's key and value into the cache: the GPU ring and the host tier
                 let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
-                self.run("kv_put", 1, 128, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), Arg::I32(1)])?;
+                self.run("kv_put", 1, 128, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), Arg::I32(1), Arg::I32(kv_round8())])?;
                 let (list, n) = match qsa {
                     Some(x) => self.qsa_step(x, pos, il)?,
                     None => (0, pos + 1),
@@ -1258,8 +1265,10 @@ impl<'g> Engine<'g> {
                     (0, _) => (keys.ptr, values.ptr, 0),
                     (_, Some(h)) => {
                         let (gk, gv) = self.gathered();
-                        let plan = self.far_plan_at();
-                        self.run("far_plan", 1, QSA_TOP as u32, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(self.window as i32), Arg::I32(h.slots as i32), Arg::Ptr(h.tags.ptr), Arg::Ptr(h.claim.ptr), Arg::Ptr(plan)])?;
+                        let plan = if h.slots == 0 { 0 } else { self.far_plan_at() };
+                        if plan != 0 {
+                            self.run("far_plan", 1, QSA_TOP as u32, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(self.window as i32), Arg::I32(h.slots as i32), Arg::Ptr(h.tags.ptr), Arg::Ptr(h.claim.ptr), Arg::Ptr(plan)])?;
+                        }
                         self.run("kv_gather", n.div_ceil(2), 256, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(n as i32), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::Ptr(gk), Arg::Ptr(gv), Arg::Ptr(plan), Arg::Ptr(h.far.ptr)])?;
                         (gk, gv, 0)
                     }
