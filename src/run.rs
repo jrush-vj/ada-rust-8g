@@ -316,7 +316,10 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         // one (see engine/mtp.rs). The text is what plain decoding gives.
         // ADA_MTP_DRAFTS fixes how many; by default it follows how often drafts have been kept lately (1 to 3)
         let fixed: Option<usize> = crate::flags::var("ADA_MTP_DRAFTS").and_then(|v| v.parse().ok()).map(|v: usize| v.clamp(1, 3));
-        let spec = std::env::var("ADA_SPEC").unwrap_or_default();
+        // ADA_SPEC: how many drafts to make. Default "cost" (learns which draft count pays, measured best on
+        // 2026-12-16: 43.9/38.4/42.5 tok/s against 39.7/33.3/36.4 for "rate"); "rate" follows the recent keep rate;
+        // "lookup" and "hybrid" add copies from the prompt.
+        let spec = std::env::var("ADA_SPEC").unwrap_or_else(|_| "cost".into());
         let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();

@@ -383,8 +383,13 @@ fn draft_vocab(vocab: usize) -> usize {
     if n == 0 { vocab } else { n.clamp(1, vocab) }
 }
 
-/// ADA_DRAFT_MIN_P: the least probability the drafter must give a draft after the first (off by default).
+/// ADA_DRAFT_MIN_P: the least probability the drafter must give a draft after the first. Default 0.5, Strata's
+/// --spec-min-p (with ADA_SPEC=cost it measured 44.3/38.4/43.7 tok/s against 43.9/38.4/42.5 without, 2026-12-16);
+/// 0 turns it off.
 fn draft_min_p() -> Option<f32> {
     static P: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *P.get_or_init(|| crate::flags::var("ADA_DRAFT_MIN_P").and_then(|v| v.parse().ok()).filter(|p: &f32| *p > 0.0 && *p < 1.0))
+    *P.get_or_init(|| {
+        let p = match crate::flags::var("ADA_DRAFT_MIN_P") { Some(v) => v.parse().ok(), None => Some(0.5) };
+        p.filter(|p: &f32| *p > 0.0 && *p < 1.0)
+    })
 }
