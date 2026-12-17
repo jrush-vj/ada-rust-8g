@@ -10,6 +10,7 @@ use crate::weights::Matrix;
 use std::collections::HashMap;
 
 pub(crate) mod mtp;
+pub(crate) mod kv_pages;
 
 pub(crate) const D: usize = 2048;
 pub(crate) const HC: usize = 4;
@@ -48,15 +49,20 @@ pub(crate) struct HostKv {
     pub tags: Mem,
     pub claim: Mem,
     pub slots: usize,
+    /// ADA_KV_PAGES=1: the page table that replaces `far` (engine/kv_pages.rs); tags and claim are its pages'.
+    pub pages: Option<kv_pages::Pages>,
 }
 
 fn host_tier(window: usize, context: usize) -> Res<Option<HostKv>> {
+    host_tier_with(window, context, far_slots(), None)
+}
+
+pub(crate) fn host_tier_with(window: usize, context: usize, slots: usize, pages: Option<kv_pages::Pages>) -> Res<Option<HostKv>> {
     if window >= context { return Ok(None); }
     let (keys, values) = (Pinned::new(context * 2 * KV_ROW)?, Pinned::new(context * 2 * KV_ROW)?);
-    let slots = far_slots();
     Ok(Some(HostKv {
         k: keys.device_ptr()?, v: values.device_ptr()?, _keys: keys, _values: values,
-        far: Mem::new(slots * 8192)?, tags: zeroed(slots)?, claim: zeroed(slots)?, slots,
+        far: Mem::new(if pages.is_some() { 4 } else { slots * 8192 })?, tags: zeroed(slots)?, claim: zeroed(slots)?, slots, pages,
     }))
 }
 
@@ -478,7 +484,7 @@ pub const CANDIDATES: usize = 4096;
 const KERNELS: &[&str] = &[
     "select_tiles", "select_ids", "select_candidates", "select_top_prob",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "kvp_plan", "kvp_fill", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -517,6 +523,7 @@ impl<'g> Engine<'g> {
         for il in 0..LAYERS {
             let n = |m: &str| format!("blk.{il}.{m}");
             let mix = if il % 4 == 3 {
+                let (keys, values, host) = kv_pages::kv_buffers(window, context, window * 2 * 256 / 2)?;
                 Mix::Attention {
                     q: matrix(&n("attn_q.weight"))?,
                     k: matrix(&n("attn_k.weight"))?,
@@ -525,9 +532,7 @@ impl<'g> Engine<'g> {
                     k_norm: vector(model, &n("attn_k_norm.weight"))?,
                     out: matrix(&n("attn_output.weight"))?,
                     // FP16: half the floats' room
-                    keys: zeroed(window * 2 * 256 / 2)?,
-                    values: zeroed(window * 2 * 256 / 2)?,
-                    host: host_tier(window, context)?,
+                    keys, values, host,
                     qsa: if model.tensors.contains_key(&n("indexer.q_proj.weight")) {
                         Some(Qsa {
                             q: matrix(&n("indexer.q_proj.weight"))?,
@@ -1256,6 +1261,10 @@ impl<'g> Engine<'g> {
                 // when the host holds some, else listed.
                 let (keys, values, cells) = match (list, host) {
                     (0, _) => (keys.ptr, values.ptr, 0),
+                    (_, Some(h)) if h.pages.is_some() => {
+                        let p = h.pages.as_ref().expect("matched");
+                        (keys.ptr, values.ptr, self.pages_step(h, p, list, pos, n, keys.ptr, values.ptr)?)
+                    }
                     (_, Some(h)) => {
                         let (gk, gv) = self.gathered();
                         let plan = self.far_plan_at();

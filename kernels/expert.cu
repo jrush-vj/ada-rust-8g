@@ -106,6 +106,7 @@ extern "C" __global__ void silu_mul(const float * g, const float * u, float * h,
 #include "qsa.cuh"
 #include "qsa_attn.cuh"
 #include "kv.cuh"
+#include "kv_pages.cuh"
 #include "vision.cuh"
 
 // ------------------------------------------------------------------------------------------------ hardware probes
