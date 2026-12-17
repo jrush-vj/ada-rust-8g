@@ -417,10 +417,9 @@ static __device__ __forceinline__ void packed_row4(const uint32_t * __restrict__
     for (int t = 0; t < FEW; ++t) out[t] = 0.0f;
     #pragma unroll 2
     for (int sb = 0; sb < superblocks; ++sb) {
-        const uint32_t w = words[32 * sb + lane];
+        // packed: this lane's word and the super-block's scale; native GGUF blocks: decoded and scaled (sc = 1)
         float v[8];
-        Dec::decode(w, grid, v);
-        const float sc = scales[sb];
+        const float sc = ExpertRead<Dec>::load(words, scales, sb, lane, grid, v);
         #pragma unroll
         for (int t = 0; t < FEW; ++t) {
             if (t < nt) {
@@ -446,8 +445,8 @@ static __device__ __forceinline__ void packed_gateup4(const uint64_t * gw, const
     for (int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; row < n * 512; row += stride) {
         const int e = order ? (int)order[row / 512] : row / 512, r = row % 512;
         float g[FEW], u[FEW];
-        packed_row4<Dec>((const uint32_t *) gw[e] + (size_t) r * 8 * 32, (const float *) gs[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, g);
-        packed_row4<Dec>((const uint32_t *) uw[e] + (size_t) r * 8 * 32, (const float *) us[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, u);
+        packed_row4<Dec>((const uint32_t *) gw[e] + expert_offset<Dec>(r, 8), (const float *) gs[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, g);
+        packed_row4<Dec>((const uint32_t *) uw[e] + expert_offset<Dec>(r, 8), (const float *) us[e] + (size_t) r * 8, xs, 2048, nt, grid, 8, lane, u);
         #pragma unroll
         for (int t = 0; t < FEW; ++t) {
             if (t < nt) {
@@ -470,7 +469,7 @@ static __device__ __forceinline__ void packed_down4(const uint64_t * words, cons
         float acc[FEW] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int e = 0; e < n; ++e) {
             float d[FEW];
-            packed_row4<Dec>((const uint32_t *) words[e] + (size_t) r * 2 * 32, (const float *) scales[e] + (size_t) r * 2,
+            packed_row4<Dec>((const uint32_t *) words[e] + expert_offset<Dec>(r, 2), (const float *) scales[e] + (size_t) r * 2,
                              h + (size_t) (e * FEW) * 512, 512, nt, grid, 2, lane, d);
             #pragma unroll
             for (int t = 0; t < FEW; ++t) acc[t] += wt[e * FEW + t] * d[t];
@@ -518,9 +517,22 @@ FEW_KERNELS(ada_iq2_xs, Iq2<1>)
 FEW_KERNELS(ada_iq2_s, Iq2<2>)
 FEW_KERNELS(ada_iq1_m, Iq1m)
 
+// MTP checks on native GGUF blocks: the union of up to 4 tokens' experts, each read once.
+#define NATIVE_FEW(name, Dec)                                                                                     \
+    extern "C" __global__ void gu4_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
+                                          const uint64_t * us, const float * x, float * h, int n, int nt,        \
+                                          const uint64_t *order) {                                               \
+        packed_gateup4<Dec>(gw, gs, uw, us, x, h, n, nt, order);                                                 \
+    }                                                                                                             \
+    extern "C" __global__ void down4_##name(const uint64_t * w, const uint64_t * sc, const float * h,            \
+                                            const float * wt, float * out, int n, int nt) {                       \
+        packed_down4<Dec>(w, sc, h, wt, out, n, nt);                                                              \
+    }
+
 #define NATIVE_KERNELS(name, F) \
     PACKED_KERNELS(ada_##name, NativeExpert<F>) \
-    GROUPED(name, NativeExpert<F>)
+    GROUPED(name, NativeExpert<F>) \
+    NATIVE_FEW(ada_##name, NativeExpert<F>)
 NATIVE_KERNELS(iq4_xs, 23)
 NATIVE_KERNELS(q4_k, 12)
 NATIVE_KERNELS(q5_k, 13)

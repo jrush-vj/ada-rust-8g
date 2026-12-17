@@ -615,6 +615,32 @@ impl Cache {
         Ok(out)
     }
 
+    /// As `get_union_split` in two halves, so the caller can launch the cached experts' work before the CPU spends
+    /// time queueing copies: the lookups (misses remembered, their slots in `pending`), then `send_deferred`, which
+    /// must follow before the next lookup of any kind.
+    pub fn get_union_deferred(&mut self, model: &Model, layer: usize, tensors: [&Tensor; 3],
+                              routes: &[[usize; 8]], pending: &mut Vec<u64>) -> Res<Vec<[[u64; 8]; 3]>> {
+        let mut misses = std::mem::take(&mut self.miss_buf);
+        misses.clear();
+        let out = routes.iter().map(|ids| self.lookup(model, layer, tensors, ids, &mut misses)).collect::<Res<Vec<_>>>();
+        pending.extend(misses.iter().map(|m| m.3));
+        self.miss_buf = misses;
+        out
+    }
+
+    /// The copies `get_union_deferred` left, on the miss lane (join with `wait_misses`).
+    pub fn send_deferred(&mut self, gpu: &Gpu) -> Res<()> {
+        let mut misses = std::mem::take(&mut self.miss_buf);
+        let r = if misses.is_empty() { Ok(()) } else {
+            self.ahead_done.wait_in(&self.miss.stream)
+                .and_then(|()| self.transfer(gpu, MISS, &mut misses))
+                .and_then(|()| self.miss_done.record(&self.miss.stream))
+        };
+        misses.clear();
+        self.miss_buf = misses;
+        r
+    }
+
     /// Slots of all 256 experts of a layer's three tensors, for prompt blocks large enough to use nearly all of them,
     /// loading what is missing; popularity is left alone. Per expert: gate, up and down.
     pub fn get_all(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3]) -> Res<Vec<[u64; 3]>> {
@@ -927,6 +953,12 @@ impl Cache {
         self.prefetched += misses.len() as u64;
         self.transfer(gpu, AHEAD, &mut misses)?;
         self.ahead_done.record(&self.ahead.stream)
+    }
+
+    /// As `prefetch`, queued behind the last `get_union_split` / `get_layer_split` misses, so those keep the link first.
+    pub fn prefetch_after_misses(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize]) -> Res<()> {
+        self.miss_done.wait_in(&self.ahead.stream)?;
+        self.prefetch(gpu, model, layer, tensors, guess)
     }
 
     /// Finds or assigns slots; a newly assigned slot is added to `misses` as (matrix, data in the file, slot address).

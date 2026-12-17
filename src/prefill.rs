@@ -208,6 +208,17 @@ fn tail_skip() -> Option<usize> {
 }
 pub static SMALL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// ADA_CHECK_AHEAD=M: experts of the next layer fetched ahead per layer of an MTP check (0 = off, the default).
+fn check_ahead() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| crate::flags::var("ADA_CHECK_AHEAD").and_then(|v| v.parse().ok()).unwrap_or(0).min(32))
+}
+
+thread_local! {
+    /// Page-locked room for an MTP check's next-layer router guesses (4 tokens x 256).
+    static GUESS: std::cell::RefCell<Option<crate::cuda::Pinned>> = const { std::cell::RefCell::new(None) };
+}
+
 /// CPU time in the expert hand-off of prompt blocks (ns): router wait, routing, cache lookups, prefetch, tables.
 pub static CPU_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -734,9 +745,22 @@ impl Engine<'_> {
     /// shared expert computes; then each token's 8 experts on decoding's kernels, summed straight into b.moe.
     fn expert_block_small(&mut self, b: &Batch, il: usize, n: usize) -> Res<usize> {
         let main = Stream::main();
+        // ADA_CHECK_AHEAD=M: in an MTP check, the next layer's router on this layer's input guesses its experts; up to M
+        // uncached ones are fetched behind this layer's misses, while the link would otherwise idle (b.keys is free here).
+        let ahead = if self.mtp_check && il + 1 < LAYERS { check_ahead() } else { 0 };
+        if ahead > 0 {
+            self.mm(b, &self.layers[il + 1].router, b.mixed.ptr, D, b.keys.ptr, n)?;
+        }
         self.routed.record(&main)?;
         self.routed.wait_in(&self.copier)?;
         b.logits.read_async(&mut self.pinned, n * 256 * 4, &self.copier)?;
+        if ahead > 0 {
+            GUESS.with(|g| -> Res<()> {
+                let mut g = g.borrow_mut();
+                if g.is_none() { *g = Some(crate::cuda::Pinned::new(4 * 256 * 4)?); }
+                b.keys.read_async(g.as_mut().expect("just made"), n * 256 * 4, &self.copier)
+            })?;
+        }
         self.landed.record(&self.copier)?;
         let l = &self.layers[il];
         if !l.shared_gate.integer_pair(&l.shared_up, b.mixed.ptr, b.sg.ptr, b.su.ptr, n)? {
@@ -809,7 +833,12 @@ impl Engine<'_> {
         let few = l.expert_two.is_some() && (2..=4).contains(&n) && !crate::flags::has("ADA_TWO_OFF");
         let mut pending = Vec::new();
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
-        let slots = if few && self.mtp_check && !crate::flags::is("ADA_UNION_SPLIT", "0") {
+        // ADA_CHECK_DEFER=1 (opt-in, not yet GPU-checked): the misses' copies are queued after the cached experts' first
+        // kernel instead of before it, so the GPU starts on them while the CPU queues copies
+        let defer = few && self.mtp_check && !crate::flags::is("ADA_UNION_SPLIT", "0") && crate::flags::is("ADA_CHECK_DEFER", "1");
+        let slots = if defer {
+            self.cache.get_union_deferred(self.model, il, tensors, &routes, &mut pending)?
+        } else if few && self.mtp_check && !crate::flags::is("ADA_UNION_SPLIT", "0") {
             self.cache.get_union_split(self.gpu, self.model, il, tensors, &routes, &mut pending)?
         } else {
             self.cache.get_block(self.gpu, self.model, il, tensors, &routes)?
@@ -879,6 +908,9 @@ impl Engine<'_> {
             } else {
                 let order = tab + 6*32*8;
                 gate(ready, order)?;
+                if defer {
+                    self.cache.send_deferred(self.gpu)?;
+                }
                 self.cache.wait_misses()?;
                 gate(e-ready, order + (ready*8) as u64)?;
             }
@@ -890,6 +922,25 @@ impl Engine<'_> {
         }
         lap(3, &mut clock);
         self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])?;
+        if ahead > 0 {
+            // the guesses in rank order across the tokens (best ranks first), uncached ones only
+            let guess = GUESS.with(|g| g.borrow().as_ref().map(|p| p.floats(n * 256).to_vec())).unwrap_or_default();
+            let tops: Vec<[usize; 8]> = guess.chunks_exact(256).map(|row| crate::moe::route(row).0).collect();
+            let mut want: Vec<usize> = Vec::with_capacity(ahead);
+            'rank: for k in 0..8 {
+                for top in &tops {
+                    let e = top[k];
+                    if !want.contains(&e) && !self.cache.is_cached(il + 1, e) {
+                        want.push(e);
+                        if want.len() >= ahead { break 'rank; }
+                    }
+                }
+            }
+            if !want.is_empty() {
+                let next = &self.layers[il + 1];
+                self.cache.prefetch_after_misses(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &want)?;
+            }
+        }
         Ok(n)
     }
 
