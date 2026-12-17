@@ -78,6 +78,7 @@ impl Mtp {
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
             Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: matrix(&format!("{prefix}_{down}.weight"))?, up: matrix(&format!("{prefix}_up.weight"))? })
         };
+        let (keys, values, host) = kv_pages::kv_buffers(window, context, window * 256)?;
         let mix = Mix::Attention {
             q: matrix(&n("attn_q.weight"))?,
             k: matrix(&n("attn_k.weight"))?,
@@ -85,9 +86,7 @@ impl Mtp {
             q_norm: vector(model, &n("attn_q_norm.weight"))?,
             k_norm: vector(model, &n("attn_k_norm.weight"))?,
             out: matrix(&n("attn_output.weight"))?,
-            keys: zeroed(window * 256)?,
-            values: zeroed(window * 256)?,
-            host: host_tier(window, context)?,
+            keys, values, host,
             qsa: Some(Qsa {
                 q: matrix(&n("indexer.q_proj.weight"))?,
                 k: matrix(&n("indexer.k_proj.weight"))?,
