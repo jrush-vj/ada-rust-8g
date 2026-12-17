@@ -460,7 +460,7 @@ impl Engine<'_> {
                 // the block's keys and values into the cache: the GPU ring (FP16) and the host tier (8 bits)
                 let end = pos + n;
                 let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
-                self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count])?;
+                self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count, Arg::I32(crate::engine::kv_round8())])?;
                 // QSA: blocks completed in this block of tokens get their indexer keys; queries that see more than
                 // QSA_TOP blocks list the ones they keep.
                 let nb = end / QSA_POOL;
@@ -1025,7 +1025,7 @@ impl Engine<'_> {
         self.each("rope_mb", n * 2 * 32, &[Arg::Ptr(b.sg.ptr), Arg::I32(2 * n as i32), Arg::I32(256), Arg::I32(2), pos3, Arg::F32(ROPE_BASE)])?;
         let end = pos + n;
         let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
-        self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count])?;
+        self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count, Arg::I32(crate::engine::kv_round8())])?;
         if let Some(x) = qsa {
             let qs = Qsa::new(b.cap, b.ctx);
             let raw = b.qsa.ptr + qs.raw as u64;
