@@ -1,15 +1,16 @@
 <div align="center">
 
-# ada-rust-8g
-
-**A 35B mixture-of-experts LLM at 60+ tok/s on an 8 GB laptop GPU.**
-<br>Written from scratch in Rust + CUDA. No llama.cpp fork, no lower quality. One command to install.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.svg">
+  <img alt="ada-rust-8g: a 35B mixture-of-experts LLM on an 8 GB laptop GPU" src="docs/img/banner-light.svg" width="100%">
+</picture>
 
 ![Rust](https://img.shields.io/badge/Rust-engine-b7410e?logo=rust&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-kernels-76b900?logo=nvidia&logoColor=white)
 ![VRAM](https://img.shields.io/badge/VRAM-8%20GB-257de0)
 ![Model](https://img.shields.io/badge/Qwen4--35B--A3B-GGUF-f47230)
 ![Context](https://img.shields.io/badge/context-256K-00b894)
+![License](https://img.shields.io/badge/license-MIT-6a4ce2)
 
 </div>
 
@@ -30,32 +31,34 @@
 - **Native quant kernels.** IQ4_XS, Q4_K/Q5_K/Q6_K, IQ2/IQ3 and Q4_0 are read in the file's own block format, with no conversion step and tensor-core prefill.
 - **The engine is its own.** It has its own GGUF reader, tokenizer, DeltaNet/attention kernels, MTP drafter and OpenAI-compatible server.
 
-## ada-rust-8g vs Vibed Strata
+## ada-rust-8g vs Vibed Strata vs llama.cpp
 
-Same laptop, same prompts, same day, 55 W GPU cap, MTP speculative decoding on both engines.
+Same laptop, same prompts, 55 W GPU cap. Each engine runs its own MTP speculative decoding. llama.cpp uses a tuned `llama-server` setup: experts on the CPU (`--n-cpu-moe 40`), flash attention, q8 KV cache.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-dark.svg">
-  <img alt="Decode tok/s: ada-rust-8g vs Vibed Strata on Q4_K_XL and Unbound IQ4_XS" src="docs/img/decode-light.svg">
+  <img alt="Decode tok/s: ada-rust-8g vs Vibed Strata vs llama.cpp on three Qwen4 models" src="docs/img/decode-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-dark.svg">
-  <img alt="Prefill tok/s: ada-rust-8g vs Vibed Strata at 15K, 64K and 128K" src="docs/img/prefill-light.svg">
+  <img alt="Prefill tok/s: ada-rust-8g vs Vibed Strata vs llama.cpp" src="docs/img/prefill-light.svg">
 </picture>
 
-| Stage | Model | ada-rust-8g | Vibed Strata | |
-|---|---|---:|---:|---|
-| Decode, 3 prompts | Q4_K_XL | **48.4 / 55.1 / 57.6** | 43.0 / 48.2 / 53.0 | +12% |
-| Decode, 3 prompts | Unbound IQ4_XS | **56.6 / 69.5 / 64.7** | 49.1 / 61.1 / 61.4 | +11% |
-| Prefill, 15K | Q4_K_XL | **1,379** | 563 | 2.4× |
-| Prefill, 64K | Q4_K_XL | **1,369** | 188 | 7.3× |
-| Prefill, 128K | Q4_K_XL | **1,349** | 163 | 8.3× |
-| Prefill, 15K | Unbound IQ4_XS | **1,573** | 1,209 | 1.3× |
-| 5 needles at 64K / 128K | Q4_K_XL | 5/5 · 5/5 | 5/5 · 5/5 | tie |
-| SSD read for 128K | Q4_K_XL | **108 GiB** | 152 GiB | −29% |
+| Stage | Model | ada-rust-8g | Vibed Strata | llama.cpp |
+|---|---|---:|---:|---:|
+| Decode, 3 prompts | UD-IQ4_XS | **59.7 / 67.5 / 68.6** | – | 25.0 / 32.4 / 36.1 |
+| Decode, 3 prompts | UD-Q4_K_XL | **48.4 / 55.1 / 57.6** | 43.0 / 48.2 / 53.0 | 24.1 / 29.2 / 36.2 |
+| Decode, 3 prompts | Unbound IQ4_XS | **56.6 / 69.5 / 64.7** | 49.1 / 61.1 / 61.4 | 25.1 / 25.9 / 28.8 |
+| Prefill, 15K | UD-IQ4_XS | **1,607** | – | 361 |
+| Prefill, 15K | UD-Q4_K_XL | **1,379** | 563 | 303 |
+| Prefill, 15K | Unbound IQ4_XS | **1,573** | 1,209 | 391 |
+| Prefill, 64K | UD-Q4_K_XL | **1,369** | 188 | – |
+| Prefill, 128K | UD-Q4_K_XL | **1,349** | 163 | – |
+| 5 needles at 64K / 128K | UD-Q4_K_XL | 5/5 · 5/5 | 5/5 · 5/5 | – |
+| SSD read for 128K | UD-Q4_K_XL | **108 GiB** | 152 GiB | – |
 
-A 128K-token prompt on Q4_K_XL takes ada **~1.5 minutes**; Vibed takes **~13 minutes**.
+– = not measured. A 128K-token prompt on Q4_K_XL takes ada **~1.5 minutes** and Vibed **~13 minutes**.
 
 ## Long context (UD-IQ4_XS)
 
