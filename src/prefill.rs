@@ -1103,11 +1103,23 @@ impl Engine<'_> {
         // MTP: a check keeps both tokens' hidden states; a prompt block fills the draft layer's cache
         let done = done.and_then(|()| match &self.verifier {
             Some(m) if self.mtp_check => self.each("copy_f32", self.check_rows * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.hk.ptr), Arg::I32((self.check_rows * WIDE) as i32)]),
-            _ if self.mtp.is_some() => self.mtp_fill_block(&b, pos, n),
+            _ if self.mtp.is_some() && self.mtp_fill_needed(pos, n) => self.mtp_fill_block(&b, pos, n),
             _ => Ok(()),
         });
         self.batch = Some(b);
         done
+    }
+
+    /// Whether a prompt block at `pos..pos + n` fills the draft layer's cache. Above the FP16 window (tiered MTP) only
+    /// the blocks within a window (and one block) of the prompt's end do: the draft layer then attends to the recent
+    /// text and zeros (its host tier starts zeroed) for the rest. Drafts are only proposals that the main model checks,
+    /// so the reply is the same; this saves the draft layer and the last layer's experts on the older blocks.
+    /// ADA_MTP_FILL_ALL=1: every block, as before.
+    pub(crate) fn mtp_fill_needed(&self, pos: usize, n: usize) -> bool {
+        if self.window >= self.context || self.feeding.is_empty() || crate::flags::is("ADA_MTP_FILL_ALL", "1") {
+            return true;
+        }
+        pos + n + self.window + self.feed_block > self.feeding.len()
     }
 
     /// The draft layer over a prompt block: its input for position q is the main model's hidden state at q - 1 (the
@@ -1217,7 +1229,7 @@ impl Engine<'_> {
             self.cache.prefetch(self.gpu, self.model, 0, [&first.experts[0], &first.experts[1], &first.experts[2]], &all)?;
         }
         // An intermediate block skips the last layer's experts: its prefetch must not fetch them either.
-        self.last_experts = need_last || self.mtp_check || self.mtp.is_some();
+        self.last_experts = need_last || self.mtp_check || (self.mtp.is_some() && self.mtp_fill_needed(pos, n));
         let mut n = n;
         let fuse = n > 8 && half_dense() && !crate::flags::has("ADA_MIX_OLD")
             && crate::flags::is("ADA_COMBINE_RMS", "1");

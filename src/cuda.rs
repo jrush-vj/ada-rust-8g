@@ -374,6 +374,12 @@ impl Pinned {
         self.len
     }
 
+    /// Sets every byte to zero.
+    pub fn zero(&self) {
+        // SAFETY: len bytes from cuMemAllocHost, owned by self.
+        unsafe { std::ptr::write_bytes(self.ptr.cast::<u8>(), 0, self.len) }
+    }
+
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.cast()
     }

@@ -79,6 +79,8 @@ impl Mtp {
             Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: matrix(&format!("{prefix}_{down}.weight"))?, up: matrix(&format!("{prefix}_up.weight"))? })
         };
         let (keys, values, host) = kv_pages::kv_buffers(window, context, window * 256)?;
+        // prompt blocks far from the end may skip filling it (Engine::mtp_fill_needed)
+        if let Some(h) = &host { h.zero(); }
         let mix = Mix::Attention {
             q: matrix(&n("attn_q.weight"))?,
             k: matrix(&n("attn_k.weight"))?,
@@ -201,21 +203,23 @@ impl Engine<'_> {
             // common ones come first); a fraction of the output matrix to read per draft. The check still scores all.
             let words = draft_vocab(self.vocab);
             self.output.mul_first(self.s.mixed.ptr, self.s.logits.ptr, words)?;
+            // ADA_DRAFT_MIN_P=p (Strata's --spec-min-p): a draft after the first is kept only while the drafter gives its
+            // pick at least p; the window stops growing at the first unsure one. Greedy: the pick and its probability
+            // are queued together and read after one wait.
+            let min_p = if i > 0 && greedy { draft_min_p() } else { None };
             let best = if greedy {
-                self.argmax_first(self.s.logits.ptr, words)?
+                match min_p {
+                    Some(min_p) => {
+                        let (best, prob) = self.argmax_prob_first(self.s.logits.ptr, words)?;
+                        if prob < min_p { break; }
+                        best
+                    }
+                    None => self.argmax_first(self.s.logits.ptr, words)?,
+                }
             } else {
                 self.s.logits.read(&mut logits)?;
                 crate::select::best(&logits[..words]) as u32
             };
-            // ADA_DRAFT_MIN_P=p (Strata's --spec-min-p): a draft after the first is kept only while the drafter gives its
-            // pick at least p; the window stops growing at the first unsure one.
-            if i > 0 {
-                if let Some(min_p) = draft_min_p() {
-                    if greedy && self.top_prob(self.s.logits.ptr, words)? < min_p {
-                        break;
-                    }
-                }
-            }
             drafts.push(best);
             if best == self.eos {
                 break;

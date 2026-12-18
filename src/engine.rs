@@ -54,6 +54,14 @@ pub(crate) struct HostKv {
     pub pages: Option<kv_pages::Pages>,
 }
 
+impl HostKv {
+    /// Zero keys and values (q8 rows with zero scales): positions never written read as empty.
+    pub(crate) fn zero(&self) {
+        self._keys.zero();
+        self._values.zero();
+    }
+}
+
 fn host_tier(window: usize, context: usize) -> Res<Option<HostKv>> {
     host_tier_with(window, context, far_slots(), None)
 }
@@ -1925,6 +1933,19 @@ impl<'g> Engine<'g> {
         let mut id = [0u32];
         self.s.selected.read(&mut id)?;
         Ok(id[0])
+    }
+
+    /// argmax_first and top_prob with a single wait: both kernels queued, then both results read.
+    pub(crate) fn argmax_prob_first(&self, ptr: u64, cols: usize) -> Res<(u32, f32)> {
+        let cols = cols.min(self.vocab);
+        self.select(ptr, 1, cols)?;
+        let out = self.s.candidates.ptr + 8;
+        self.k["select_top_prob"].launch(1, 1024, &[Arg::Ptr(ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(cols as i32), Arg::Ptr(out)])?;
+        let mut p = [0f32];
+        Mem::view(out, 4).read(&mut p)?;
+        let mut id = [0u32];
+        self.s.selected.read(&mut id)?;
+        Ok((id[0], p[0]))
     }
 
     /// The probability the softmax of the first `cols` logits gives its argmax (call right after `argmax_first`).
