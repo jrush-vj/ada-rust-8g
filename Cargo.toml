@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Rust + CUDA inference engine for Qwen4-35B-A3B on 8 GB GPUs"
 repository = "https://github.com/jrush-vj/ada-rust-8g"
+readme = "README.md"
+keywords = ["llm", "inference", "cuda", "moe", "gguf"]
+categories = ["science", "command-line-utilities"]
 license = "MIT"
 
 [features]
