@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="360" viewBox="0 0 860 360" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="860" height="360" rx="12" fill="#0d1117"/>
+<text x="28" y="38" font-size="18" font-weight="600" fill="#efefef">Prefill over the project, tok/s</text>
+<text x="28" y="60" font-size="13" fill="#9c9c9c">Best prefill measured at each commit (prompt sizes grew from 1K to 15K), Dec 11 to Dec 18 2026</text>
+<line x1="64" x2="710" y1="300.0" y2="300.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="304.0" font-size="12" text-anchor="end" fill="#9c9c9c">0</text>
+<line x1="64" x2="710" y1="266.0" y2="266.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="270.0" font-size="12" text-anchor="end" fill="#9c9c9c">300</text>
+<line x1="64" x2="710" y1="232.0" y2="232.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="236.0" font-size="12" text-anchor="end" fill="#9c9c9c">600</text>
+<line x1="64" x2="710" y1="198.0" y2="198.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="202.0" font-size="12" text-anchor="end" fill="#9c9c9c">900</text>
+<line x1="64" x2="710" y1="164.0" y2="164.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="168.0" font-size="12" text-anchor="end" fill="#9c9c9c">1,200</text>
+<line x1="64" x2="710" y1="130.0" y2="130.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="134.0" font-size="12" text-anchor="end" fill="#9c9c9c">1,500</text>
+<line x1="64" x2="710" y1="96.0" y2="96.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="100.0" font-size="12" text-anchor="end" fill="#9c9c9c">1,800</text>
+<line x1="64" x2="710" y1="300" y2="300" stroke="#4a5058" stroke-width="1"/>
+<text x="90.9" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/11</text>
+<text x="171.7" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/12</text>
+<text x="521.6" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/13</text>
+<text x="575.4" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/14</text>
+<text x="629.2" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/17</text>
+<text x="683.1" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/18</text>
+<path d="M90.9,294.7 L117.8,280.6 L144.8,278.6 L171.7,275.9 L198.6,271.0 L225.5,269.9 L252.4,269.8 L279.3,243.8 L306.2,237.6 L333.2,194.8 L360.1,195.5 L387.0,184.7 L413.9,180.1 L440.8,180.1 L467.8,182.0 L494.7,182.0 L575.4,113.7 L602.3,115.6 L656.2,113.1 L710.0,116.8" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.9" cy="294.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 47.0</title></circle>
+<circle cx="117.8" cy="280.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 171.0</title></circle>
+<circle cx="144.8" cy="278.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 189.0</title></circle>
+<circle cx="171.7" cy="275.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 213.0</title></circle>
+<circle cx="198.6" cy="271.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 256.0</title></circle>
+<circle cx="225.5" cy="269.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 265.5</title></circle>
+<circle cx="252.4" cy="269.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 266.5</title></circle>
+<circle cx="279.3" cy="243.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 495.5</title></circle>
+<circle cx="306.2" cy="237.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 550.5</title></circle>
+<circle cx="333.2" cy="194.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 928.5</title></circle>
+<circle cx="360.1" cy="195.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 922.0</title></circle>
+<circle cx="387.0" cy="184.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,017.0</title></circle>
+<circle cx="413.9" cy="180.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,058.0</title></circle>
+<circle cx="440.8" cy="180.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,058.0</title></circle>
+<circle cx="467.8" cy="182.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,041.0</title></circle>
+<circle cx="494.7" cy="182.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,041.0</title></circle>
+<circle cx="575.4" cy="113.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,643.5</title></circle>
+<circle cx="602.3" cy="115.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,627.0</title></circle>
+<circle cx="656.2" cy="113.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,649.5</title></circle>
+<circle cx="710.0" cy="116.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>prefill: 1,616.5</title></circle>
+<text x="84.9" y="284.7" font-size="12" text-anchor="start" fill="#efefef">47</text>
+<text x="720.0" y="120.8" font-size="12.5" font-weight="600" fill="#efefef">1,616 · prefill</text>
+</svg>

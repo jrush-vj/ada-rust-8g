@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="360" viewBox="0 0 860 360" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="860" height="360" rx="12" fill="#0d1117"/>
+<text x="28" y="38" font-size="18" font-weight="600" fill="#efefef">Decode over the project, tok/s</text>
+<text x="28" y="60" font-size="13" fill="#9c9c9c">Best short-prompt decode measured at each commit (plain first, MTP from Dec 17)</text>
+<line x1="64" x2="710" y1="300.0" y2="300.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="304.0" font-size="12" text-anchor="end" fill="#9c9c9c">0</text>
+<line x1="64" x2="710" y1="249.0" y2="249.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="253.0" font-size="12" text-anchor="end" fill="#9c9c9c">20</text>
+<line x1="64" x2="710" y1="198.0" y2="198.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="202.0" font-size="12" text-anchor="end" fill="#9c9c9c">40</text>
+<line x1="64" x2="710" y1="147.0" y2="147.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="151.0" font-size="12" text-anchor="end" fill="#9c9c9c">60</text>
+<line x1="64" x2="710" y1="96.0" y2="96.0" stroke="#2a2f36" stroke-width="1"/>
+<text x="54" y="100.0" font-size="12" text-anchor="end" fill="#9c9c9c">80</text>
+<line x1="64" x2="710" y1="300" y2="300" stroke="#4a5058" stroke-width="1"/>
+<text x="90.9" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/11</text>
+<text x="171.7" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/12</text>
+<text x="521.6" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/13</text>
+<text x="575.4" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/14</text>
+<text x="629.2" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/17</text>
+<text x="683.1" y="320" font-size="12" text-anchor="middle" fill="#9c9c9c">12/18</text>
+<path d="M90.9,212.0 L117.8,220.9 L144.8,223.5 L171.7,223.5 L198.6,205.7 L225.5,186.5 L252.4,182.7 L279.3,182.7 L306.2,180.2 L333.2,176.3 L360.1,169.9 L387.0,167.4 L413.9,165.4 L440.8,165.4 L467.8,168.7 L494.7,168.7 L521.6,161.6 L548.5,157.6 L575.4,159.2 L602.3,181.2 L629.2,191.4 L656.2,181.1 L683.1,161.5 L710.0,138.8" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.9" cy="212.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 34.5</title></circle>
+<circle cx="117.8" cy="220.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 31.0</title></circle>
+<circle cx="144.8" cy="223.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 30.0</title></circle>
+<circle cx="171.7" cy="223.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 30.0</title></circle>
+<circle cx="198.6" cy="205.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 37.0</title></circle>
+<circle cx="225.5" cy="186.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 44.5</title></circle>
+<circle cx="252.4" cy="182.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 46.0</title></circle>
+<circle cx="279.3" cy="182.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 46.0</title></circle>
+<circle cx="306.2" cy="180.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 47.0</title></circle>
+<circle cx="333.2" cy="176.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 48.5</title></circle>
+<circle cx="360.1" cy="169.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 51.0</title></circle>
+<circle cx="387.0" cy="167.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 52.0</title></circle>
+<circle cx="413.9" cy="165.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 52.8</title></circle>
+<circle cx="440.8" cy="165.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 52.8</title></circle>
+<circle cx="467.8" cy="168.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 51.5</title></circle>
+<circle cx="494.7" cy="168.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 51.5</title></circle>
+<circle cx="521.6" cy="161.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 54.27</title></circle>
+<circle cx="548.5" cy="157.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 55.86</title></circle>
+<circle cx="575.4" cy="159.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 55.2</title></circle>
+<circle cx="602.3" cy="181.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 46.6</title></circle>
+<circle cx="629.2" cy="191.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 42.6</title></circle>
+<circle cx="656.2" cy="181.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 46.63</title></circle>
+<circle cx="683.1" cy="161.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 54.33</title></circle>
+<circle cx="710.0" cy="138.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>decode: 63.2</title></circle>
+<text x="84.9" y="202.0" font-size="12" text-anchor="start" fill="#efefef">34</text>
+<text x="720.0" y="142.8" font-size="12.5" font-weight="600" fill="#efefef">63 · decode</text>
+</svg>
