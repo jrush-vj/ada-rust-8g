@@ -1948,16 +1948,6 @@ impl<'g> Engine<'g> {
         Ok((id[0], p[0]))
     }
 
-    /// The probability the softmax of the first `cols` logits gives its argmax (call right after `argmax_first`).
-    pub(crate) fn top_prob(&self, ptr: u64, cols: usize) -> Res<f32> {
-        // (the candidates buffer is free between samples: its third word holds the result)
-        let out = self.s.candidates.ptr + 8;
-        self.k["select_top_prob"].launch(1, 1024, &[Arg::Ptr(ptr), Arg::Ptr(self.s.selected.ptr), Arg::I32(cols.min(self.vocab) as i32), Arg::Ptr(out)])?;
-        let mut p = [0f32];
-        Mem::view(out, 4).read(&mut p)?;
-        Ok(p[0])
-    }
-
     /// Queues the argmax of `n` rows of `cols` logits into `selected` (and resets the candidates' count).
     fn select(&self, ptr: u64, n: u32, cols: usize) -> Res<()> {
         self.k["select_tiles"].launch_2d(256, n, 256, &[

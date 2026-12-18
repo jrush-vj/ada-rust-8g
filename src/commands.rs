@@ -2,6 +2,7 @@
 
 use crate::cuda::{Gpu, Res};
 use crate::gguf::{Model, Tensor};
+#[cfg(feature = "ggml-check")]
 use crate::quant::{self, Kind};
 use crate::{expert, loader, moe, probe, run, tokenizer::Tokenizer};
 use std::collections::BTreeMap;
