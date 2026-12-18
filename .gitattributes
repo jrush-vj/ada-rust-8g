@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# third-party ggml code: left out of the language statistics
+kernels/ggml-common.h linguist-vendored
+kernels/iq_decode.cuh linguist-vendored
