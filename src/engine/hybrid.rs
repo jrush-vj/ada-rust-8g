@@ -11,7 +11,10 @@ use crate::cpu_experts::{ExpertJob, Job, Pool};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// ADA_HYBRID=1: MTP checks compute missed experts on the CPU (needs ADA_NATIVE_UNION=1 for native experts).
+/// ADA_HYBRID=1: MTP checks compute missed experts on the CPU (opt-in; needs ADA_NATIVE_UNION=1 for native experts).
+/// Fast for IQ4_XS gate/up and Q4_K down (the UD-IQ4_XS model); other formats work but are decoded row by row.
+/// Not the default: replies match plain decoding as often as the GPU-only union does (prompt 7 of token_match has
+/// near-ties that either path flips now and then), which is short of the 8/8-every-run gate.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::flags::is("ADA_HYBRID", "1"))
@@ -229,8 +232,12 @@ impl Engine<'_> {
 }
 
 /// Per check step: a line for ADA_MTP_STATS (and resets the counters).
-pub(crate) fn report(steps: f64) -> String {
+pub(crate) fn report(steps: f64) -> Option<String> {
     let v: Vec<f64> = STATS.iter().map(|c| c.swap(0, Relaxed) as f64).collect();
+    if v[5] == 0.0 {
+        return None;
+    }
+    Some(
     format!("CPU experts per step: {:.1} on the CPU, {:.1} over PCIe, {:.1} VRAM hits; main thread {:.2} ms computing, {:.2} ms planning+launching ({:.0} layers)",
-        v[0] / steps, v[1] / steps, v[2] / steps, v[3] / 1e6 / steps, v[4] / 1e6 / steps, v[5] / steps)
+        v[0] / steps, v[1] / steps, v[2] / steps, v[3] / 1e6 / steps, v[4] / 1e6 / steps, v[5] / steps))
 }

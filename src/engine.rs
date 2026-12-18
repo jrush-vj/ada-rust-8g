@@ -649,8 +649,8 @@ impl<'g> Engine<'g> {
                 } else { None },
                 expert_gateup: if experts[0].kind == experts[1].kind { Some(gpu.kernel(&format!("gu_ada_{}", suffix(experts[0].kind)?))?) } else { None },
                 // MTP checks: the union of the window's experts, each read once. Native GGUF experts (IQ4_XS, Q4_K_XL)
-                // have the 4-wide shape only, opt-in until GPU-checked (ADA_NATIVE_UNION=1); else each token's experts run on
-                // decoding's kernels.
+                // have the 4-wide shape only, opt-in (ADA_NATIVE_UNION=1; also needed by ADA_HYBRID=1); else each token's
+                // experts run on decoding's kernels.
                 expert_two: if experts[0].kind == experts[1].kind && (!native || crate::flags::is("ADA_NATIVE_UNION", "1")) {
                     let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
                     let shapes: &[&str] = if !native && crate::flags::is("ADA_FIXED_UNION", "1") {
