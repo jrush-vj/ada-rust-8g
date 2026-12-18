@@ -11,13 +11,15 @@ use crate::cpu_experts::{ExpertJob, Job, Pool};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// ADA_HYBRID=1: MTP checks compute missed experts on the CPU (opt-in; needs ADA_NATIVE_UNION=1 for native experts).
+/// ADA_HYBRID (default on; ADA_HYBRID=0 turns it off): MTP checks compute missed experts on the CPU (needs the union kernels,
+/// on by default; ADA_NATIVE_UNION=0 turns them off).
 /// Fast for IQ4_XS gate/up and Q4_K down (the UD-IQ4_XS model); other formats work but are decoded row by row.
-/// Not the default: replies match plain decoding as often as the GPU-only union does (prompt 7 of token_match has
-/// near-ties that either path flips now and then), which is short of the 8/8-every-run gate.
+/// Default since 2026-12-18: MTP 49.6/55.1/55.5 against plain 46.6/40.9/45.1 tok/s; replies match plain decoding as often
+/// as the GPU-only union does (prompt 7 of token_match has
+/// near-ties that either path flips now and then; mean KL 6.8e-5 against plain).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::flags::is("ADA_HYBRID", "1"))
+    *ON.get_or_init(|| !crate::flags::is("ADA_HYBRID", "0") && !crate::flags::is("ADA_NATIVE_UNION", "0"))
 }
 
 /// ADA_HYBRID_PCIE: the fraction of a layer's misses sent over PCIe instead (Strata starts at 0.15).
