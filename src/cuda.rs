@@ -462,6 +462,11 @@ pub static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static LAUNCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Kernel {
+    /// The kernel's name.
+    pub fn name(&self) -> &'static str {
+        self.1
+    }
+
     pub fn launch(&self, blocks: u32, threads: u32, args: &[Arg]) -> Res<()> {
         self.launch_2d(blocks, 1, threads, args)
     }

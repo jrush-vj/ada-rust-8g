@@ -380,6 +380,14 @@ impl Engine<'_> {
                 return self.run("mix_up_n", 256, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
             }
         }
+        // the same with a Q6_K up matrix (UD-IQ4_XS); ADA_MIXN6=0 keeps the unfused path
+        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
+            if !crate::flags::has("ADA_MIXN_OFF") && !crate::flags::is("ADA_MIXN6", "0") {
+                self.run("mix_down_n", 4 * 33, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::I32(260), Arg::F32(EPS), Arg::I32(n as i32)])?;
+                let up = if compact { "mix_up_compact_n" } else { "mix_up_six_n" };
+                return self.run(up, 256, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
+            }
+        }
         if half_dense() && n > 8 && !crate::flags::has("ADA_MIX_OLD") {
             // the norm writes the FP16 inputs of the down product and each row's scale; the mixing recomputes the normed
             // values from the residual
@@ -921,7 +929,7 @@ impl Engine<'_> {
             let (gu, down) = &shapes[if shapes.len() == 1 { 0 } else { n-2 }];
             let gate = |count: usize, order: u64| -> Res<()> {
                 if count == 0 { return Ok(()); }
-                gu.launch(((count * 64) as u32).min(512), 256, &[table(0), table(1), table(2), table(3),
+                gu.launch(crate::engine::union_blocks(gu, count).0, 256, &[table(0), table(1), table(2), table(3),
                     Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.h.ptr), Arg::I32(count as i32), Arg::I32(n as i32), Arg::Ptr(order)])
             };
             if pending.is_empty() {
@@ -935,7 +943,7 @@ impl Engine<'_> {
                 self.cache.wait_misses()?;
                 gate(e-ready, order + (ready*8) as u64)?;
             }
-            down.launch(256, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(wt), Arg::Ptr(b.moe.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            down.launch(crate::engine::union_blocks(gu, e).1, 256, &[table(4), table(5), Arg::Ptr(b.h.ptr), Arg::Ptr(wt), Arg::Ptr(b.moe.ptr), Arg::I32(e as i32), Arg::I32(n as i32)])?;
         } else {
             for (t, sl) in slots.iter().enumerate() {
                 self.experts_one(il, at(&b.mixed, t * D), at(&b.moe, t * D), sl, &scores[t * 8..t * 8 + 8], t % 2)?;

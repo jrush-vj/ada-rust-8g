@@ -183,7 +183,7 @@ impl Engine<'_> {
             let order = b.tables + (6 * 32 * 8) as u64;
             let gate = |first: usize, count: usize| -> Res<()> {
                 if count == 0 { return Ok(()); }
-                gu.launch(((count * 64) as u32).min(512), 256, &[table(0), table(1), table(2), table(3),
+                gu.launch(crate::engine::union_blocks(gu, count).0, 256, &[table(0), table(1), table(2), table(3),
                     Arg::Ptr(b.mixed), Arg::Ptr(b.h), Arg::I32(count as i32), Arg::I32(n as i32), Arg::Ptr(order + (first * 8) as u64)])
             };
             gate(0, hits)?;
@@ -191,7 +191,7 @@ impl Engine<'_> {
                 self.cache.wait_misses()?;
                 gate(hits, e - hits)?;
             }
-            down.launch(256, 256, &[table(4), table(5), Arg::Ptr(b.h), Arg::Ptr(b.scores), Arg::Ptr(b.moe), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            down.launch(crate::engine::union_blocks(gu, e).1, 256, &[table(4), table(5), Arg::Ptr(b.h), Arg::Ptr(b.scores), Arg::Ptr(b.moe), Arg::I32(e as i32), Arg::I32(n as i32)])?;
         }
         STATS[4].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         if jobs.is_empty() {

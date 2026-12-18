@@ -411,6 +411,20 @@ fn compact_nib_scales(kind: Kind, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// ADA_MV_L1 (default on; 0 = off): the few-input products of Q8_0, compact Q4_K/Q5_K/IQ4_XS and compact Q6_K matrices
+/// (MTP checks) read their inputs through L1 instead of staging them in shared memory per block (bit-identical results).
+fn mv_l1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::flags::is("ADA_MV_L1", "0"))
+}
+
+/// The L1 kernels `base`1..4 when ADA_MV_L1 is on, used from `from` inputs on (measured per format, 2026-12-18:
+/// Q8_0 from 1, compact Q4_K/Q5_K/IQ4_XS from 2, Q6_K never; ADA_MV_L1=all: every format from 1).
+fn l1_kernels(gpu: &Gpu, base: &str, from: usize) -> Res<Option<([Kernel; 4], usize)>> {
+    if !mv_l1() || from > 4 { return Ok(None); }
+    Ok(Some((many(gpu, base)?, from)))
+}
+
 fn mv_blocks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("ADA_MV_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(384))
@@ -434,6 +448,8 @@ pub struct Matrix {
     run: Kernel,
     /// The same for 1 to 4 inputs at once (index n - 1).
     run_many: [Kernel; 4],
+    /// The same reading the inputs through L1 (mv_*_l: no shared memory, 4 inputs a launch), used from this many inputs on.
+    l1: Option<([Kernel; 4], usize)>,
     expand: Kernel,
     /// The same writing FP16.
     expand_half: Kernel,
@@ -494,7 +510,7 @@ impl Matrix {
                 };
                 Matrix {
                     integer, data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales }, cols, rows,
-                    run: gpu.kernel(&mv)?, run_many: many(gpu, batch)?,
+                    run: gpu.kernel(&mv)?, run_many: many(gpu, batch)?, l1: if compact { l1_kernels(gpu, "mv_compact_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 5 })? } else { None },
                     expand: gpu.kernel(expand)?, expand_half: gpu.kernel(expand_half)?,
                 }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
@@ -516,7 +532,7 @@ impl Matrix {
                         cols,
                         rows,
                         run: gpu.kernel("mv_nibc")?,
-                        run_many: many(gpu, "mv_nibc_n")?,
+                        run_many: many(gpu, "mv_nibc_n")?, l1: l1_kernels(gpu, "mv_nibc_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 2 })?,
                         expand: gpu.kernel("dequant_nibc")?, expand_half: gpu.kernel("dequant_nibc_h")?,
                     });
                 }
@@ -527,20 +543,20 @@ impl Matrix {
                     rows,
                     run: if affine && staged_nib(cols, false) { gpu.kernel("mv_stage45")? }
                          else { gpu.kernel(&mv_name("mv_nib"))? },
-                    run_many: many(gpu, if affine && staged_nib(cols, true) { "mv_stage45_n" } else { "mv_nib_n" })?,
+                    run_many: many(gpu, if affine && staged_nib(cols, true) { "mv_stage45_n" } else { "mv_nib_n" })?, l1: None,
                     expand: gpu.kernel("dequant_nib")?, expand_half: gpu.kernel("dequant_nib_h")?,
                 }
             } else {
-                Matrix { integer, data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel(&mv_name("mv_q"))?, run_many: many(gpu, "mv_q_n")?, expand: gpu.kernel("dequant")?, expand_half: gpu.kernel("dequant_h")? }
+                Matrix { integer, data: Data::Quant { q: upload(&b.q)?, scales: upload(&b.scales)?, offsets, bs: b.bs }, cols, rows, run: gpu.kernel(&mv_name("mv_q"))?, run_many: many(gpu, "mv_q_n")?, l1: l1_kernels(gpu, "mv_q_l", 1)?, expand: gpu.kernel("dequant")?, expand_half: gpu.kernel("dequant_h")? }
             }
         } else if t.kind == Kind::Bf16 && cols % 4 == 0 && std::env::var_os("ADA_BF16_AS_F32").is_none() {
             let w = Mem::new(data.len())?;
             w.write(0, data)?;
-            Matrix { integer, data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, expand: gpu.kernel("dequant_bf16")?, expand_half: gpu.kernel("dequant_bf16_h")? }
+            Matrix { integer, data: Data::Half(w), cols, rows, run: gpu.kernel("mv_bf16")?, run_many: many(gpu, "mv_bf16_n")?, l1: None, expand: gpu.kernel("dequant_bf16")?, expand_half: gpu.kernel("dequant_bf16_h")? }
         } else {
             let mut values = vec![0f32; rows * cols];
             quant::decode_parallel(t.kind, data, &mut values, 12);
-            Matrix { integer, data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, expand: gpu.kernel("copy_f32")?, expand_half: gpu.kernel("f32_to_f16")? }
+            Matrix { integer, data: Data::Full(upload(&values)?), cols, rows, run: gpu.kernel("mv_f32")?, run_many: many(gpu, "mv_f32_n")?, l1: None, expand: gpu.kernel("copy_f32")?, expand_half: gpu.kernel("f32_to_f16")? }
         })
     }
 
@@ -677,23 +693,29 @@ impl Matrix {
     pub fn mul_many(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
         assert!((1..=8).contains(&n));
         // Up to 4 inputs a launch, as many as fit in 64 KB of shared memory.
-        let per = if self.integer.is_some() { 4 } else { (4).min((64 << 10) / (self.cols * 4)).max(1) };
+        let l1 = self.l1.as_ref().is_some_and(|(_, from)| n.min(4) >= *from);
+        let per = if self.integer.is_some() || l1 { 4 } else { (4).min((64 << 10) / (self.cols * 4)).max(1) };
         let mut done = 0;
         while done < n {
             let k = per.min(n - done);
-            self.mul_chunk(x + (done * stride * 4) as u64, stride, out + (done * self.rows * 4) as u64, k)?;
+            self.mul_chunk(x + (done * stride * 4) as u64, stride, out + (done * self.rows * 4) as u64, k, l1)?;
             done += k;
         }
         Ok(())
     }
 
-    fn mul_chunk(&self, x: u64, stride: usize, out: u64, n: usize) -> Res<()> {
+    fn mul_chunk(&self, x: u64, stride: usize, out: u64, n: usize, l1: bool) -> Res<()> {
         if let Some(dp) = &self.integer {
             return self.integer_mul(dp, x, stride, out, n);
         }
-        let blocks = self.rows.div_ceil(8).min(mv_blocks()) as u32;
-        let shared = self.mv_shared(n, true);
-        let run = &self.run_many[n - 1];
+        let (blocks, shared, run) = match &self.l1 {
+            Some((kernels, _)) if l1 => {
+                // a warp per 4 rows of a tall matrix, per row of a short one (the kernels' choice)
+                let per_warp = if self.rows >= 1024 { 4 } else { 1 };
+                (self.rows.div_ceil(8 * per_warp).min(1024) as u32, 0, &kernels[n - 1])
+            }
+            _ => (self.rows.div_ceil(8).min(mv_blocks()) as u32, self.mv_shared(n, true), &self.run_many[n - 1]),
+        };
         run.allow_shared(shared)?;
         let (cols, rows, s) = (Arg::I32(self.cols as i32), Arg::I32(self.rows as i32), Arg::I32(stride as i32));
         match &self.data {

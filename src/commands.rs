@@ -227,6 +227,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "cpu-bench" => run::cpu_bench(need()?),
         "cpu-experts" => crate::cpu_experts::bench(need()?),
         "pass-cost" => run::pass_cost(need()?),
+        "check-cost" => run::check_cost(need()?),
         "check-scores" => run::check_scores(need()?, args.get(2).ok_or("give the reference directory")?, args.get(3).ok_or("give a new baseline file or an existing file to compare")?),
         "check-replay" => run::check_replay(need()?),
         "check-prefill" => run::check_prefill(need()?, args.get(2).ok_or("give a prompt")?),

@@ -79,6 +79,20 @@ pub(crate) fn kv_round8() -> i32 {
     i32::from(*ON.get_or_init(|| crate::flags::has("ADA_KV_ROUND8")))
 }
 
+/// ADA_UNION_RB: rows a warp takes in the native union kernels of MTP checks (kernels/packed.cuh union_gateup/down,
+/// one kernel per token count, bit-identical to the 4-wide ones): 2 (default) or 4; 0 = the old 4-wide kernels.
+pub(crate) fn union_rb() -> usize {
+    static RB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RB.get_or_init(|| match crate::flags::var("ADA_UNION_RB").as_deref() { Some("0") => 0, Some("4") => 4, _ => 2 })
+}
+
+/// Blocks for the union kernel `gu` of `count` entries: (gate/up, down).
+pub(crate) fn union_blocks(gu: &crate::cuda::Kernel, count: usize) -> (u32, u32) {
+    let rb = match gu.name().as_bytes().get(2) { Some(b'x') => 2, Some(b'y') => 4, _ => 0 };
+    if rb == 0 { return (((count * 64) as u32).min(512), 256); }
+    (((count * 512 / rb).div_ceil(8) as u32).clamp(1, 96), (2048 / rb).div_ceil(8) as u32)
+}
+
 /// Bytes per (position, key head) in the host tier: 256 int8 and 8 FP16 scales.
 pub(crate) const KV_ROW: usize = 272;
 
@@ -515,7 +529,7 @@ pub const CANDIDATES: usize = 4096;
 const KERNELS: &[&str] = &[
     "select_tiles", "select_ids", "select_candidates", "select_top_prob",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
-    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "kvp_plan", "kvp_fill", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n",
+    "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "kvp_plan", "kvp_fill", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n", "mix_up_compact_n", "mix_up_six_n",
     "route_topk_b", "group_b",
     "sum_splits",
     "to_half", "rows_to_half",
@@ -655,6 +669,10 @@ impl<'g> Engine<'g> {
                     let (g, d) = (suffix(experts[0].kind)?, suffix(experts[2].kind)?);
                     let shapes: &[&str] = if !native && crate::flags::is("ADA_FIXED_UNION", "1") {
                         &["f2", "f3", "f4"]
+                    } else if native && union_rb() == 2 {
+                        &["x2", "x3", "x4"]
+                    } else if native && union_rb() == 4 {
+                        &["y2", "y3", "y4"]
                     } else { &["4"] };
                     let mut kernels = Vec::with_capacity(shapes.len());
                     for shape in shapes {

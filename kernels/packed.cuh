@@ -484,6 +484,114 @@ static __device__ __forceinline__ void packed_down4(const uint64_t * words, cons
     }
 }
 
+// ---- register-blocked union kernels for exactly NT tokens (2-4): a warp takes RB rows (gate and up of each), and the
+// tokens' inputs for its lane are read once per super-block for all of them (the 4-wide kernels above read them once
+// per matrix row, and shared memory, not the weights, set their pace). Each output sums in the same order as
+// packed_gateup4 / packed_down4, so the results are bit-identical to them.
+template <class Dec, int NT, int RB>
+static __device__ __forceinline__ void union_gateup(const uint64_t * gw, const uint64_t * uw, const float * __restrict__ x,
+                                                    float * __restrict__ h, int n, const uint64_t * order) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    __shared__ __align__(16) float xs[NT * 2048];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    share(xs, x, NT * 2048);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; unit < n * (512 / RB); unit += stride) {
+        const int row0 = unit * RB, e = order ? (int) order[row0 / 512] : row0 / 512, r0 = row0 % 512;
+        const uint32_t * gb = (const uint32_t *) gw[e];
+        const uint32_t * ub = (const uint32_t *) uw[e];
+        float g[RB][NT], u[RB][NT];
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) { g[rr][t] = 0.0f; u[rr][t] = 0.0f; }
+        #pragma unroll 2
+        for (int sb = 0; sb < 8; ++sb) {
+            float4 a0[NT], a1[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float * a = xs + t * 2048 + 256 * sb + 8 * lane;
+                a0[t] = *(const float4 *) a;
+                a1[t] = *(const float4 *) (a + 4);
+            }
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr) {
+                float v[8];
+                float sc = ExpertRead<Dec>::load(gb + expert_offset<Dec>(r0 + rr, 8), (const float *) nullptr + 0, sb, lane, grid, v);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t)
+                    g[rr][t] += sc * (v[0] * a0[t].x + v[1] * a0[t].y + v[2] * a0[t].z + v[3] * a0[t].w + v[4] * a1[t].x + v[5] * a1[t].y + v[6] * a1[t].z + v[7] * a1[t].w);
+                sc = ExpertRead<Dec>::load(ub + expert_offset<Dec>(r0 + rr, 8), (const float *) nullptr + 0, sb, lane, grid, v);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t)
+                    u[rr][t] += sc * (v[0] * a0[t].x + v[1] * a0[t].y + v[2] * a0[t].z + v[3] * a0[t].w + v[4] * a1[t].x + v[5] * a1[t].y + v[6] * a1[t].z + v[7] * a1[t].w);
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float gt = warp_sum(g[rr][t]), ut = warp_sum(u[rr][t]);
+                if (lane == 0) h[(size_t) (e * FEW + t) * 512 + r0 + rr] = gt / (1.0f + expf(-gt)) * ut;
+            }
+    }
+}
+
+template <class Dec, int NT, int RB>
+static __device__ __forceinline__ void union_down(const uint64_t * words, const float * __restrict__ h,
+                                                  const float * __restrict__ wt, float * __restrict__ out, int n) {
+    __shared__ typename Dec::grid_t grid[Dec::GRID];
+    for (int i = threadIdx.x; i < Dec::GRID; i += blockDim.x) grid[i] = Dec::entry(i);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
+    for (int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; unit < 2048 / RB; unit += stride) {
+        const int r0 = unit * RB;
+        float acc[RB][NT];
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc[rr][t] = 0.0f;
+        for (int e = 0; e < n; ++e) {
+            const uint32_t * wb = (const uint32_t *) words[e];
+            float d[RB][NT];
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr)
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) d[rr][t] = 0.0f;
+            #pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                float4 a0[NT], a1[NT];
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float * a = h + (size_t) (e * FEW + t) * 512 + 256 * sb + 8 * lane;
+                    a0[t] = __ldg((const float4 *) a);
+                    a1[t] = __ldg((const float4 *) (a + 4));
+                }
+                #pragma unroll
+                for (int rr = 0; rr < RB; ++rr) {
+                    float v[8];
+                    const float sc = ExpertRead<Dec>::load(wb + expert_offset<Dec>(r0 + rr, 2), (const float *) nullptr + 0, sb, lane, grid, v);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t)
+                        d[rr][t] += sc * (v[0] * a0[t].x + v[1] * a0[t].y + v[2] * a0[t].z + v[3] * a0[t].w + v[4] * a1[t].x + v[5] * a1[t].y + v[6] * a1[t].z + v[7] * a1[t].w);
+                }
+            }
+            #pragma unroll
+            for (int rr = 0; rr < RB; ++rr)
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) acc[rr][t] += wt[e * FEW + t] * d[rr][t];
+        }
+        #pragma unroll
+        for (int rr = 0; rr < RB; ++rr)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float v = warp_sum(acc[rr][t]);
+                if (lane == 0) out[(size_t) t * 2048 + r0 + rr] = v;
+            }
+    }
+}
+
 // Eliminate unused dot products and reserve only the shared input rows
 // the check needs. All shapes retain the same four-wide hidden layout.
 #define FIXED_UNION(N, name, Dec)                                                                                    \
@@ -517,8 +625,24 @@ FEW_KERNELS(ada_iq2_xs, Iq2<1>)
 FEW_KERNELS(ada_iq2_s, Iq2<2>)
 FEW_KERNELS(ada_iq1_m, Iq1m)
 
+// gux<NT>/downx<NT>: 2 rows a warp; guy/downy: 4 rows a warp. Same arguments as gu4/down4.
+#define UNION_RB(NT, P, RB, name, Dec)                                                                            \
+    extern "C" __global__ void gu##P##NT##_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,   \
+                                          const uint64_t * us, const float * x, float * h, int n, int nt,        \
+                                          const uint64_t *order) {                                               \
+        union_gateup<Dec, NT, RB>(gw, uw, x, h, n, order);                                                       \
+    }                                                                                                             \
+    extern "C" __global__ void down##P##NT##_##name(const uint64_t * w, const uint64_t * sc, const float * h,        \
+                                            const float * wt, float * out, int n, int nt) {                       \
+        union_down<Dec, NT, RB>(w, h, wt, out, n);                                                               \
+    }
+#define UNION_ALL(name, Dec) \
+    UNION_RB(2, x, 2, name, Dec) UNION_RB(3, x, 2, name, Dec) UNION_RB(4, x, 2, name, Dec) \
+    UNION_RB(2, y, 4, name, Dec) UNION_RB(3, y, 4, name, Dec) UNION_RB(4, y, 4, name, Dec)
+
 // MTP checks on native GGUF blocks: the union of up to 4 tokens' experts, each read once.
 #define NATIVE_FEW(name, Dec)                                                                                     \
+    UNION_ALL(name, Dec)                                                                                          \
     extern "C" __global__ void gu4_##name(const uint64_t * gw, const uint64_t * gs, const uint64_t * uw,          \
                                           const uint64_t * us, const float * x, float * h, int n, int nt,        \
                                           const uint64_t *order) {                                               \

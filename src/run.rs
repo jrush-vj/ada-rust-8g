@@ -894,32 +894,127 @@ pub fn pass_cost(path: &str) -> Res<()> {
     Ok(())
 }
 
+/// Cost of real MTP checks of 1 to 4 tokens (drafts from the draft layer, accepted as in decoding) against a plain
+/// greedy step, after a warm prompt and some decoding; with ADA_KPROF the kernels of each width.
+pub fn check_cost(path: &str) -> Res<()> {
+    let gpu = Gpu::new()?;
+    let model = Model::open(path)?;
+    let tokenizer = Tokenizer::load(&model)?;
+    let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
+    if engine.verifier.is_none() || engine.mtp.is_none() { return Err("needs ADA_MTP=1".into()); }
+    let text = std::env::var("ADA_COST_PROMPT").unwrap_or_else(|_| "Write a detailed story about a lighthouse keeper.".into());
+    let ids = tokenizer.encode(&chat_prompt(&[("user".into(), text)]))?;
+    let mut logits = vec![0f32; engine.vocab];
+    feed(&mut engine, &ids, &mut logits)?;
+    let mut sampler = Sampler::new();
+    let o = Options { max_tokens: 1, temperature: 0.0, top_p: 1.0, mtp: true };
+    let mut next = sampler.pick(&logits, &o);
+    let plain = |engine: &mut Engine, next: &mut u32, reps: usize| -> Res<f64> {
+        engine.gpu.sync()?;
+        let start = Instant::now();
+        for _ in 0..reps {
+            let c = engine.greedy_step(*next)?;
+            engine.mtp_advance(*next)?;
+            *next = c;
+        }
+        engine.gpu.sync()?;
+        Ok(start.elapsed().as_secs_f64() * 1e3 / reps as f64)
+    };
+    plain(&mut engine, &mut next, 48)?;
+    let reps: usize = crate::flags::var("ADA_COST_REPS").and_then(|v| v.parse().ok()).unwrap_or(32);
+    let timing = crate::flags::has("ADA_KPROF");
+    let single = plain(&mut engine, &mut next, reps)?;
+    println!("plain step (greedy + draft-layer fill): {single:.2} ms");
+    let mut scores = Vec::new();
+    for round in 0..2 {
+        for n in 1..=4usize {
+            let (mut check_ms, mut draft_ms, mut kept, mut width) = (0.0, 0.0, 0usize, 0usize);
+            let _ = crate::engine::hybrid::report(1.0);
+            if timing && round == 1 { let _ = crate::cuda::kernel_times(); crate::cuda::KERNEL_TIMING.store(true, std::sync::atomic::Ordering::Relaxed); }
+            for _ in 0..reps {
+                let pos = engine.tokens.len();
+                engine.mtp_ring(pos, 0, n, false)?;
+                let t0 = Instant::now();
+                let drafts = if n > 1 { engine.mtp_drafts(next, n - 1, true)? } else { vec![] };
+                engine.gpu.sync()?;
+                let t1 = Instant::now();
+                let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
+                let mut ids4 = [0u32; 4];
+                engine.mtp_check(&tokens, &mut scores, Some(&mut ids4))?;
+                engine.gpu.sync()?;
+                draft_ms += (t1 - t0).as_secs_f64() * 1e3;
+                check_ms += t1.elapsed().as_secs_f64() * 1e3;
+                width += tokens.len();
+                let mut a = 0;
+                let mut choice = ids4[0];
+                while a < drafts.len() && choice == drafts[a] { a += 1; choice = ids4[a]; }
+                kept += a + 1;
+                engine.mtp_back(a + 1, tokens.len())?;
+                let hk = engine.verifier.as_ref().unwrap().hk.ptr;
+                for (i, &d) in drafts[..a].iter().enumerate() {
+                    engine.mtp_fill(d, hk + (i * 8192 * 4) as u64, pos + 1 + i)?;
+                }
+                engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
+                next = choice;
+            }
+            let r = reps as f64;
+            if round == 1 {
+                println!("check width {n} (mean {:.2} tokens): check {:.2} ms = {:.2} plain steps, drafts {:.2} ms, {:.2} tokens kept a step",
+                    width as f64 / r, check_ms / r, check_ms / r / single, draft_ms / r, kept as f64 / r);
+                if let Some(line) = crate::engine::hybrid::report(r) { println!("  {line}"); }
+            }
+            if timing && round == 1 {
+                crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (times, busy) = crate::cuda::kernel_times()?;
+                println!("  main-stream GPU kernels {:.2} ms per step (drafts included)", busy / r);
+                for (name, count, ms) in times.iter().take(28) {
+                    println!("  {name:24} {:6.1} launches {:6.3} ms per step", *count as f64 / r, ms / r);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One matrix of each format, timed single-token and for n tokens.
 pub fn mv_bench(path: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
-    let names = ["blk.0.attn_qkv_gate.weight", "blk.2.attn_qkv_gate.weight", "blk.1.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_shexp.weight", "output.weight"];
+    // "{l}" stands for every layer that has the tensor: they run one after another, so the weights come from DRAM as in
+    // decoding (one matrix alone would sit in the 32 MB L2).
+    let default = "blk.{l}.attn_qkv_gate.weight,blk.{l}.ssm_beta_alpha.weight,blk.{l}.ssm_out.weight,blk.{l}.attn_q.weight,blk.{l}.attn_k.weight,blk.{l}.attn_output.weight,blk.{l}.indexer.q_proj.weight,blk.{l}.ffn_gate_inp.weight,blk.{l}.ffn_gate_shexp.weight,blk.{l}.ffn_down_shexp.weight,blk.{l}.ffn_gate_inp_shexp.weight,blk.{l}.hc_attn_down_inject.weight,blk.{l}.hc_attn_up.weight,output.weight";
+    let list = std::env::var("ADA_MV_NAMES").unwrap_or_else(|_| default.into());
     let x = crate::cuda::Mem::new(8 * 12288 * 4)?;
-    x.write(0, &vec![0.01f32; 8 * 12288])?;
+    let xs: Vec<f32> = (0..8 * 12288).map(|i| ((i * 7919 % 1000) as f32 - 500.0) * 1e-4).collect();
+    x.write(0, &xs)?;
     let out = crate::cuda::Mem::new(8 * 248320 * 4)?;
-    for name in names {
-        let t = model.tensor(name)?;
-        let m = crate::weights::Matrix::load(&gpu, &model, t)?;
-        let time = |f: &dyn Fn() -> Res<()>| -> Res<f64> {
-            for _ in 0..5 {
-                f()?;
-            }
+    for pattern in list.split(',') {
+        let names: Vec<String> = if pattern.contains("{l}") {
+            (0..crate::engine::LAYERS).map(|l| pattern.replace("{l}", &l.to_string())).filter(|n| model.tensors.contains_key(n)).take(30).collect()
+        } else if model.tensors.contains_key(pattern) { vec![pattern.to_string()] } else { vec![] };
+        if names.is_empty() { continue; }
+        let mats: Vec<crate::weights::Matrix> = names.iter().map(|n| crate::weights::Matrix::load(&gpu, &model, model.tensor(n)?)).collect::<Res<_>>()?;
+        let t = model.tensor(&names[0])?;
+        let k = mats.len() as f64;
+        let reps = (200.0 / k).ceil() as usize;
+        let time = |f: &dyn Fn(&crate::weights::Matrix) -> Res<()>| -> Res<f64> {
+            for m in &mats { f(m)?; }
             gpu.sync()?;
             let start = Instant::now();
-            for _ in 0..50 {
-                f()?;
-            }
+            for _ in 0..reps { for m in &mats { f(m)?; } }
             gpu.sync()?;
-            Ok(start.elapsed().as_secs_f64() / 50.0 * 1e6)
+            Ok(start.elapsed().as_secs_f64() / (reps as f64 * k) * 1e6)
         };
-        let single = time(&|| m.mul(x.ptr, out.ptr))?;
-        let many: Vec<f64> = [1, 2, 3, 4].iter().map(|&n| time(&|| m.mul_many(x.ptr, m.cols, out.ptr, n))).collect::<Res<_>>()?;
-        println!("{name:36} {:?} {}x{}: single {single:7.1} us, n=1 {:7.1}, n=2 {:7.1}, n=3 {:7.1}, n=4 {:7.1}", t.kind, m.rows, m.cols, many[0], many[1], many[2], many[3]);
+        let single = time(&|m| m.mul(x.ptr, out.ptr))?;
+        let many: Vec<f64> = [1, 2, 3, 4].iter().map(|&n| time(&|m| m.mul_many(x.ptr, m.cols, out.ptr, n))).collect::<Res<_>>()?;
+        let gbs = model.data(t).len() as f64 / single / 1e3;
+        // a checksum of the 4-input result, to compare kernel variants
+        mats[0].mul_many(x.ptr, mats[0].cols, out.ptr, 4)?;
+        let mut o = vec![0f32; 4 * mats[0].rows];
+        out.read(&mut o)?;
+        let bits: Vec<u8> = o.iter().flat_map(|v| v.to_le_bytes()).collect();
+        println!("{:36} x{:<2} {:?} {}x{}: single {single:7.1} us ({gbs:4.0} GB/s), n=1 {:7.1}, n=2 {:7.1}, n=3 {:7.1}, n=4 {:7.1}  [{:016x}]",
+            pattern, mats.len(), t.kind, mats[0].rows, mats[0].cols, many[0], many[1], many[2], many[3], hash(&bits));
     }
     Ok(())
 }
