@@ -9,6 +9,7 @@ mod expert;
 mod flags;
 mod saved;
 mod gguf;
+mod lcdump;
 mod head_check;
 mod loader;
 mod moe;

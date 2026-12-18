@@ -638,6 +638,7 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
         let (checked, bad) = engine.cache.audit(engine.gpu, engine.model, |il, m| &layers[il].experts[m])?;
         eprintln!("audit after the prompt: {bad} of {checked} cached expert matrices differ from their source");
     }
+    crate::lcdump::next_file();
     // the reply decodes with the attention ring's unused rows lent to the expert cache
     engine.kv_lend()
 }

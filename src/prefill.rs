@@ -594,6 +594,14 @@ impl Engine<'_> {
             let mut clock = std::time::Instant::now();
             if il > 0 {
                 done[il - 1].synchronize()?;
+            } else {
+                // A block's first layer: the previous block's last expert layers may still be running (no block ends with
+                // a synchronisation, and an intermediate block skips layer 39's experts, so nothing waited for layer
+                // 38's). Their slots stop being protected at the `begin` below, and the copies of this layer and the
+                // next one's fetch-ahead (a side stream) overwrote them under the running kernels: layer 39's keys and
+                // values of whole prompt blocks came out different from run to run (2026-12-18, ADA_LC_DUMP).
+                done[LAYERS - 2].synchronize()?;
+                done[LAYERS - 1].synchronize()?;
             }
             lap(0, &mut clock);
             self.cache.begin();

@@ -1310,10 +1310,17 @@ impl<'g> Engine<'g> {
                 // this token's key and value into the cache: the GPU ring and the host tier
                 let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
                 self.run("kv_put", 1, 128, &[Arg::Ptr(s.b.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), Arg::I32(1), Arg::I32(kv_round8())])?;
+                let dump = self.dump_pos();
+                if let Some(p) = dump {
+                    crate::lcdump::put_mem("mixed", p, il, s.mixed.ptr, D * 4)?;
+                }
                 let (list, n) = match qsa {
                     Some(x) => self.qsa_step(x, pos, il)?,
                     None => (0, pos + 1),
                 };
+                if let (Some(p), true) = (dump, list != 0) {
+                    crate::lcdump::put_mem("list", p, il, list, QSA_TOP * 4)?;
+                }
                 // Every cell up to pos (then pos < window, so slot = cell), or the kept ones: gathered from both tiers
                 // when the host holds some, else listed.
                 let (keys, values, cells) = match (list, host) {
@@ -1347,6 +1354,9 @@ impl<'g> Engine<'g> {
                     &[Arg::Ptr(s.xn.ptr), Arg::I32(512), Arg::Ptr(keys), Arg::Ptr(values), Arg::Ptr(cells), Arg::I32(n as i32), Arg::I32(per as i32), Arg::F32(0.0625), Arg::Ptr(s.attn.ptr)],
                 )?;
                 self.each("attn_combine", 16 * 256, &[Arg::Ptr(s.attn.ptr), Arg::I32(chunks as i32), Arg::Ptr(s.gate.ptr)])?;
+                if let Some(p) = dump {
+                    crate::lcdump::put_mem("attn", p, il, s.gate.ptr, 4096 * 4)?;
+                }
                 self.each("gate_mul", 4096, &[Arg::Ptr(s.gate.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(4096)])?;
                 out.mul(s.gate.ptr, s.block.ptr)
             }
@@ -1815,6 +1825,10 @@ impl<'g> Engine<'g> {
 
     /// Runs layer `il` on the residual. `ffn` can be false for the last layer of a prompt token that needs no output.
     pub fn layer(&mut self, il: usize, ffn: bool) -> Res<()> {
+        let dump = self.dump_pos();
+        if dump == Some(self.prompt_end) {
+            self.dump_state(il, self.prompt_end)?;
+        }
         self.sequence_half(il)?;
         if ffn {
             // While the GPU works on the first half, fetch the experts guessed for the second.
@@ -1824,6 +1838,47 @@ impl<'g> Engine<'g> {
                 self.cache.prefetch(self.gpu, self.model, il, [&l.experts[0], &l.experts[1], &l.experts[2]], &g[..k])?;
             }
             self.expert_half(il)?;
+        }
+        if let Some(pos) = dump {
+            crate::lcdump::put_mem("res", pos, il, self.s.res.ptr, WIDE * 4)?;
+        }
+        Ok(())
+    }
+
+    /// ADA_LC_DUMP: the position of the token in flight when it is one of the first decoding tokens to dump.
+    pub(crate) fn dump_pos(&self) -> Option<usize> {
+        if !crate::lcdump::on() || self.tokens.is_empty() {
+            return None;
+        }
+        let pos = self.tokens.len() - 1;
+        (pos >= self.prompt_end && pos < self.prompt_end + crate::lcdump::tokens()).then_some(pos)
+    }
+
+    /// ADA_LC_DUMP: hashes of layer `il`'s cache state as the prompt left it (see src/lcdump.rs).
+    fn dump_state(&self, il: usize, pos: usize) -> Res<()> {
+        use crate::lcdump::{put_hashes, put_mem_hashes};
+        self.gpu.sync()?;
+        match &self.layers[il].mix {
+            Mix::Delta { history, state, .. } => {
+                put_mem_hashes("dstate", pos, il, state.ptr, state.bytes, state.bytes)?;
+                put_mem_hashes("dhist", pos, il, history.ptr, history.bytes, history.bytes)?;
+            }
+            Mix::Attention { keys, values, host, qsa, .. } => {
+                let ring = pos.min(self.window);
+                put_mem_hashes("keys", pos, il, keys.ptr, ring * 1024, 1024 * 1024)?;
+                put_mem_hashes("values", pos, il, values.ptr, ring * 1024, 1024 * 1024)?;
+                if let Some(h) = host {
+                    // SAFETY: page-locked host rows written by the GPU, which has finished (synced above).
+                    let k = unsafe { std::slice::from_raw_parts(h._keys.as_ptr(), pos * 2 * KV_ROW) };
+                    let v = unsafe { std::slice::from_raw_parts(h._values.as_ptr(), pos * 2 * KV_ROW) };
+                    put_hashes("hostk", pos, il, k, 1024 * 2 * KV_ROW);
+                    put_hashes("hostv", pos, il, v, 1024 * 2 * KV_ROW);
+                }
+                if let Some(x) = qsa {
+                    put_mem_hashes("pooled", pos, il, x.pooled.ptr, pos / QSA_POOL * x.pooled.bytes / (self.context / QSA_POOL), 256 * x.pooled.bytes / (self.context / QSA_POOL))?;
+                    put_mem_hashes("qring", pos, il, x.ring.ptr, x.ring.bytes, x.ring.bytes)?;
+                }
+            }
         }
         Ok(())
     }
