@@ -9,23 +9,26 @@ use std::io::Read;
 use std::time::Instant;
 
 const USAGE: &str = "ada run MODEL \"prompt\" [-n N] [--temp T] [--raw]   generate text
-ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada check-replay MODEL       force MTP rejections around the KV ring boundary\nada check-prefill MODEL TEXT  block prompt processing against one token at a time\nada verify-model MODEL DIR     every layer against llama.cpp (tools/refdump.cpp)
+ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada check-replay MODEL       force MTP rejections around the KV ring boundary\nada check-prefill MODEL TEXT  block prompt processing against one token at a time\nada verify-model MODEL DIR     every layer against llama.cpp (captured from llama.cpp)
+ada doctor MODEL.gguf           the hardware found and the settings ada will use
 ada inspect MODEL.gguf          what is in a model (give the first file of a split one)
 ada check-quant MODEL.gguf     decode every tensor and compare with ggml, bit for bit
 ada load MODEL.gguf            time loading the weights from disk into GPU memory
 ada tokenize MODEL.gguf        read text on stdin, print token ids
 ada probe [FILE]               hardware limits (FILE is read for the disk test)
 ada verify[-packed] MODEL      check the expert kernels against ggml, layer by layer
-ada verify-moe MODEL DIR       run the whole MoE block on inputs captured from llama.cpp (tools/refdump.cpp)
+ada verify-moe MODEL DIR       run the whole MoE block on inputs captured from llama.cpp (captured from llama.cpp)
 ada profile MODEL              time single expert kernels
 ada bench[-packed] MODEL       time the expert part of one decoded token";
 
+#[cfg(feature = "ggml-check")]
 extern "C" {
     fn ggml_quantize_init(kind: u32);
     fn ggml_get_type_traits(kind: u32) -> *const Traits;
 }
 
 /// The start of ggml's `struct ggml_type_traits`.
+#[cfg(feature = "ggml-check")]
 #[repr(C)]
 struct Traits {
     name: *const u8,
@@ -60,7 +63,13 @@ fn inspect(path: &str) -> Res<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "ggml-check"))]
+fn check_quant(_: &str) -> Res<()> {
+    Err("check-quant compares with ggml: build with --features ggml-check (needs GGML_LIB, the directory of libggml-base)".into())
+}
+
 /// Compares this engine's decoders with ggml's on real tensor data (at most `LIMIT` values of each tensor).
+#[cfg(feature = "ggml-check")]
 fn check_quant(path: &str) -> Res<()> {
     const LIMIT: usize = 4 << 20;
     let m = Model::open(path)?;
@@ -197,6 +206,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "serve" => {
             let gpu = Gpu::new()?;
             let model = Model::open(need()?)?;
+            crate::auto::report(&model, run::context());
             let tokenizer = Tokenizer::load(&model)?;
             let mut engine = crate::engine::Engine::load(&gpu, &model, run::context(), run::cache_bytes())?;
             // the system-prompt state an earlier run saved, if it still fits this model, binary and settings
@@ -233,6 +243,10 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "check-prefill" => run::check_prefill(need()?, args.get(2).ok_or("give a prompt")?),
         "verify-model" => run::verify(need()?, args.get(2).ok_or("give the capture directory")?),
         "inspect" => inspect(need()?),
+        "doctor" => {
+            crate::auto::report(&Model::open(need()?)?, run::context());
+            Ok(())
+        }
         "check-quant" => check_quant(need()?),
         "load" => load(need()?),
         "tokenize" => tokenize(need()?),

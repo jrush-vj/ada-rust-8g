@@ -1,3 +1,4 @@
+mod auto;
 mod blas;
 mod cache;
 mod commands;
@@ -30,5 +31,6 @@ mod vision;
 mod weights;
 
 fn main() -> cuda::Res<()> {
+    auto::apply_defaults();
     commands::run(std::env::args().skip(1).collect())
 }

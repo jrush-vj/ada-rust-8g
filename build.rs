@@ -37,46 +37,72 @@ fn tables(header: &str) -> String {
     out
 }
 
+/// The CUDA toolkit: CUDA_PATH, else the directory above `nvcc` on PATH, else the usual install places.
+fn cuda_root() -> String {
+    if let Ok(p) = env::var("CUDA_PATH") {
+        return p;
+    }
+    if let Ok(out) = Command::new("sh").args(["-c", "command -v nvcc"]).output() {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(root) = PathBuf::from(&p).parent().and_then(|b| b.parent()) {
+            if !p.is_empty() {
+                return root.display().to_string();
+            }
+        }
+    }
+    for p in ["/usr/local/cuda", "/opt/cuda"] {
+        if PathBuf::from(p).join("bin/nvcc").exists() {
+            return p.into();
+        }
+    }
+    panic!("CUDA toolkit not found: install it or set CUDA_PATH");
+}
+
+/// The GPU architecture to compile for: ADA_CUDA_ARCH (e.g. sm_89), else the installed GPU's (nvidia-smi), else sm_89.
+fn cuda_arch() -> String {
+    if let Ok(a) = env::var("ADA_CUDA_ARCH") {
+        return a;
+    }
+    let cap = Command::new("nvidia-smi").args(["--query-gpu=compute_cap", "--format=csv,noheader"]).output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().replace('.', ""))
+        .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()));
+    match cap {
+        Some(c) if c.parse::<u32>().unwrap_or(0) >= 80 => format!("sm_{c}"),
+        Some(c) => panic!("GPU compute capability {c} is below 8.0: ada needs an RTX 30 series or newer"),
+        None => "sm_89".into(),
+    }
+}
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/opt/cuda".into());
-    let ggml = env::var("GGML_LIB").unwrap_or_else(|_| format!("{}/llama-builds/qwen4/lib", env::var("HOME").unwrap()));
-    let ggml_src = env::var("GGML_SRC").unwrap_or_else(|_| format!("{}/src/llama-qwen4/ggml", env::var("HOME").unwrap()));
+    let cuda = cuda_root();
+    let arch = cuda_arch();
 
-    // Optional, CLI-only tracing. Normal builds do not require CUPTI.
-    if env::var_os("CARGO_FEATURE_ACTIVITY").is_some() {
-        let obj = out.join("activity.o");
-        run(Command::new("g++").args(["-std=c++17", "-O2", "-fPIC", "-c", "tools/activity.cpp", "-I"])
-            .arg(format!("{cuda}/include")).arg("-o").arg(&obj));
-        run(Command::new("ar").arg("rcs").arg(out.join("libactivity.a")).arg(obj));
-        println!("cargo:rustc-link-search=native={}", out.display());
-        println!("cargo:rustc-link-lib=static=activity");
-        println!("cargo:rustc-link-lib=cupti");
-        println!("cargo:rustc-link-lib=stdc++");
-        println!("cargo:rerun-if-changed=tools/activity.cpp");
-    }
-
-    // GPU kernels: Ada only (sm_89), loaded at run time through the driver API.
+    // GPU kernels, built for this machine's GPU and loaded at run time through the driver API.
     run(Command::new(format!("{cuda}/bin/nvcc"))
-        .args(["-arch=sm_89", "-O3", "--use_fast_math", "-fatbin", "-I", "kernels", "-I"])
-        .arg(format!("{ggml_src}/src"))
-        .arg("-I")
-        .arg(format!("{ggml_src}/include"))
+        .args(["-O3", "--use_fast_math", "-fatbin", "-I", "kernels"])
+        .arg(format!("-arch={arch}"))
         .arg("kernels/expert.cu")
         .arg("-o")
         .arg(out.join("kernels.fatbin")));
 
-    let header = std::fs::read_to_string(format!("{ggml_src}/src/ggml-common.h")).expect("ggml-common.h");
+    // ggml's codebooks (kernels/ggml-common.h, MIT) as Rust statics.
+    let header = std::fs::read_to_string("kernels/ggml-common.h").expect("kernels/ggml-common.h");
     std::fs::write(out.join("tables.rs"), tables(&header)).unwrap();
 
-    // libggml-base is the reference the decoders are checked against; the engine itself does not decode with it.
-    println!("cargo:rustc-link-search=native={ggml}");
-    println!("cargo:rustc-link-lib=ggml-base");
-    println!("cargo:rustc-link-search=native=/usr/lib");
+    // Optional: `ada check-quant` compares every decoder with ggml's own (libggml-base from GGML_LIB).
+    if env::var_os("CARGO_FEATURE_GGML_CHECK").is_some() {
+        let ggml = env::var("GGML_LIB").expect("--features ggml-check needs GGML_LIB, the directory of libggml-base");
+        println!("cargo:rustc-link-search=native={ggml}");
+        println!("cargo:rustc-link-lib=ggml-base");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{ggml}");
+    }
     println!("cargo:rustc-link-lib=cuda");
     println!("cargo:rustc-link-search=native={cuda}/lib64");
+    println!("cargo:rustc-link-search=native={cuda}/targets/x86_64-linux/lib");
     println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{ggml}");
     println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=ADA_CUDA_ARCH");
 }
