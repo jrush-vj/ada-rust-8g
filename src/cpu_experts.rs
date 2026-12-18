@@ -139,6 +139,94 @@ unsafe fn q4k_dot<const N: usize>(row: *const u8, nb: usize, xs: &[*const f32; M
     }
 }
 
+/// 32 weights (unsigned codes in `q`) times N inputs at `off`: w = dv * q + mv, the first 16 with (dv0, mv0), the last
+/// 16 with (dv1, mv1).
+#[inline(always)]
+unsafe fn acc32<const N: usize>(q: __m256i, dv0: __m256, mv0: __m256, dv1: __m256, mv1: __m256, off: usize,
+                                xs: &[*const f32; MAX_T], a: &mut [__m256; N], c: &mut [__m256; N]) {
+    let f = |v: __m128i| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v));
+    let (l, h) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+    let w0 = _mm256_fmadd_ps(dv0, f(l), mv0);
+    let w1 = _mm256_fmadd_ps(dv0, f(_mm_srli_si128::<8>(l)), mv0);
+    let w2 = _mm256_fmadd_ps(dv1, f(h), mv1);
+    let w3 = _mm256_fmadd_ps(dv1, f(_mm_srli_si128::<8>(h)), mv1);
+    for t in 0..N {
+        let x = xs[t].add(off);
+        a[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), a[t]);
+        c[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x.add(8)), c[t]);
+        a[t] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x.add(16)), a[t]);
+        c[t] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x.add(24)), c[t]);
+    }
+}
+
+/// Rows of `nb` Q5_K blocks times N inputs (the Q4_K layout plus a fifth bit per weight in qh).
+#[inline(always)]
+unsafe fn q5k_dot<const N: usize>(row: *const u8, nb: usize, xs: &[*const f32; MAX_T], out: &mut [f32; MAX_T]) {
+    let m4 = _mm256_set1_epi8(0x0f);
+    let one = _mm256_set1_epi8(1);
+    let mut a = [_mm256_setzero_ps(); N];
+    let mut c = [_mm256_setzero_ps(); N];
+    for k in 0..nb {
+        let b = row.add(176 * k);
+        let (d, dmin) = (f16(b), f16(b.add(2)));
+        let sc: [u8; 12] = (b.add(4) as *const [u8; 12]).read_unaligned();
+        let qh = _mm256_loadu_si256(b.add(16) as *const __m256i);
+        for g in 0..4 {
+            let q = _mm256_loadu_si256(b.add(48 + 32 * g) as *const __m256i);
+            for high in 0..2 {
+                let j = 2 * g + high;
+                let (s, m) = k4_scale_min(j, &sc);
+                let dv = _mm256_set1_ps(d * s as f32);
+                let mv = _mm256_set1_ps(-(dmin * m as f32));
+                let nib = if high == 0 { _mm256_and_si256(q, m4) } else { _mm256_and_si256(_mm256_srli_epi16::<4>(q), m4) };
+                let bit = _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(j as i32)), one);
+                let q5 = _mm256_or_si256(nib, _mm256_slli_epi16::<4>(bit));
+                acc32::<N>(q5, dv, mv, dv, mv, 256 * k + 32 * j, xs, &mut a, &mut c);
+            }
+        }
+    }
+    for t in 0..N {
+        out[t] = hsum(_mm256_add_ps(a[t], c[t]));
+    }
+}
+
+/// Rows of `nb` Q6_K blocks times N inputs (ql: 4 low bits, qh: 2 high bits, int8 scale per 16 weights, offset 32).
+#[inline(always)]
+unsafe fn q6k_dot<const N: usize>(row: *const u8, nb: usize, xs: &[*const f32; MAX_T], out: &mut [f32; MAX_T]) {
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(3);
+    let mut a = [_mm256_setzero_ps(); N];
+    let mut c = [_mm256_setzero_ps(); N];
+    for k in 0..nb {
+        let b = row.add(210 * k);
+        let d = f16(b.add(208));
+        let scales = b.add(192) as *const i8;
+        for half in 0..2 {
+            let ql = b.add(64 * half);
+            let qh = _mm256_loadu_si256(b.add(128 + 32 * half) as *const __m256i);
+            let la = _mm256_loadu_si256(ql as *const __m256i);
+            let lb = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+            let hi = |shift: i32| _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(shift)), m3));
+            let parts = [
+                _mm256_or_si256(_mm256_and_si256(la, m4), hi(0)),
+                _mm256_or_si256(_mm256_and_si256(lb, m4), hi(2)),
+                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(la), m4), hi(4)),
+                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(lb), m4), hi(6)),
+            ];
+            for (p, q) in parts.into_iter().enumerate() {
+                let s0 = d * *scales.add(8 * half + 2 * p) as f32;
+                let s1 = d * *scales.add(8 * half + 2 * p + 1) as f32;
+                let (dv0, dv1) = (_mm256_set1_ps(s0), _mm256_set1_ps(s1));
+                let (mv0, mv1) = (_mm256_set1_ps(-32.0 * s0), _mm256_set1_ps(-32.0 * s1));
+                acc32::<N>(q, dv0, mv0, dv1, mv1, 256 * k + 128 * half + 32 * p, xs, &mut a, &mut c);
+            }
+        }
+    }
+    for t in 0..N {
+        out[t] = hsum(_mm256_add_ps(a[t], c[t]));
+    }
+}
+
 thread_local! {
     static ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -151,8 +239,16 @@ unsafe fn generic_dot(kind: Kind, row: *const u8, cols: usize, n: usize, xs: &[*
         w.resize(cols, 0.0);
         quant::decode(kind, std::slice::from_raw_parts(row, bytes), &mut w);
         for t in 0..n {
-            let x = std::slice::from_raw_parts(xs[t], cols);
-            out[t] = w.iter().zip(x).map(|(a, b)| a * b).sum();
+            let (mut a, mut c) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let mut i = 0;
+            while i + 16 <= cols {
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(w.as_ptr().add(i)), _mm256_loadu_ps(xs[t].add(i)), a);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(w.as_ptr().add(i + 8)), _mm256_loadu_ps(xs[t].add(i + 8)), c);
+                i += 16;
+            }
+            let mut sum = hsum(_mm256_add_ps(a, c));
+            while i < cols { sum += w[i] * *xs[t].add(i); i += 1; }
+            out[t] = sum;
         }
     });
 }
@@ -227,6 +323,8 @@ unsafe fn dot_n<const N: usize>(kind: Kind, row: *const u8, cols: usize, xs: &[*
     match kind {
         Kind::Iq4Xs => iq4xs_dot::<N>(row, cols / 256, xs, out),
         Kind::Q4K => q4k_dot::<N>(row, cols / 256, xs, out),
+        Kind::Q5K => q5k_dot::<N>(row, cols / 256, xs, out),
+        Kind::Q6K => q6k_dot::<N>(row, cols / 256, xs, out),
         _ => generic_dot(kind, row, cols, N, xs, out),
     }
 }
@@ -583,11 +681,15 @@ pub fn bench(path: &str) -> crate::cuda::Res<()> {
             ExpertJob { mats: std::array::from_fn(|m| (ids[m].0, store[ids[m].1].as_ptr())), w: wt }
         }).collect()
     };
-    // accuracy: layer 0, 3 tokens, every expert chosen by every token but token 1 skips expert 2
-    {
+    // accuracy: the first layer of each format mix, 3 tokens, every expert chosen by every token but token 1 skips expert 2
+    let mut mixes = Vec::new();
+    for layer in 0..40 {
+        let k = experts[layer * per_layer].map(|m| m.0);
+        if mixes.contains(&k) { continue; }
+        mixes.push(k);
         let n = 3;
         let mut wr = || 0.3f32;
-        let jobs = job_of(0, n, &|j, t| !(j == 2 && t == 1), &mut wr);
+        let jobs = job_of(layer, n, &|j, t| !(j == 2 && t == 1), &mut wr);
         let pool = Pool::new(&[], Duration::from_micros(10));
         // SAFETY: x and out outlive the run.
         pool.run(Arc::new(unsafe { Job::new(n, x.as_ptr(), out.as_mut_ptr(), jobs.clone()) }));
@@ -617,7 +719,7 @@ pub fn bench(path: &str) -> crate::cuda::Res<()> {
             }
             worst = worst.max((diff / norm).sqrt());
         }
-        println!("3 tokens x 6 experts: relative error vs f64 {worst:.2e}");
+        println!("layer {layer} ({:?}/{:?}/{:?}), 3 tokens x 6 experts: relative error vs f64 {worst:.2e}", k[0], k[1], k[2]);
     }
     // speed
     let all = worker_cpus();

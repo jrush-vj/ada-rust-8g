@@ -89,6 +89,38 @@ template<int F> struct ExpertRead<NativeExpert<F>> {
                 v[j+4] = d*int((q.y >> (8*j + sh)) & 15u) - m;
             }
             return 1.0f;
+        } else if constexpr (F == 13) {
+            // 176-byte blocks (8-byte aligned): d, dmin, 12 scale bytes, 32 bytes of fifth bits, 128 bytes of nibbles.
+            const uint2 h0 = *reinterpret_cast<const uint2 *>(b), h1 = *reinterpret_cast<const uint2 *>(b + 8);
+            auto s = [&](int i) { const int k = 4 + i; return k < 8 ? byte8(h0, k) : byte8(h1, k - 8); };
+            const int scale = sub<4 ? s(sub)&63 : (s(sub+4)&15) | ((s(sub-4)>>6)<<4);
+            const int minval = sub<4 ? s(sub+4)&63 : (s(sub+4)>>4) | ((s(sub)>>6)<<4);
+            const float d = __half2float(__ushort_as_half((unsigned short) (h0.x & 0xffffu)))*scale;
+            const float m = __half2float(__ushort_as_half((unsigned short) (h0.x >> 16)))*minval;
+            const uint2 q = *reinterpret_cast<const uint2 *>(b + 48 + (sub/2)*32 + off);
+            const uint2 qh = *reinterpret_cast<const uint2 *>(b + 16 + off);
+            const int sh = 4*(sub%2);
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                v[j] = d*int(((q.x >> (8*j + sh)) & 15u) | (((qh.x >> (8*j + sub)) & 1u) << 4)) - m;
+                v[j+4] = d*int(((q.y >> (8*j + sh)) & 15u) | (((qh.y >> (8*j + sub)) & 1u) << 4)) - m;
+            }
+            return 1.0f;
+        } else if constexpr (F == 14) {
+            // 210-byte blocks are only 2-byte aligned: 16-bit loads.
+            const int h = sub/4, part = sub%4;
+            const float d = fp16(b+208) * int(reinterpret_cast<const int8_t *>(b+192)[lane/2]);
+            const unsigned short *lo = reinterpret_cast<const unsigned short *>(b + h*64 + (part%2)*32 + off);
+            const unsigned short *hi = reinterpret_cast<const unsigned short *>(b + 128 + h*32 + off);
+            const uint32_t l0 = lo[0] | (uint32_t(lo[1]) << 16), l1 = lo[2] | (uint32_t(lo[3]) << 16);
+            const uint32_t c0 = hi[0] | (uint32_t(hi[1]) << 16), c1 = hi[2] | (uint32_t(hi[3]) << 16);
+            const int ls = 4*(part/2), hs = 2*part;
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                v[j] = d * (int(((l0 >> (8*j + ls)) & 15u) | (((c0 >> (8*j + hs)) & 3u) << 4)) - 32);
+                v[j+4] = d * (int(((l1 >> (8*j + ls)) & 15u) | (((c1 >> (8*j + hs)) & 3u) << 4)) - 32);
+            }
+            return 1.0f;
         }
 #endif
         if constexpr (F == 23) {

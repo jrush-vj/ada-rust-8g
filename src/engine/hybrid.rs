@@ -9,6 +9,7 @@
 use super::*;
 use crate::cpu_experts::{ExpertJob, Job, Pool};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use crate::quant::Kind;
 use std::sync::Arc;
 
 /// ADA_HYBRID (default on; ADA_HYBRID=0 turns it off): MTP checks compute missed experts on the CPU (needs the union kernels,
@@ -17,9 +18,22 @@ use std::sync::Arc;
 /// Default since 2026-12-18: MTP 49.6/55.1/55.5 against plain 46.6/40.9/45.1 tok/s; replies match plain decoding as often
 /// as the GPU-only union does (prompt 7 of token_match has
 /// near-ties that either path flips now and then; mean KL 6.8e-5 against plain).
+/// By default only when every routed expert's format has a vector CPU kernel (IQ4_XS, Q4_K, Q5_K, Q6_K): the other
+/// formats decode row by row on the CPU, slower than plain decoding (GSQ IQ3/IQ2: a 2-token check cost 2.6 plain steps,
+/// 2026-12-18). ADA_HYBRID=1 forces it on for any format.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::flags::is("ADA_HYBRID", "0") && !crate::flags::is("ADA_NATIVE_UNION", "0"))
+        && (crate::flags::is("ADA_HYBRID", "1") || !SLOW_FORMAT.load(Relaxed))
+}
+
+static SLOW_FORMAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called for each routed expert tensor at load (before the first check).
+pub(crate) fn note_format(kind: Kind) {
+    if !matches!(kind, Kind::Iq4Xs | Kind::Q4K | Kind::Q5K | Kind::Q6K) {
+        SLOW_FORMAT.store(true, Relaxed);
+    }
 }
 
 /// ADA_HYBRID_PCIE: the fraction of a layer's misses sent over PCIe instead (Strata starts at 0.15).

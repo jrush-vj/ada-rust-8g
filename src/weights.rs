@@ -29,7 +29,7 @@ fn k4_scale_min(j: usize, q: &[u8]) -> (f32, f32) {
 /// None for formats that are not "small integer times scale".
 fn bytes_form(kind: Kind) -> Option<usize> {
     match kind {
-        Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::Iq4Xs => Some(32),
+        Kind::Q4_0 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::Iq4Xs => Some(32),
         Kind::Q6K => Some(16),
         _ => None,
     }
@@ -197,6 +197,14 @@ fn convert(kind: Kind, data: &[u8], q: &mut [i8], scales: &mut [f32], offsets: &
             Kind::Q8_0 => {
                 s[0] = half(b, 0);
                 q.iter_mut().zip(&b[2..34]).for_each(|(o, &v)| *o = v as i8);
+            }
+            // Q4_0 (d * (q - 8)) is exactly the 8-bit form with values q - 8.
+            Kind::Q4_0 => {
+                s[0] = half(b, 0);
+                for j in 0..16 {
+                    q[j] = (b[2 + j] & 0xf) as i8 - 8;
+                    q[j + 16] = (b[2 + j] >> 4) as i8 - 8;
+                }
             }
             Kind::Q4K | Kind::Q5K => {
                 let (d, min) = (half(b, 0), half(b, 2));

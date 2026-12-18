@@ -637,7 +637,7 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[
 /// ADA_PLAIN_CHECK (default on; 0 = off): plain steps of greedy MTP decoding run as 1-token checks (see the decode loop).
 fn plain_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::flags::is("ADA_PLAIN_CHECK", "0"))
+    *ON.get_or_init(|| !crate::flags::is("ADA_PLAIN_CHECK", "0")) && crate::engine::hybrid::on()
 }
 
 /// Prompt pieces shorter than this go one token at a time (ADA_STEP_BELOW).

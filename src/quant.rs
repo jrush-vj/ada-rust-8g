@@ -14,6 +14,7 @@ pub enum Kind {
     F32,
     F16,
     Bf16,
+    Q4_0,
     Q8_0,
     Q4K,
     Q5K,
@@ -35,6 +36,7 @@ impl Kind {
         Some(match id {
             0 => F32,
             1 => F16,
+            2 => Q4_0,
             8 => Q8_0,
             12 => Q4K,
             13 => Q5K,
@@ -57,6 +59,7 @@ impl Kind {
         match self {
             F32 => 0,
             F16 => 1,
+            Q4_0 => 2,
             Q8_0 => 8,
             Q4K => 12,
             Q5K => 13,
@@ -79,6 +82,7 @@ impl Kind {
         match self {
             F32 => (1, 4),
             F16 | Bf16 => (1, 2),
+            Q4_0 => (32, 18),
             Q8_0 => (32, 34),
             Iq4Nl => (32, 18),
             Q4K => (256, 144),
@@ -126,8 +130,22 @@ pub fn signs7(i: u32) -> u32 {
 }
 
 /// Eight codebook magnitudes with their sign bits, times a scale.
-#[inline]
+#[inline(always)]
 fn signed8(out: &mut [f32], magnitudes: [u8; 8], signs: u32, d: f32) {
+    #[cfg(target_feature = "avx2")]
+    {
+        use std::arch::x86_64::*;
+        assert!(out.len() >= 8);
+        // SAFETY: AVX2 is enabled for this build; out has 8 values.
+        unsafe {
+            let m = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(magnitudes))));
+            let bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            let neg = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(signs as i32), bit), bit);
+            let sign = _mm256_castsi256_ps(_mm256_slli_epi32::<31>(_mm256_srli_epi32::<31>(neg)));
+            _mm256_storeu_ps(out.as_mut_ptr(), _mm256_xor_ps(_mm256_mul_ps(m, _mm256_set1_ps(d)), sign));
+        }
+    }
+    #[cfg(not(target_feature = "avx2"))]
     for j in 0..8 {
         let v = d * magnitudes[j] as f32;
         out[j] = if signs & (1 << j) != 0 { -v } else { v };
@@ -162,6 +180,14 @@ fn block(kind: Kind, b: &[u8], y: &mut [f32]) {
             let d = half(b, 0);
             for (o, &q) in y.iter_mut().zip(&b[2..34]) {
                 *o = (q as i8) as f32 * d;
+            }
+        }
+        Kind::Q4_0 => {
+            let d = half(b, 0);
+            for j in 0..16 {
+                let q = b[2 + j];
+                y[j] = d * ((q & 0xf) as i32 - 8) as f32;
+                y[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
             }
         }
         Kind::Iq4Nl => {

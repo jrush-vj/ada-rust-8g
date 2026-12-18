@@ -627,6 +627,7 @@ impl<'g> Engine<'g> {
                     return Err(format!("incompatible expert layout in {}", t.name).into());
                 }
                 largest = largest.max(t.bytes / 256);
+                hybrid::note_format(t.kind);
             }
             let expert_run = [
                 gpu.kernel(&format!("in_ada_{}", suffix(experts[0].kind)?))?,

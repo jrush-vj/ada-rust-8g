@@ -20,7 +20,7 @@ impl Arm {
 
 fn min_drafts() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| crate::flags::var("ADA_SPEC_MIN").and_then(|v| v.parse().ok()).unwrap_or(1usize).min(3))
+    *N.get_or_init(|| crate::flags::var("ADA_SPEC_MIN").and_then(|v| v.parse().ok()).unwrap_or(if crate::engine::hybrid::on() { 1usize } else { 0 }).min(3))
 }
 
 #[derive(Default)]
