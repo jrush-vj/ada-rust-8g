@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 pub(crate) mod mtp;
 pub(crate) mod kv_pages;
+pub(crate) mod hybrid;
 
 pub(crate) const D: usize = 2048;
 pub(crate) const HC: usize = 4;

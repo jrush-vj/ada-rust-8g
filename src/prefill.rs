@@ -754,6 +754,12 @@ impl Engine<'_> {
         self.routed.record(&main)?;
         self.routed.wait_in(&self.copier)?;
         b.logits.read_async(&mut self.pinned, n * 256 * 4, &self.copier)?;
+        // ADA_HYBRID=1: missed experts of a check run on the CPU, which needs the input too (engine/hybrid.rs)
+        let hybrid = self.mtp_check && (2..=4).contains(&n) && self.layers[il].expert_two.is_some()
+            && !crate::flags::has("ADA_TWO_OFF") && crate::engine::hybrid::on();
+        if hybrid {
+            self.hybrid_read_x(&b.mixed, n)?;
+        }
         if ahead > 0 {
             GUESS.with(|g| -> Res<()> {
                 let mut g = g.borrow_mut();
@@ -827,6 +833,13 @@ impl Engine<'_> {
             TAIL_SKIPPED.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
         }
         lap(1, &mut clock);
+        if hybrid {
+            let bufs = crate::engine::hybrid::Bufs { mixed: b.mixed.ptr, moe: b.moe.ptr, h: b.h.ptr, tables: b.tables.ptr, scores: b.scores.ptr };
+            self.hybrid_union(il, n, &routes, &scores, bufs)?;
+            lap(3, &mut clock);
+            self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])?;
+            return Ok(n);
+        }
         self.cache.begin();
         let l = &self.layers[il];
         let (h0, m0) = (self.cache.hits, self.cache.misses);

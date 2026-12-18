@@ -581,6 +581,51 @@ impl Cache {
         Ok((out, mask))
     }
 
+    /// MTP checks with CPU experts (engine/hybrid.rs): the slots of expert `e`'s three matrices when all are in VRAM,
+    /// counted as hits and kept until the next `begin`; None (nothing changed) when any is missing.
+    pub fn hit_expert(&mut self, layer: usize, e: usize) -> Option<[u64; 3]> {
+        let mut slots = [0usize; 3];
+        for (m, s) in slots.iter_mut().enumerate() {
+            *s = self.slot_of((layer as u32, m as u32, e as u32))?;
+        }
+        let mut out = [0u64; 3];
+        for m in 0..3 {
+            self.used[slots[m]] = self.clock;
+            self.often[(layer * 3 + m) * 256 + e] += 1;
+            out[m] = self.addr(slots[m]);
+        }
+        self.hits += 3;
+        Some(out)
+    }
+
+    /// An expert computed outside the GPU: counted as used (popularity) and as three misses.
+    pub fn note_elsewhere(&mut self, layer: usize, e: usize) {
+        for m in 0..3 {
+            self.often[(layer * 3 + m) * 256 + e] += 1;
+        }
+        self.misses += 3;
+    }
+
+    /// Slots for `ids` (all three matrices each), what is missing sent on the miss lane beside the main stream (join
+    /// with `wait_misses`). As `get_union_split`: the caller has waited for the layer's router read.
+    pub fn fetch_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize]) -> Res<Vec<[u64; 3]>> {
+        let mut misses = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for &e in ids {
+            let mut s = [0u64; 3];
+            for (m, t) in tensors.iter().enumerate() {
+                s[m] = self.lookup_key(model, layer, m, t, e, &mut misses)?;
+            }
+            out.push(s);
+        }
+        if !misses.is_empty() {
+            self.ahead_done.wait_in(&self.miss.stream)?;
+            self.transfer(gpu, MISS, &mut misses)?;
+            self.miss_done.record(&self.miss.stream)?;
+        }
+        Ok(out)
+    }
+
     /// Whether all three matrices of expert `e` of a layer are in VRAM.
     pub fn is_cached(&self, layer: usize, e: usize) -> bool {
         (0..3).all(|m| self.slot_of((layer as u32, m as u32, e as u32)).is_some())
@@ -966,27 +1011,32 @@ impl Cache {
         let mut out = [[0u64; 8]; 3];
         for (m, t) in tensors.iter().enumerate() {
             for (i, &e) in ids.iter().enumerate() {
-                let key = (layer as u32, m as u32, e as u32);
-                let id = (layer * 3 + m) * 256 + e;
-                self.often[id] += 1;
-                if let Some(slot) = self.slot_of(key) {
-                    self.used[slot] = self.clock;
-                    out[m][i] = self.addr(slot);
-                    self.hits += 1;
-                    continue;
-                }
-                self.misses += 1;
-                // Not one handed out since `begin`; among a random sample the stalest, with credit for being popular.
-                let slot = self.victim().ok_or("the expert cache is too small for one block")?;
-                self.detach(slot);
-                self.attach(key, slot);
-                self.used[slot] = self.clock;
-                out[m][i] = self.addr(slot);
-                let (p, n) = self.raw(model, t, layer, m, e);
-                misses.push((t.kind, p as usize, n, out[m][i]));
+                out[m][i] = self.lookup_key(model, layer, m, t, e, misses)?;
             }
         }
         Ok(out)
+    }
+
+    /// One matrix of `lookup`.
+    fn lookup_key(&mut self, model: &Model, layer: usize, m: usize, t: &Tensor, e: usize, misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<u64> {
+        let key = (layer as u32, m as u32, e as u32);
+        let id = (layer * 3 + m) * 256 + e;
+        self.often[id] += 1;
+        if let Some(slot) = self.slot_of(key) {
+            self.used[slot] = self.clock;
+            self.hits += 1;
+            return Ok(self.addr(slot));
+        }
+        self.misses += 1;
+        // Not one handed out since `begin`; among a random sample the stalest, with credit for being popular.
+        let slot = self.victim().ok_or("the expert cache is too small for one block")?;
+        self.detach(slot);
+        self.attach(key, slot);
+        self.used[slot] = self.clock;
+        let at = self.addr(slot);
+        let (p, n) = self.raw(model, t, layer, m, e);
+        misses.push((t.kind, p as usize, n, at));
+        Ok(at)
     }
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.

@@ -460,6 +460,9 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 let laps: Vec<String> = crate::prefill::CPU_NS.iter().map(|c| format!("{:.2}", c.swap(0, Relaxed) as f64 / 1e6 / n)).collect();
                 let (mi, hi) = (crate::prefill::SMALL_MISSES.swap(0, Relaxed), crate::prefill::SMALL_HITS.swap(0, Relaxed));
                 let skipped = crate::prefill::TAIL_SKIPPED.swap(0, Relaxed);
+                if crate::engine::hybrid::on() {
+                    eprintln!("  {}", crate::engine::hybrid::report(n));
+                }
                 eprintln!("  check CPU per step (ms): wait for router, route, cache lookups (incl. sending misses), launch: {}; expert matrices missed {:.1} of {:.1} per step; ADA_TAIL_SKIP left out {:.1} experts per step", laps[..4].join(" / "), mi as f64 / n, (mi + hi) as f64 / n, skipped as f64 / n);
             }
         }
