@@ -3,7 +3,7 @@
 # ada-rust-8g
 
 **A 35B mixture-of-experts LLM at 60+ tok/s on an 8 GB laptop GPU.**
-<br>Written from scratch in Rust + CUDA. No llama.cpp fork, no lower quality.
+<br>Written from scratch in Rust + CUDA. No llama.cpp fork, no lower quality. One command to install.
 
 ![Rust](https://img.shields.io/badge/Rust-engine-b7410e?logo=rust&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-kernels-76b900?logo=nvidia&logoColor=white)
@@ -79,7 +79,7 @@ A 128K-token prompt on Q4_K_XL takes ada **~1.5 minutes**; Vibed takes **~13 min
 
 ## Same output, not just fast
 
-- **Greedy replies are word-for-word identical** to plain decoding across builds (`bench/token_match.py`, 8/8 prompts on IQ4_XS and Q4_K_XL).
+- **Greedy replies are word-for-word identical** to plain decoding across builds (8/8 test prompts on IQ4_XS and Q4_K_XL).
 - **Drafts are proposals only:** the main model checks every token, so MTP changes speed, never text.
 - **Long-context runs are deterministic:** five-needle retrieval is 5/5 and byte-identical at 20K–120K.
 - **Quant decoders match ggml bit for bit** (`ada check-quant`), and the CPU expert kernels match an f64 reference to about 3e-7.
@@ -93,23 +93,39 @@ A 128K-token prompt on Q4_K_XL takes ada **~1.5 minutes**; Vibed takes **~13 min
 | RAM | 24 GB DDR5 |
 | Disk | NVMe SSD (expert overflow, embedding table) |
 
-## Build and run
+## Install
 
 ```sh
-# needs CUDA, Rust, an AVX2 CPU, and a built llama.cpp checkout (ggml's codebooks at build time, libggml-base as a reference)
-export GGML_SRC=~/src/llama.cpp/ggml GGML_LIB=~/src/llama.cpp/build/bin
-tools/extract_decoders.sh
-cargo build --release
-
-# OpenAI-compatible server on :8095 (models: qwen4-ada, qwen4-ada-mtp)
-ADA_NATIVE_EXPERTS=1 ADA_MTP=1 ADA_DIRECT_PIN=1 ADA_GPU_GREEDY=1 \
-  target/release/ada serve /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf 127.0.0.1:8095
+curl -fsSL https://raw.githubusercontent.com/jrush-vj/ada-rust-8g/main/install.sh | bash
 ```
 
-Benchmarks: `bench/engine_bench.py` (decode + 15K prefill), `bench/ctx_bench.py` (needle retrieval), `bench/token_match.py` (exact replies). Raw results are in [`bench/results/`](bench/results); engineering notes are in [`CHECKPOINT.md`](CHECKPOINT.md) and [`docs/`](docs).
+The installer checks the driver, GPU, AVX2, CUDA and Rust (it installs Rust for your user if it's missing), builds ada for *your* GPU, and puts `ada` in `~/.local/bin`. Add `--service /path/to/model.gguf` to also run it as a systemd user service.
+
+| Needs | |
+|---|---|
+| OS | Linux x86_64 |
+| GPU | NVIDIA, compute 8.0+ (RTX 30 series or newer), 8 GB VRAM recommended |
+| CPU | AVX2 |
+| RAM | 24 GB recommended for Qwen4-35B-A3B IQ4_XS (less works, with experts streaming from disk) |
+| Software | NVIDIA driver, CUDA toolkit (`nvcc`) |
+
+## Run
+
+```sh
+ada doctor Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf          # what ada found on this machine and will use
+ada serve  Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf 127.0.0.1:8095
+```
+
+Any OpenAI-compatible client works against `http://127.0.0.1:8095/v1` (model `qwen4-ada-mtp`, or `qwen4-ada` for plain decoding).
+
+No tuning needed. The expert cache sizes itself to free VRAM, experts are pinned in RAM up to what's available, and CPU expert workers use the cores present. For long prompts, set `ADA_CONTEXT=131072` (or `262144`).
 
 ## Credits
 
-- IQ block decoders and codebooks come from **ggml** (MIT, © the ggml authors), extracted at build time.
+- IQ block decoders and codebooks (`kernels/ggml-common.h`, `kernels/iq_decode.cuh`) come from **ggml** (MIT, © the ggml authors).
 - The hybrid expert dispatch follows **Strata**'s `expert_pool_dispatch_multi` (MIT).
 - The model graph follows llama.cpp's `qwen4exp` implementation.
+
+## License
+
+[MIT](LICENSE)
