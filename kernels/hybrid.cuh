@@ -20,3 +20,15 @@ extern "C" __global__ void wait_flag(volatile unsigned int * flag, unsigned int 
     }
     __threadfence_system();
 }
+
+// Doorbell (ADA_DOORBELL): the router's scores (na floats) and the experts' input (nb floats, may be 0) written straight
+// to mapped host memory, then flag[0] = seq once both are visible to the CPU, which spins on it (no copy-engine copy,
+// no event). One block.
+extern "C" __global__ void to_host_flag(const float * __restrict__ a, int na, float * da, const float * __restrict__ b, int nb,
+                                        float * db, volatile unsigned int * flag, unsigned int seq) {
+    for (int i = threadIdx.x; i < na / 4; i += blockDim.x) ((float4 *) da)[i] = ((const float4 *) a)[i];
+    for (int i = threadIdx.x; i < nb / 4; i += blockDim.x) ((float4 *) db)[i] = ((const float4 *) b)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) flag[0] = seq;
+}

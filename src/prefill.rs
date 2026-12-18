@@ -383,9 +383,17 @@ impl Engine<'_> {
         // the same with a Q6_K up matrix (UD-IQ4_XS); ADA_MIXN6=0 keeps the unfused path
         if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
             if !crate::flags::has("ADA_MIXN_OFF") && !crate::flags::is("ADA_MIXN6", "0") {
-                self.run("mix_down_n", 4 * 33, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::I32(260), Arg::F32(EPS), Arg::I32(n as i32)])?;
-                let up = if compact { "mix_up_compact_n" } else { "mix_up_six_n" };
-                return self.run(up, 256, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
+                // ADA_MIXN_V2=0: the first versions (a row a warp, a warp per output column)
+                let v2 = !crate::flags::is("ADA_MIXN_V2", "0");
+                let (down, blocks) = if v2 { ("mix_down_n2", 4 * 17) } else { ("mix_down_n", 4 * 33) };
+                self.run(down, blocks, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::I32(260), Arg::F32(EPS), Arg::I32(n as i32)])?;
+                let (up, blocks) = match (compact, v2) {
+                    (true, true) => ("mix_up_compact_lanes", 32),
+                    (false, true) => ("mix_up_six_lanes", 32),
+                    (true, false) => ("mix_up_compact_n", 256),
+                    (false, false) => ("mix_up_six_n", 256),
+                };
+                return self.run(up, blocks, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
             }
         }
         if half_dense() && n > 8 && !crate::flags::has("ADA_MIX_OLD") {
@@ -456,7 +464,9 @@ impl Engine<'_> {
                         base => base + ((il - il / 4) * one * 4) as u64,
                     };
                     let keep = if save == 0 { 0 } else { self.check_n as i32 - 1 };
-                    self.run("delta_rows_b", 64, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
+                    // ADA_DELTA_C=1: MTP checks with 4 threads a state row (measured no faster: the state traffic sets the pace)
+                    let (kernel, blocks) = if self.mtp_check && n <= 4 && crate::flags::is("ADA_DELTA_C", "1") { ("delta_rows_c", 128) } else { ("delta_rows_b", 64) };
+                    self.run(kernel, blocks, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
                 }
                 self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
                 self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
@@ -767,14 +777,21 @@ impl Engine<'_> {
         if ahead > 0 {
             self.mm(b, &self.layers[il + 1].router, b.mixed.ptr, D, b.keys.ptr, n)?;
         }
-        self.routed.record(&main)?;
-        self.routed.wait_in(&self.copier)?;
-        b.logits.read_async(&mut self.pinned, n * 256 * 4, &self.copier)?;
         // ADA_HYBRID=1: missed experts of a check run on the CPU, which needs the input too (engine/hybrid.rs)
-        let hybrid = self.mtp_check && (2..=4).contains(&n) && self.layers[il].expert_two.is_some()
+        // (a 1-token check too when the union kernels have a 1-token shape: plain steps of MTP decoding, ADA_PLAIN_CHECK)
+        let hybrid = self.mtp_check && self.layers[il].expert_two.as_ref().is_some_and(|s| (2..=4).contains(&n) || (n == 1 && s.len() == 4))
             && !crate::flags::has("ADA_TWO_OFF") && crate::engine::hybrid::on();
-        if hybrid {
-            self.hybrid_read_x(&b.mixed, n)?;
+        // the doorbell (engine/hybrid.rs doorbell) in place of the copier's reads
+        let bell = hybrid && ahead == 0 && crate::engine::hybrid::doorbell();
+        if bell {
+            self.doorbell_ring(b.logits.ptr, b.mixed.ptr, n)?;
+        } else {
+            self.routed.record(&main)?;
+            self.routed.wait_in(&self.copier)?;
+            b.logits.read_async(&mut self.pinned, n * 256 * 4, &self.copier)?;
+            if hybrid {
+                self.hybrid_read_x(&b.mixed, n)?;
+            }
         }
         if ahead > 0 {
             GUESS.with(|g| -> Res<()> {
@@ -793,9 +810,16 @@ impl Engine<'_> {
         self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
         let mut clock = std::time::Instant::now();
-        self.landed.synchronize()?;
+        crate::cuda::gap_mark(2);
+        let rung;
+        let logits: &[f32] = if bell {
+            rung = self.doorbell_wait(n)?;
+            &rung
+        } else {
+            self.landed.synchronize()?;
+            self.pinned.floats(n * 256)
+        };
         lap(0, &mut clock);
-        let logits = self.pinned.floats(n * 256);
         let mut scores = vec![0f32; n * 8];
         let mut routes = Vec::with_capacity(n);
         for (t, row) in logits.chunks_exact(256).enumerate() {
@@ -850,8 +874,8 @@ impl Engine<'_> {
         }
         lap(1, &mut clock);
         if hybrid {
-            let bufs = crate::engine::hybrid::Bufs { mixed: b.mixed.ptr, moe: b.moe.ptr, h: b.h.ptr, tables: b.tables.ptr, scores: b.scores.ptr };
-            self.hybrid_union(il, n, &routes, &scores, bufs)?;
+            let bufs = crate::engine::hybrid::Bufs { mixed: b.mixed.ptr, moe: b.moe.ptr, h: b.h.ptr, tables: b.tables.ptr };
+            self.hybrid_union(il, n, &routes, &scores, bufs, ahead)?;
             lap(3, &mut clock);
             self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])?;
             return Ok(n);
@@ -926,7 +950,7 @@ impl Engine<'_> {
             self.ring.send(self.gpu, wt, &weights)?;
             let table = |i: usize| Arg::Ptr(tab + (i * 32 * 8) as u64);
             let shapes = self.layers[il].expert_two.as_ref().expect("checked");
-            let (gu, down) = &shapes[if shapes.len() == 1 { 0 } else { n-2 }];
+            let (gu, down) = &shapes[match shapes.len() { 1 => 0, 3 => n - 2, _ => n - 1 }];
             let gate = |count: usize, order: u64| -> Res<()> {
                 if count == 0 { return Ok(()); }
                 gu.launch(crate::engine::union_blocks(gu, count).0, 256, &[table(0), table(1), table(2), table(3),
@@ -951,6 +975,13 @@ impl Engine<'_> {
         }
         lap(3, &mut clock);
         self.each("add_gated_b", n * D, &[Arg::Ptr(b.moe.ptr), Arg::Ptr(b.sd.ptr), Arg::Ptr(b.pick.ptr), Arg::Ptr(b.block.ptr), Arg::I32(n as i32)])?;
+        self.check_prefetch(il, n, ahead)?;
+        Ok(n)
+    }
+
+    /// ADA_CHECK_AHEAD: up to `ahead` uncached experts of the next layer that its router, applied to this layer's input,
+    /// ranks best, fetched behind this layer's misses (the next layer's `begin` waits for them).
+    pub(crate) fn check_prefetch(&mut self, il: usize, n: usize, ahead: usize) -> Res<()> {
         if ahead > 0 {
             // the guesses in rank order across the tokens (best ranks first), uncached ones only
             let guess = GUESS.with(|g| g.borrow().as_ref().map(|p| p.floats(n * 256).to_vec())).unwrap_or_default();
@@ -970,7 +1001,7 @@ impl Engine<'_> {
                 self.cache.prefetch_after_misses(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &want)?;
             }
         }
-        Ok(n)
+        Ok(())
     }
 
     fn expert_tail(&mut self, b: &Batch, il: usize, n: usize) -> Res<()> {
@@ -1120,6 +1151,7 @@ impl Engine<'_> {
     }
 
     fn run_block(&mut self, b: &Batch, tokens: &[u32], need_last: bool) -> Res<()> {
+        crate::cuda::gap_mark(9);
         let n = tokens.len();
         let pos = self.tokens.len();
         // this block's per-layer embeddings, unless the previous block started them: read from the file while the
@@ -1166,6 +1198,7 @@ impl Engine<'_> {
             && crate::flags::is("ADA_COMBINE_RMS", "1");
         let mut pending = false;
         for il in 0..LAYERS {
+            crate::cuda::gap_mark(1);
             if self.layers[il].ple.is_some() {
                 self.ple_block(b, il, pos, n)?;
             }
@@ -1187,6 +1220,7 @@ impl Engine<'_> {
                 if !pending { self.combine_block(b, n)?; }
             }
         }
+        crate::cuda::gap_mark(10);
         self.check_rows = n;
         Ok(())
     }

@@ -531,7 +531,9 @@ fn worker(i: usize, cpu: usize, sh: Arc<Shared>) {
 /// ADA_HYBRID_CPUS: the CPUs of the workers (default 2,4,6,8,10,12,13,14,15: one thread on each P-core but the
 /// first, and one E-core cluster, as Strata's 9 workers; the calling thread works too).
 pub fn worker_cpus() -> Vec<usize> {
-    let s = crate::flags::var("ADA_HYBRID_CPUS").unwrap_or("2,4,6,8,10,12,13,14,15");
+    // default: one thread on each P-core but the first and every E-core (13; 2026-12-18 both E-core clusters measured
+    // 0.6-1 ms faster per check than one, the P-cores' second threads slower)
+    let s = crate::flags::var("ADA_HYBRID_CPUS").unwrap_or("2,4,6,8,10,12,13,14,15,16,17,18,19");
     s.split(',').filter_map(|v| v.trim().parse().ok()).collect()
 }
 

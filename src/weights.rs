@@ -419,10 +419,19 @@ fn mv_l1() -> bool {
 }
 
 /// The L1 kernels `base`1..4 when ADA_MV_L1 is on, used from `from` inputs on (measured per format, 2026-12-18:
-/// Q8_0 from 1, compact Q4_K/Q5_K/IQ4_XS from 2, Q6_K never; ADA_MV_L1=all: every format from 1).
+/// Q8_0 and compact Q4_K/Q5_K/IQ4_XS from 1, compact Q6_K (the output head) from 3; ADA_MV_L1=all: every format from 1).
 fn l1_kernels(gpu: &Gpu, base: &str, from: usize) -> Res<Option<([Kernel; 4], usize)>> {
+    if let Some(rr) = mv_rr() {
+        return Ok(Some((many(gpu, &base.replace("_l", &format!("_r{rr}_")))?, 1)));
+    }
     if !mv_l1() || from > 4 { return Ok(None); }
     Ok(Some((many(gpu, base)?, from)))
+}
+
+/// ADA_MV_RR=1|2|8 (experiment): every L1 product from 1 input on, RR rows a warp whatever the height.
+fn mv_rr() -> Option<usize> {
+    static RR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *RR.get_or_init(|| crate::flags::var("ADA_MV_RR").and_then(|v| v.parse().ok()).filter(|v| [1, 2, 8].contains(v)))
 }
 
 fn mv_blocks() -> usize {
@@ -510,7 +519,7 @@ impl Matrix {
                 };
                 Matrix {
                     integer, data: Data::Six { q: upload(&words)?, hi: upload(&hi)?, scales }, cols, rows,
-                    run: gpu.kernel(&mv)?, run_many: many(gpu, batch)?, l1: if compact { l1_kernels(gpu, "mv_compact_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 5 })? } else { None },
+                    run: gpu.kernel(&mv)?, run_many: many(gpu, batch)?, l1: if compact { l1_kernels(gpu, "mv_compact_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 3 })? } else { None },
                     expand: gpu.kernel(expand)?, expand_half: gpu.kernel(expand_half)?,
                 }
             } else if matches!(t.kind, Kind::Q4K | Kind::Q5K | Kind::Iq4Xs) {
@@ -532,7 +541,7 @@ impl Matrix {
                         cols,
                         rows,
                         run: gpu.kernel("mv_nibc")?,
-                        run_many: many(gpu, "mv_nibc_n")?, l1: l1_kernels(gpu, "mv_nibc_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 2 })?,
+                        run_many: many(gpu, "mv_nibc_n")?, l1: l1_kernels(gpu, "mv_nibc_l", if crate::flags::is("ADA_MV_L1", "all") { 1 } else { 1 })?,
                         expand: gpu.kernel("dequant_nibc")?, expand_half: gpu.kernel("dequant_nibc_h")?,
                     });
                 }
@@ -710,8 +719,8 @@ impl Matrix {
         }
         let (blocks, shared, run) = match &self.l1 {
             Some((kernels, _)) if l1 => {
-                // a warp per 4 rows of a tall matrix, per row of a short one (the kernels' choice)
-                let per_warp = if self.rows >= 1024 { 4 } else { 1 };
+                // a warp per row, per 2 rows of the output head (the kernels' choice)
+                let per_warp = mv_rr().unwrap_or(if matches!(self.data, Data::Six { .. }) && self.rows >= 1024 { 2 } else { 1 });
                 (self.rows.div_ceil(8 * per_warp).min(1024) as u32, 0, &kernels[n - 1])
             }
             _ => (self.rows.div_ceil(8).min(mv_blocks()) as u32, self.mv_shared(n, true), &self.run_many[n - 1]),

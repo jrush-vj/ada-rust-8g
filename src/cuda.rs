@@ -149,6 +149,41 @@ impl Stream {
     }
 }
 
+/// ADA_GAPS=1 (diagnosis): timed events on the main stream at tagged points; `gap_report` gives the GPU time between
+/// each mark and the one before it, summed by the later mark's tag (idle time shows up in the segment it ends).
+pub static GAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAP_MARKS: std::sync::Mutex<Vec<(u8, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn gap_mark(tag: u8) {
+    if !GAPS.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    let mut e = std::ptr::null_mut();
+    // SAFETY: out-parameter; a timed event on the default stream.
+    unsafe {
+        cuEventCreate(&mut e, 0);
+        cuEventRecord(e, std::ptr::null_mut());
+    }
+    GAP_MARKS.lock().unwrap().push((tag, e as usize));
+}
+
+/// (tag, total ms) for the segments ending at each tag since the last report; segments across a report are dropped.
+pub fn gap_report() -> Res<Vec<(u8, f64)>> {
+    // SAFETY: no arguments.
+    check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")?;
+    let marks: Vec<(u8, usize)> = GAP_MARKS.lock().unwrap().drain(..).collect();
+    let mut by = [0f64; 256];
+    for w in marks.windows(2) {
+        let mut ms = 0f32;
+        // SAFETY: both events were recorded and have completed.
+        unsafe { cuEventElapsedTime(&mut ms, w[0].1 as Handle, w[1].1 as Handle) };
+        by[w[1].0 as usize] += ms as f64;
+    }
+    for (_, e) in &marks {
+        // SAFETY: created above, not used again.
+        unsafe { cuEventDestroy_v2(*e as Handle) };
+    }
+    Ok(by.iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(t, v)| (t as u8, *v)).collect())
+}
+
 /// A point in a stream that another stream can wait for.
 pub struct Event(Handle);
 

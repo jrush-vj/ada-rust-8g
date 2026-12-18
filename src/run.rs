@@ -364,11 +364,23 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
                 else { want };
             if arm == 0 {
-                let choice = if greedy { engine.greedy_step(next)? } else {
-                    engine.sample_step(next, &mut sampler, o, &mut logits)?
+                // ADA_PLAIN_CHECK (default on): a plain step of MTP decoding runs as a 1-token check (the check's kernels,
+                // its missed experts on the CPU), then fills the draft layer's row as a lookup step does
+                let choice = if greedy && !copy && plain_check() {
+                    let mut ids = [0u32; 4];
+                    engine.mtp_check(&[next], &mut scores, Some(&mut ids))?;
+                    let prev = engine.mtp.as_ref().expect("MTP on").h_prev.ptr;
+                    engine.mtp_fill(next, prev, pos)?;
+                    engine.mtp_set_h(engine.verifier.as_ref().expect("verification on").hk.ptr)?;
+                    ids[0]
+                } else {
+                    let c = if greedy { engine.greedy_step(next)? } else {
+                        engine.sample_step(next, &mut sampler, o, &mut logits)?
+                    };
+                    if !copy { engine.mtp_advance(next)?; }
+                    c
                 };
                 if !copy {
-                    engine.mtp_advance(next)?;
                     engine.gpu.sync()?;
                     controller.observe(0, 0, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
                 }
@@ -620,6 +632,12 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[
         100.0 * engine.cache.hits as f64 / (engine.cache.hits + engine.cache.misses).max(1) as f64
     );
     Ok(())
+}
+
+/// ADA_PLAIN_CHECK (default on; 0 = off): plain steps of greedy MTP decoding run as 1-token checks (see the decode loop).
+fn plain_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::flags::is("ADA_PLAIN_CHECK", "0"))
 }
 
 /// Prompt pieces shorter than this go one token at a time (ADA_STEP_BELOW).
@@ -930,6 +948,8 @@ pub fn check_cost(path: &str) -> Res<()> {
         for n in 1..=4usize {
             let (mut check_ms, mut draft_ms, mut kept, mut width) = (0.0, 0.0, 0usize, 0usize);
             let _ = crate::engine::hybrid::report(1.0);
+            crate::cuda::GAPS.store(round == 1 && crate::flags::has("ADA_GAPS"), std::sync::atomic::Ordering::Relaxed);
+            let _ = crate::cuda::gap_report();
             if timing && round == 1 { let _ = crate::cuda::kernel_times(); crate::cuda::KERNEL_TIMING.store(true, std::sync::atomic::Ordering::Relaxed); }
             for _ in 0..reps {
                 let pos = engine.tokens.len();
@@ -962,6 +982,11 @@ pub fn check_cost(path: &str) -> Res<()> {
                 println!("check width {n} (mean {:.2} tokens): check {:.2} ms = {:.2} plain steps, drafts {:.2} ms, {:.2} tokens kept a step",
                     width as f64 / r, check_ms / r, check_ms / r / single, draft_ms / r, kept as f64 / r);
                 if let Some(line) = crate::engine::hybrid::report(r) { println!("  {line}"); }
+                if crate::flags::has("ADA_GAPS") {
+                    let names = ["", "add+combine", "mix/attn/router/shared", "host round trip", "hit experts", "wait CPU", "", "", "", "between checks", "check tail"];
+                    let parts: Vec<String> = crate::cuda::gap_report()?.iter().map(|(t, ms)| format!("{} {:.2}", names.get(*t as usize).unwrap_or(&"?"), ms / r)).collect();
+                    println!("  GPU ms per step ending at: {}", parts.join(", "));
+                }
             }
             if timing && round == 1 {
                 crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -637,7 +637,7 @@ FEW_KERNELS(ada_iq1_m, Iq1m)
         union_down<Dec, NT, RB>(w, h, wt, out, n);                                                               \
     }
 #define UNION_ALL(name, Dec) \
-    UNION_RB(2, x, 2, name, Dec) UNION_RB(3, x, 2, name, Dec) UNION_RB(4, x, 2, name, Dec) \
+    UNION_RB(1, x, 2, name, Dec) UNION_RB(1, y, 4, name, Dec) UNION_RB(2, x, 2, name, Dec) UNION_RB(3, x, 2, name, Dec) UNION_RB(4, x, 2, name, Dec) \
     UNION_RB(2, y, 4, name, Dec) UNION_RB(3, y, 4, name, Dec) UNION_RB(4, y, 4, name, Dec)
 
 // MTP checks on native GGUF blocks: the union of up to 4 tokens' experts, each read once.

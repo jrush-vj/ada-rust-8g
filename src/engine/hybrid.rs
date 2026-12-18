@@ -46,6 +46,23 @@ struct Hybrid {
     flag_dev: u64,
     seq: u32,
     wait: Kernel,
+    /// Doorbell: the router scores (4 x 256 floats) then a counter, written by the GPU (to_host_flag); its device
+    /// address, the last value rung, and the kernel.
+    bell: Pinned,
+    bell_dev: u64,
+    bell_seq: u32,
+    to_host: Kernel,
+    /// A layer's expert tables and weights, read by a copy kernel over PCIe (not the copy engine, which may be busy
+    /// with a 1.7 MB expert for many microseconds), and its device address.
+    stage: Pinned,
+    stage_dev: u64,
+}
+
+/// ADA_DOORBELL (default on; 0 = off): a check's router scores and expert input reach the CPU through a kernel writing
+/// mapped host memory and a counter the CPU spins on, instead of a copy on the copier stream and an event.
+pub(crate) fn doorbell() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::flags::is("ADA_DOORBELL", "0"))
 }
 
 /// ADA_HYBRID_ASYNC=1: the CPU experts run on the workers alone while this thread queues the GPU's next work, which
@@ -70,7 +87,18 @@ fn with<R>(gpu: &Gpu, f: impl FnOnce(&mut Hybrid) -> Res<R>) -> Res<R> {
             let mut flag = Pinned::new(64)?;
             flag.slice().fill(0);
             let flag_dev = flag.device_ptr()?;
+            let mut bell = Pinned::new(crate::cpu_experts::MAX_T * 256 * 4 + 64)?;
+            bell.slice().fill(0);
+            let bell_dev = bell.device_ptr()?;
+            let stage = Pinned::new(4096)?;
+            let stage_dev = stage.device_ptr()?;
             *h = Some(Hybrid {
+                stage,
+                stage_dev,
+                bell,
+                bell_dev,
+                bell_seq: 0,
+                to_host: gpu.kernel("to_host_flag")?,
                 pool: Pool::new(&cpus, crate::cpu_experts::spin_time()),
                 x: Pinned::new(crate::cpu_experts::MAX_T * D * 4)?,
                 out,
@@ -92,7 +120,6 @@ pub(crate) struct Bufs {
     pub moe: u64,
     pub h: u64,
     pub tables: u64,
-    pub scores: u64,
 }
 
 impl Engine<'_> {
@@ -101,9 +128,39 @@ impl Engine<'_> {
         with(self.gpu, |h| mixed.read_async(&mut h.x, n * D * 4, &self.copier))
     }
 
+    /// Doorbell: queues the copy of the router scores (n x 256 at `logits`) and the experts' input (n x D at `mixed`)
+    /// to page-locked memory on the main stream, followed by the counter.
+    pub(crate) fn doorbell_ring(&self, logits: u64, mixed: u64, n: usize) -> Res<()> {
+        with(self.gpu, |h| {
+            h.bell_seq = h.bell_seq.wrapping_add(1).max(1);
+            let flag = h.bell_dev + (crate::cpu_experts::MAX_T * 256 * 4) as u64;
+            let x_dev = h.x.device_ptr()?;
+            h.to_host.launch(1, 512, &[Arg::Ptr(logits), Arg::I32((n * 256) as i32), Arg::Ptr(h.bell_dev),
+                Arg::Ptr(mixed), Arg::I32((n * D) as i32), Arg::Ptr(x_dev), Arg::Ptr(flag), Arg::I32(h.bell_seq as i32)])
+        })
+    }
+
+    /// Waits (spinning) for the last `doorbell_ring` and returns the n x 256 router scores.
+    pub(crate) fn doorbell_wait(&self, n: usize) -> Res<Vec<f32>> {
+        with(self.gpu, |h| {
+            // SAFETY: the counter lies in page-locked memory owned by `h`, written by the GPU.
+            let flag = unsafe { &*(h.bell.as_ptr().add(crate::cpu_experts::MAX_T * 256 * 4) as *const std::sync::atomic::AtomicU32) };
+            let started = std::time::Instant::now();
+            let mut spins = 0u32;
+            while flag.load(std::sync::atomic::Ordering::Acquire) != h.bell_seq {
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(5) {
+                    return Err("the GPU did not ring the doorbell".into());
+                }
+            }
+            Ok(h.bell.floats(n * 256).to_vec())
+        })
+    }
+
     /// The routed experts of a check of n tokens (routes and scores per token) into b.moe, split as above. The router
     /// read (scores and input) has landed.
-    pub(crate) fn hybrid_union(&mut self, il: usize, n: usize, routes: &[[usize; 8]], scores: &[f32], b: Bufs) -> Res<()> {
+    pub(crate) fn hybrid_union(&mut self, il: usize, n: usize, routes: &[[usize; 8]], scores: &[f32], b: Bufs, ahead: usize) -> Res<()> {
         let started = std::time::Instant::now();
         if async_mode() {
             let gave_up = with(self.gpu, |h| Ok(h.flag.floats(2)[1].to_bits()))?;
@@ -143,9 +200,12 @@ impl Engine<'_> {
         // the last misses in routing order (the lowest ranks) go over PCIe
         let share = ((pcie_share() * missed.len() as f32).round() as usize).min(missed.len());
         let (cpu, pcie) = missed.split_at(missed.len() - share);
+        // their slots now, their copies after the hits' first kernel is queued (the host's copy calls stay off the GPU's path)
+        let mut copies = Vec::new();
         if !pcie.is_empty() {
             let pids: Vec<usize> = pcie.iter().map(|&i| ids[i]).collect();
-            let slots = self.cache.fetch_split(self.gpu, self.model, il, tensors, &pids)?;
+            let (slots, misses) = self.cache.assign_split(self.model, il, tensors, &pids)?;
+            copies = misses;
             gpu.extend(slots.into_iter().zip(pcie.iter().map(|&i| w[i])));
         }
         let mut jobs: Vec<ExpertJob> = Vec::with_capacity(cpu.len());
@@ -175,24 +235,47 @@ impl Engine<'_> {
                 weights[4 * i..4 * i + 4].copy_from_slice(wt);
                 tables[6 * 32 + i] = i as u64;
             }
-            self.ring.send(self.gpu, b.tables, &tables[..6 * 32 + e])?;
-            self.ring.send(self.gpu, b.scores, &weights)?;
+            // tables and weights in one copy: the weights right after the 7 tables
+            let wt_at = b.tables + (7 * 32 * 8) as u64;
+            // SAFETY: plain f32 values viewed as bytes.
+            let wbytes = unsafe { std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), weights.len() * 4) };
+            // SAFETY: plain u64 values viewed as bytes.
+            let tbytes = unsafe { std::slice::from_raw_parts(tables.as_ptr().cast::<u8>(), tables.len() * 8) };
+            if crate::flags::is("ADA_TABLE_DMA", "1") {
+                self.ring.send_all(self.gpu, b.tables, &[tbytes, wbytes])?;
+            } else {
+                // SAFETY: the previous layer's copy kernel ran before this layer's router read landed (stream order), so
+                // nothing still reads the stage.
+                let src = with(self.gpu, |h| {
+                    let s = h.stage.slice();
+                    s[..tbytes.len()].copy_from_slice(tbytes);
+                    s[tbytes.len()..tbytes.len() + wbytes.len()].copy_from_slice(wbytes);
+                    Ok(h.stage_dev)
+                })?;
+                let words = (tbytes.len() + wbytes.len()) / 4;
+                self.each("copy_f32", words, &[Arg::Ptr(src), Arg::Ptr(b.tables), Arg::I32(words as i32)])?;
+            }
             let table = |i: usize| Arg::Ptr(b.tables + (i * 32 * 8) as u64);
             let shapes = self.layers[il].expert_two.as_ref().ok_or("ADA_HYBRID needs the union kernels")?;
-            let (gu, down) = &shapes[if shapes.len() == 1 { 0 } else { n - 2 }];
+            let (gu, down) = &shapes[match shapes.len() { 1 => 0, 3 => n - 2, _ => n - 1 }];
             let order = b.tables + (6 * 32 * 8) as u64;
             let gate = |first: usize, count: usize| -> Res<()> {
                 if count == 0 { return Ok(()); }
                 gu.launch(crate::engine::union_blocks(gu, count).0, 256, &[table(0), table(1), table(2), table(3),
                     Arg::Ptr(b.mixed), Arg::Ptr(b.h), Arg::I32(count as i32), Arg::I32(n as i32), Arg::Ptr(order + (first * 8) as u64)])
             };
+            crate::cuda::gap_mark(3);
             gate(0, hits)?;
             if e > hits {
+                self.cache.send_split(self.gpu, std::mem::take(&mut copies))?;
                 self.cache.wait_misses()?;
                 gate(hits, e - hits)?;
             }
-            down.launch(crate::engine::union_blocks(gu, e).1, 256, &[table(4), table(5), Arg::Ptr(b.h), Arg::Ptr(b.scores), Arg::Ptr(b.moe), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            down.launch(crate::engine::union_blocks(gu, e).1, 256, &[table(4), table(5), Arg::Ptr(b.h), Arg::Ptr(wt_at), Arg::Ptr(b.moe), Arg::I32(e as i32), Arg::I32(n as i32)])?;
+            crate::cuda::gap_mark(4);
         }
+        // next-layer guesses (ADA_CHECK_AHEAD) go on the link now, while the CPU works
+        self.check_prefetch(il, n, ahead)?;
         STATS[4].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         if jobs.is_empty() {
             return Ok(());
@@ -225,6 +308,7 @@ impl Engine<'_> {
             Ok((h.out_dev, h.add))
         })?;
         STATS[3].fetch_add(cpu_start.elapsed().as_nanos() as u64, Relaxed);
+        crate::cuda::gap_mark(5);
         if e > 0 {
             add.launch(((n * D) as u32).div_ceil(256), 256, &[Arg::Ptr(b.moe), Arg::Ptr(out_dev), Arg::I32((n * D) as i32)])
         } else {

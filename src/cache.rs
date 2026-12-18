@@ -606,9 +606,10 @@ impl Cache {
         self.misses += 3;
     }
 
-    /// Slots for `ids` (all three matrices each), what is missing sent on the miss lane beside the main stream (join
-    /// with `wait_misses`). As `get_union_split`: the caller has waited for the layer's router read.
-    pub fn fetch_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize]) -> Res<Vec<[u64; 3]>> {
+    /// Slots for `ids` (all three matrices each), what is missing assigned but not sent yet (`send_split` sends it on
+    /// the miss lane beside the main stream; join with `wait_misses`). As `get_union_split`: the caller has waited for
+    /// the layer's router read.
+    pub fn assign_split(&mut self, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize]) -> Res<(Vec<[u64; 3]>, Vec<(Kind, usize, usize, u64)>)> {
         let mut misses = Vec::new();
         let mut out = Vec::with_capacity(ids.len());
         for &e in ids {
@@ -618,12 +619,17 @@ impl Cache {
             }
             out.push(s);
         }
+        Ok((out, misses))
+    }
+
+    /// The copies of what `assign_split` found missing, on the miss lane (join with `wait_misses`).
+    pub fn send_split(&mut self, gpu: &Gpu, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
         if !misses.is_empty() {
             self.ahead_done.wait_in(&self.miss.stream)?;
             self.transfer(gpu, MISS, &mut misses)?;
             self.miss_done.record(&self.miss.stream)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Whether all three matrices of expert `e` of a layer are in VRAM.

@@ -18,6 +18,11 @@ impl Arm {
     }
 }
 
+fn min_drafts() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| crate::flags::var("ADA_SPEC_MIN").and_then(|v| v.parse().ok()).unwrap_or(1usize).min(3))
+}
+
 #[derive(Default)]
 pub struct Controller {
     arms: [Arm; 5],
@@ -28,14 +33,17 @@ pub struct Controller {
 impl Controller {
     pub fn choose(&mut self, lookup: bool) -> usize {
         let count = if lookup { 5 } else { 4 };
-        if let Some(i) = (0..count).find(|&i| self.arms[i].trials < 2) {
+        // ADA_SPEC_MIN: the fewest drafts an MTP step makes (default 1: with checks this cheap a plain step never pays
+        // when a draft is kept even 1 time in 6; 0 restores the plain-step arm)
+        let lo = min_drafts();
+        if let Some(i) = (lo..count).find(|&i| self.arms[i].trials < 2) {
             return i;
         }
         if self.steps % 32 == 0 {
-            return (self.steps / 32) % count;
+            return lo + (self.steps / 32) % (count - lo);
         }
-        if self.current >= count { self.current = 0; }
-        let best = (0..count).max_by(|&a, &b|
+        if self.current >= count || self.current < lo { self.current = lo; }
+        let best = (lo..count).max_by(|&a, &b|
             self.arms[a].throughput().total_cmp(&self.arms[b].throughput())).unwrap();
         if self.arms[best].throughput() > 1.05 * self.arms[self.current].throughput() {
             self.current = best;

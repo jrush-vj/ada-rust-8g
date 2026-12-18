@@ -233,6 +233,63 @@ extern "C" __global__ void __launch_bounds__(128) delta_rows_b(float * __restric
     for (int i = 0; i < 16; ++i) ((float4 *) srow)[i] = s[i];
 }
 
+// delta_rows_b for MTP checks (count <= 4): a state row held by 4 threads (32 columns each), twice the threads of
+// delta_rows_b for more loads in flight; all the tokens' inputs copied to shared memory first. 128 threads = 32 rows
+// of one head; 128 blocks. Sums in a different order from delta_rows_b's.
+extern "C" __global__ void __launch_bounds__(128) delta_rows_c(float * __restrict__ state, const float * __restrict__ qkv,
+                                                              const float * __restrict__ gates, float * __restrict__ out, int count,
+                                                              float * __restrict__ save, int save_n, long long save_stride) {
+    __shared__ __align__(16) float4 kq[4][64];
+    __shared__ float vs[4][32], bg[4][2];
+    const int tid = threadIdx.x, r0 = blockIdx.x * 32, row = r0 + tid / 4, part = tid % 4, h = r0 / 128, kh = h % 16;
+    for (int i = tid; i < count * 64; i += blockDim.x) {
+        const int t = i / 64, j = i % 64;
+        const float * x = qkv + (size_t) t * 8192;
+        kq[t][j] = j < 32 ? ((const float4 *) (x + 2048 + kh * 128))[j] : ((const float4 *) (x + kh * 128))[j - 32];
+    }
+    for (int i = tid; i < count * 32; i += blockDim.x) vs[i / 32][i % 32] = qkv[(size_t) (i / 32) * 8192 + 4096 + r0 + i % 32];
+    if (tid < count) { bg[tid][0] = gates[tid * 64 + h]; bg[tid][1] = gates[tid * 64 + 32 + h]; }
+    float4 s[8];
+    float * srow = state + (size_t) row * 128 + part * 32;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] = ((const float4 *) srow)[i];
+    __syncthreads();
+    const float inv = rsqrtf(128.0f);
+    for (int t = 0; t < count; ++t) {
+        const float4 * k4 = kq[t] + part * 8, * q4 = kq[t] + 32 + part * 8;
+        const float v = vs[t][row - r0], beta = bg[t][0], g = bg[t][1];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 k = k4[i];
+            a0 = fmaf(s[i].x, k.x, a0); a1 = fmaf(s[i].y, k.y, a1); a2 = fmaf(s[i].z, k.z, a2); a3 = fmaf(s[i].w, k.w, a3);
+        }
+        float sk = (a0 + a1) + (a2 + a3);
+        sk += __shfl_xor_sync(0xffffffffu, sk, 1);
+        sk += __shfl_xor_sync(0xffffffffu, sk, 2);
+        const float d = (v - g * sk) * beta;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 k = k4[i], q = q4[i];
+            s[i].x = fmaf(s[i].x, g, d * k.x); s[i].y = fmaf(s[i].y, g, d * k.y);
+            s[i].z = fmaf(s[i].z, g, d * k.z); s[i].w = fmaf(s[i].w, g, d * k.w);
+            o0 = fmaf(s[i].x, q.x, o0); o1 = fmaf(s[i].y, q.y, o1); o2 = fmaf(s[i].z, q.z, o2); o3 = fmaf(s[i].w, q.w, o3);
+        }
+        float o = (o0 + o1) + (o2 + o3);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        if (part == 0) out[(size_t) t * 4096 + row] = o * inv;
+        if (save && t < save_n) {
+            float * sv = save + t * save_stride + (size_t) row * 128 + part * 32;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ((float4 *) sv)[i] = s[i];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ((float4 *) srow)[i] = s[i];
+}
+
 // hist holds 3 earlier inputs followed by this block's: out[t] uses hist[t .. t+3].
 extern "C" __global__ void conv_b(const float * __restrict__ hist, const float * __restrict__ w, float * __restrict__ out, int count) {
     GRID_1D(count * 8192) {
