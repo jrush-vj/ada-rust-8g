@@ -327,6 +327,49 @@ extern "C" __global__ void conv_save(const float * __restrict__ x, float * __res
     }
 }
 
+// conv_strided, conv_save and l2norm_b in one kernel (bit-identical to the three): a warp per run of 128 of a token's
+// 8192 values (lane l takes l, l + 32, l + 64, l + 96, the order l2norm_b sums in); the q and k runs (the first 32) are
+// normalised. Grid: count * 64 warps.
+extern "C" __global__ void conv_l2_b(const float * __restrict__ x, float * __restrict__ ring, const float * __restrict__ w,
+                                     float * __restrict__ out, int pos, int slots, int count, float eps) {
+    const int wid = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (wid >= count * 64) return;
+    const int t = wid / 64, run = wid % 64;
+    float v[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int j = run * 128 + lane + 32 * m;
+        const float4 k = ((const float4 *) w)[j];
+        float a[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int s = t + r - 3;
+            a[r] = s >= 0 ? x[s * 12288 + j] : ring[((pos + s + slots) % slots) * 8192 + j];
+        }
+        const float c = a[0] * k.x + a[1] * k.y + a[2] * k.z + a[3] * k.w;
+        v[m] = c / (1.0f + expf(-c));
+    }
+    if (run < 32) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) sum += v[m] * v[m];
+        const float k = rsqrtf(warp_sum(sum) + eps);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) v[m] *= k;
+    }
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) out[(size_t) t * 8192 + run * 128 + lane + 32 * m] = v[m];
+    // the newest (up to 4) inputs into the ring, after every read of it in this grid: the slots differ (the ring holds
+    // twice the 3 a token reads back), so no read here sees a write
+    if (t >= count - 4) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int j = run * 128 + lane + 32 * m;
+            ring[((pos + t) % slots) * 8192 + j] = x[t * 12288 + j];
+        }
+    }
+}
+
 // q and k heads: the first 32 runs of 128 of every token's 8192 values.
 extern "C" __global__ void l2norm_b(float * __restrict__ x, int count, float eps) {
     const int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;

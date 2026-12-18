@@ -920,7 +920,11 @@ pub fn check_cost(path: &str) -> Res<()> {
     let tokenizer = Tokenizer::load(&model)?;
     let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     if engine.verifier.is_none() || engine.mtp.is_none() { return Err("needs ADA_MTP=1".into()); }
-    let text = std::env::var("ADA_COST_PROMPT").unwrap_or_else(|_| "Write a detailed story about a lighthouse keeper.".into());
+    // ADA_COST_PROMPT_FILE: a long prompt from a file (then a story request after it)
+    let text = match std::env::var("ADA_COST_PROMPT_FILE") {
+        Ok(f) => format!("{}\n\nNow write a detailed story about a lighthouse keeper.", std::fs::read_to_string(f)?),
+        Err(_) => std::env::var("ADA_COST_PROMPT").unwrap_or_else(|_| "Write a detailed story about a lighthouse keeper.".into()),
+    };
     let ids = tokenizer.encode(&chat_prompt(&[("user".into(), text)]))?;
     let mut logits = vec![0f32; engine.vocab];
     feed(&mut engine, &ids, &mut logits)?;

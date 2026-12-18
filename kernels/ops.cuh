@@ -57,6 +57,27 @@ extern "C" __global__ void rms_w(const float * __restrict__ x, const float * __r
     }
 }
 
+// rms_w followed by gate_mul_b in one kernel (bit-identical to the two): out = norm(x) * w / (1 + exp(-z)), z of token
+// t (blocks blockIdx.x / per) at z + t * zstride, `width` values a token.
+extern "C" __global__ void rms_gate_b(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
+                                      int group, int wlen, float eps, const float * __restrict__ z, int zstride, int width) {
+    __shared__ float partial[32];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) sum += g[i] * g[i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const size_t at = (size_t) blockIdx.x * group + i;
+        const float v = g[i] * k * w[at % wlen];
+        out[at] = v / (1.0f + expf(-z[(at / width) * zstride + at % width]));
+    }
+}
+
 // DeltaNet's query/key norm: x / sqrt(sum x^2 + eps), per head. One warp per head of `n` values.
 extern "C" __global__ void l2norm(float * __restrict__ x, int n, int heads, float eps) {
     const int h = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -659,6 +680,62 @@ extern "C" __global__ void shared_in(const float * __restrict__ x, const int * _
         g = warp_sum(g);
         u = warp_sum(u);
         if (lane == 0) h[r] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// shared_in for n tokens (1-4, MTP checks): x rows 2048 apart, h[t * 512 + r], pick_out[t]; each weight read once for
+// all the tokens. Grid: 65 blocks of 256 (513 warp tasks).
+extern "C" __global__ void shared_in_n(const float * __restrict__ x, const int * __restrict__ gq, const float * __restrict__ gs,
+                                       const int * __restrict__ uq, const float * __restrict__ us, const float * __restrict__ pick,
+                                       float * __restrict__ h, float * __restrict__ pick_out, int n) {
+    __shared__ __align__(16) float xp[4][2048];
+    for (int i = threadIdx.x; i < n * 512; i += blockDim.x) ((float4 *) xp[i / 512])[i % 512] = ((const float4 *) (x + (size_t) (i / 512) * 2048))[i % 512];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, step = gridDim.x * (blockDim.x / 32);
+    for (int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r <= 512; r += step) {
+        if (r == 512) {
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = lane; i < 512; i += 32) {
+                const float4 a = ((const float4 *) pick)[i];
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n) {
+                        const float4 b = ((const float4 *) xp[t])[i];
+                        sum[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < n) {
+                    const float v = warp_sum(sum[t]);
+                    if (lane == 0) pick_out[t] = v;
+                }
+            }
+            continue;
+        }
+        float g[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = lane; i < 512; i += 32) {
+            const int a = gq[(size_t) r * 512 + i], c = uq[(size_t) r * 512 + i];
+            const float sg = gs[(size_t) r * 64 + (i >> 3)], su = us[(size_t) r * 64 + (i >> 3)];
+            const float a0 = (float) (int8_t) a, a1 = (float) (int8_t) (a >> 8), a2 = (float) (int8_t) (a >> 16), a3 = (float) (a >> 24);
+            const float c0 = (float) (int8_t) c, c1 = (float) (int8_t) (c >> 8), c2 = (float) (int8_t) (c >> 16), c3 = (float) (c >> 24);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < n) {
+                    const float4 b = ((const float4 *) xp[t])[i];
+                    g[t] += sg * (a0 * b.x + a1 * b.y + a2 * b.z + a3 * b.w);
+                    u[t] += su * (c0 * b.x + c1 * b.y + c2 * b.z + c3 * b.w);
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < n) {
+                const float gt = warp_sum(g[t]), ut = warp_sum(u[t]);
+                if (lane == 0) h[(size_t) t * 512 + r] = gt / (1.0f + expf(-gt)) * ut;
+            }
+        }
     }
 }
 

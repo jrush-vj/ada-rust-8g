@@ -199,6 +199,14 @@ impl Engine<'_> {
         let hits = gpu.len();
         // the last misses in routing order (the lowest ranks) go over PCIe
         let share = ((pcie_share() * missed.len() as f32).round() as usize).min(missed.len());
+        // ADA_HYBRID_POPULAR=1: the most popular misses instead (they stay in VRAM, so the cache follows the reply)
+        if crate::flags::is("ADA_HYBRID_POPULAR", "1") && share > 0 {
+            let mut order = missed.clone();
+            order.sort_by_key(|&i| std::cmp::Reverse(self.cache.popularity(il, ids[i])));
+            let top: Vec<usize> = order[..share].to_vec();
+            missed.retain(|i| !top.contains(i));
+            missed.extend(top);
+        }
         let (cpu, pcie) = missed.split_at(missed.len() - share);
         // their slots now, their copies after the hits' first kernel is queued (the host's copy calls stay off the GPU's path)
         let mut copies = Vec::new();

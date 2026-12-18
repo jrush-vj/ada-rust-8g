@@ -433,7 +433,12 @@ impl Engine<'_> {
                 self.mm_from(b, beta_alpha, b.mixed.ptr, D, b.four.ptr, n, true)?;
                 self.each("delta_gates_b", n * 32, &[Arg::Ptr(b.four.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
                 // The convolution reads the 3 inputs before the block, then the block's own.
-                if crate::flags::is("ADA_DIRECT_CONV", "1") {
+                // a few tokens (checks): convolution, ring and q/k norms in one kernel (bit-identical; ADA_CONV_L2=0: three)
+                let fused = n <= 4 && crate::flags::is("ADA_DIRECT_CONV", "1") && !crate::flags::is("ADA_CONV_L2", "0");
+                if fused {
+                    self.run("conv_l2_b", n * 8, 256, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr), Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr),
+                        Arg::I32(pos as i32), Arg::I32(CONV_RING as i32), count, Arg::F32(EPS)])?;
+                } else if crate::flags::is("ADA_DIRECT_CONV", "1") {
                     let (at, slots) = (Arg::I32(pos as i32), Arg::I32(CONV_RING as i32));
                     self.each("conv_strided", n * 8192, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr),
                         Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr), at, slots, count])?;
@@ -450,7 +455,9 @@ impl Engine<'_> {
                         self.each("copy_f32", 8192, &[Arg::Ptr(at(&b.history, (3 + t) * 8192)), Arg::Ptr(at(history, slot * 8192)), Arg::I32(8192)])?;
                     }
                 }
-                self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
+                if !fused {
+                    self.run("l2norm_b", (n * 32).div_ceil(8), 256, &[Arg::Ptr(b.wide.ptr), count, Arg::F32(EPS)])?;
+                }
                 // 4096 state rows, a pair of threads each (ADA_DELTA_WARP=1: 4 to a warp)
                 if !self.mtp_check && crate::flags::has("ADA_DELTA_WARP") {
                     self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
@@ -468,8 +475,14 @@ impl Engine<'_> {
                     let (kernel, blocks) = if self.mtp_check && n <= 4 && crate::flags::is("ADA_DELTA_C", "1") { ("delta_rows_c", 128) } else { ("delta_rows_b", 64) };
                     self.run(kernel, blocks, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
                 }
-                self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
-                self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
+                // the output norm and its gate in one kernel (bit-identical to rms_w then gate_mul_b; ADA_RMS_GATE=0: two)
+                if crate::flags::is("ADA_RMS_GATE", "0") {
+                    self.norm(b.four.ptr, norm.ptr, b.norm.ptr, n * 4096, 128, 128)?;
+                    self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096), count])?;
+                } else {
+                    self.run("rms_gate_b", n * 32, 128, &[Arg::Ptr(b.four.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(b.norm.ptr), Arg::I32(128), Arg::I32(128),
+                        Arg::F32(EPS), Arg::Ptr(at(&b.big, 8192)), Arg::I32(12288), Arg::I32(4096)])?;
+                }
                 self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n)
             }
             Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values, host, qsa } => {
@@ -802,12 +815,24 @@ impl Engine<'_> {
         }
         self.landed.record(&self.copier)?;
         let l = &self.layers[il];
-        if !l.shared_gate.integer_pair(&l.shared_up, b.mixed.ptr, b.sg.ptr, b.su.ptr, n)? {
-            self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
-            self.mm(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n)?;
+        // ADA_SHARED_N (default on; 0 = off): gate, up, silu and the pick in one kernel, as decoding's shared_in
+        let fused = match (l.shared_gate.q8(), l.shared_up.q8(), l.shared_pick.f32()) {
+            (Some((gq, gs)), Some((uq, us)), Some(pick)) if n <= 4 && l.shared_gate.rows == 512 && l.shared_gate.cols == D
+                && !crate::flags::is("ADA_SHARED_N", "0") => {
+                self.run("shared_in_n", 65, 256, &[Arg::Ptr(b.mixed.ptr), Arg::Ptr(gq), Arg::Ptr(gs), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(pick),
+                    Arg::Ptr(b.sg.ptr), Arg::Ptr(b.pick.ptr), Arg::I32(n as i32)])?;
+                true
+            }
+            _ => false,
+        };
+        if !fused {
+            if !l.shared_gate.integer_pair(&l.shared_up, b.mixed.ptr, b.sg.ptr, b.su.ptr, n)? {
+                self.mm(b, &l.shared_gate, b.mixed.ptr, D, b.sg.ptr, n)?;
+                self.mm(b, &l.shared_up, b.mixed.ptr, D, b.su.ptr, n)?;
+            }
+            self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
+            self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         }
-        self.mm(b, &l.shared_pick, b.mixed.ptr, D, b.pick.ptr, n)?;
-        self.each("silu_mul", n * 512, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(b.sg.ptr), Arg::I32((n * 512) as i32)])?;
         self.mm(b, &l.shared_down, b.sg.ptr, 512, b.sd.ptr, n)?;
         let mut clock = std::time::Instant::now();
         crate::cuda::gap_mark(2);

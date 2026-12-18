@@ -632,6 +632,11 @@ impl Cache {
         Ok(())
     }
 
+    /// How often expert `e` of a layer has been asked for lately (its gate matrix's count).
+    pub fn popularity(&self, layer: usize, e: usize) -> u32 {
+        self.often[layer * 3 * 256 + e]
+    }
+
     /// Whether all three matrices of expert `e` of a layer are in VRAM.
     pub fn is_cached(&self, layer: usize, e: usize) -> bool {
         (0..3).all(|m| self.slot_of((layer as u32, m as u32, e as u32)).is_some())
