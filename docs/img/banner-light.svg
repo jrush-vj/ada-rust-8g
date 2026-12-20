@@ -10,11 +10,11 @@
 <rect x="368" y="138" width="72" height="5" rx="2.5" fill="#257de0"/>
 <rect x="446" y="138" width="26" height="5" rx="2.5" fill="#f47230"/>
 <text x="368" y="184" font-size="24" fill="#3b4654">A 35B mixture-of-experts LLM on an 8 GB laptop GPU.</text>
-<text x="368" y="216" font-size="18" fill="#5f6b7a">Rust + CUDA, written from scratch · exact output · one-command install</text>
+<text x="368" y="216" font-size="18" fill="#5f6b7a">Rust + CUDA, written from scratch · direct GGUF loading · one-command install</text>
 <rect x="368" y="250" width="174" height="46" rx="23" fill="#ffffff" stroke="#d3dce7" stroke-width="1.5"/>
-<text x="384" y="279" font-size="18"><tspan font-weight="700" fill="#0f1720">60+ tok/s</tspan><tspan fill="#5f6b7a" dx="7">decode</tspan></text>
+<text x="384" y="279" font-size="18"><tspan font-weight="700" fill="#0f1720">59.1 tok/s</tspan><tspan fill="#5f6b7a" dx="7">decode</tspan></text>
 <rect x="554.2" y="250" width="209" height="46" rx="23" fill="#ffffff" stroke="#d3dce7" stroke-width="1.5"/>
-<text x="570.2" y="279" font-size="18"><tspan font-weight="700" fill="#0f1720">~1,600 tok/s</tspan><tspan fill="#5f6b7a" dx="7">prefill</tspan></text>
+<text x="570.2" y="279" font-size="18"><tspan font-weight="700" fill="#0f1720">1,544 tok/s</tspan><tspan fill="#5f6b7a" dx="7">prefill</tspan></text>
 <rect x="774.7" y="250" width="127" height="46" rx="23" fill="#ffffff" stroke="#d3dce7" stroke-width="1.5"/>
 <text x="790.7" y="279" font-size="18"><tspan font-weight="700" fill="#0f1720">8 GB</tspan><tspan fill="#5f6b7a" dx="7">VRAM</tspan></text>
 <rect x="913.2" y="250" width="145" height="46" rx="23" fill="#ffffff" stroke="#d3dce7" stroke-width="1.5"/>

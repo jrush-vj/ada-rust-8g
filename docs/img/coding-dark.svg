@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 317" font-family="Arial,sans-serif" fill="#eff6ff">
+<title>Python coding  /  100 HumanEval tasks</title>
+<rect width="900" height="317" rx="14" fill="#101922"/>
+<text x="26" y="38" font-size="23" font-weight="bold">Python coding  /  100 HumanEval tasks</text>
+<g font-size="16" fill="#b4c4d7"><text x="26" y="75">Model / build</text><text x="222" y="75">Decode tok/s</text><text x="865" y="75" text-anchor="end">Passed</text></g>
+<text x="26" y="113" font-size="19">UD-IQ4_XS</text>
+<rect x="222" y="97" width="440" height="17" rx="5" fill="#273747"/>
+<rect x="222" y="97" width="402.9" height="17" rx="5" fill="#5fcfbc"/>
+<text x="726" y="113" text-anchor="end" font-size="20" font-weight="bold">64.1</text>
+<text x="865" y="113" font-size="19" text-anchor="end">95 / 100</text>
+<text x="26" y="165" font-size="19">Unbound IQ4_XS</text>
+<rect x="222" y="149" width="440" height="17" rx="5" fill="#273747"/>
+<rect x="222" y="149" width="396.0" height="17" rx="5" fill="#5fcfbc"/>
+<text x="726" y="165" text-anchor="end" font-size="20" font-weight="bold">63.0</text>
+<text x="865" y="165" font-size="19" text-anchor="end">95 / 100</text>
+<text x="26" y="217" font-size="19">UD-Q4_K_XL</text>
+<rect x="222" y="201" width="440" height="17" rx="5" fill="#273747"/>
+<rect x="222" y="201" width="327.5" height="17" rx="5" fill="#5fcfbc"/>
+<text x="726" y="217" text-anchor="end" font-size="20" font-weight="bold">52.1</text>
+<text x="865" y="217" font-size="19" text-anchor="end">94 / 100</text>
+<text x="26" y="269" font-size="19">GSQ IQ3_XXS</text>
+<rect x="222" y="253" width="440" height="17" rx="5" fill="#273747"/>
+<rect x="222" y="253" width="316.2" height="17" rx="5" fill="#5fcfbc"/>
+<text x="726" y="269" text-anchor="end" font-size="20" font-weight="bold">50.3</text>
+<text x="865" y="269" font-size="19" text-anchor="end">91 / 100</text>
+</svg>

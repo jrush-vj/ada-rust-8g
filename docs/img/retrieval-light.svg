@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 213" font-family="Arial,sans-serif" fill="#142536">
+<title>IQ4_XS  /  120K retrieval</title>
+<rect width="900" height="213" rx="14" fill="#f5f8fc"/>
+<text x="26" y="38" font-size="23" font-weight="bold">IQ4_XS  /  120K retrieval</text>
+<g font-size="16" fill="#425870"><text x="26" y="75">Model / build</text><text x="222" y="75">Decode tok/s</text><text x="865" y="75" text-anchor="end">Prefill tok/s</text></g>
+<text x="26" y="113" font-size="19">P33</text>
+<rect x="222" y="97" width="440" height="17" rx="5" fill="#dee7f0"/>
+<rect x="222" y="97" width="298.6" height="17" rx="5" fill="#2872c4"/>
+<text x="726" y="113" text-anchor="end" font-size="20" font-weight="bold">47.5</text>
+<text x="865" y="113" font-size="19" text-anchor="end">1,539.4</text>
+<text x="26" y="165" font-size="19">P40 auto</text>
+<rect x="222" y="149" width="440" height="17" rx="5" fill="#dee7f0"/>
+<rect x="222" y="149" width="371.5" height="17" rx="5" fill="#087f75"/>
+<text x="726" y="165" text-anchor="end" font-size="20" font-weight="bold">59.1</text>
+<text x="865" y="165" font-size="19" text-anchor="end">1,543.6</text>
+</svg>

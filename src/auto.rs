@@ -70,6 +70,6 @@ pub fn report(model: &crate::gguf::Model, context: usize) {
     let settings: Vec<String> = DEFAULTS.iter().filter_map(|(k, _)| crate::flags::var(k).map(|v| format!("{}={v}", &k[4..]))).collect();
     eprintln!("  settings {} · context {context}", settings.join(" "));
     if context <= 32768 {
-        eprintln!("  (for long prompts: ADA_CONTEXT=131072 or 262144; above 32K speculative decoding is off unless ADA_TIERED_MTP=1)");
+        eprintln!("  (for long prompts: ADA_CONTEXT=131072 or 262144; above 32K tiered MTP is selected automatically when eligible)");
     }
 }
