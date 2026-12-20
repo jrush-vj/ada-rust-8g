@@ -58,7 +58,14 @@ impl Verifier {
     pub(crate) const STATE_BYTES: usize = (CHECK - 1) * (LAYERS - LAYERS / 4) * 32 * 128 * 128 * 4;
 
     pub fn new(context: usize, window: usize, vocab: usize, draft: bool) -> Res<Self> {
-        let borrow = !draft && std::env::var("ADA_LEND_CHECK").as_deref() == Ok("1");
+        // P28: tiered MTP borrows the 180 MiB rollback checkpoints from the tail of the expert cache during checks
+        // (prompt prefill gets the VRAM back, decode keeps effectively the same usable slots). Short-context MTP keeps
+        // dedicated checkpoints. ADA_LEND_CHECK=1/0 overrides.
+        let borrow = match std::env::var("ADA_LEND_CHECK").as_deref() {
+            Ok("1") => true,
+            Ok(_) => false,
+            Err(_) => draft && window < context,
+        };
         Ok(Self {
             hk: zeroed(CHECK * WIDE)?,
             logitsk: zeroed(CHECK * vocab)?,

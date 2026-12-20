@@ -57,10 +57,20 @@ impl Lane {
     }
 }
 
+/// Host metadata only. Startup runs before any request has borrowed slots.
+pub(crate) struct StartupCache {
+    owner: Vec<Option<(u32, u32, u32)>>,
+    used: Vec<u64>,
+    often: Vec<u32>,
+    clock: u64,
+    rng: u64,
+}
+
 pub struct Cache {
     mem: Mem,
     slots: usize,
     slot_bytes: usize,
+    offsets: Vec<usize>,
     native: bool,
     /// Transfers in the main stream, and fetches ahead of need in a side stream.
     main: Lane,
@@ -69,6 +79,19 @@ pub struct Cache {
     /// One token's misses of a layer, beside the main stream while it works on the experts that were cached.
     miss: Lane,
     miss_done: Event,
+    gate_ready: Event,
+    pub decode_splits: u64,
+    pub decode_cpu: u64,
+    pub decode_cpu_ns: u64,
+    pub sched_cpu_ema_ns: u64,
+    pub sched_cpu_samples: u32,
+    pub sched_layer_ema_ns: u64,
+    pub sched_layer_samples: u32,
+    sched_last_land: Option<std::time::Instant>,
+    sched_prev_cpu: bool,
+    sched_offload: bool,
+    sched_two: bool,
+    sched_probe: u32,
     pub prefetched: u64,
     /// A page-locked copy of every expert tensor, and where each (layer, matrix) starts in it: misses are copied by
     /// the GPU alone.
@@ -100,6 +123,8 @@ pub struct Cache {
     often: Vec<u32>,
     /// What one past use is worth, in lookups-groups of recency.
     bonus: u64,
+    /// Optional immutable decode working set from the profile, before server warm-up.
+    long_refill: Vec<(u32, u32, u32)>,
     clock: u64,
     pub evictions: u64,
     pub transfer_bytes: u64,
@@ -142,6 +167,7 @@ impl Cache {
         Ok(Cache {
             mem: Mem::new(slots * slot_bytes)?,
             slot_bytes,
+            offsets: Vec::new(),
             native: native_bytes.is_some(),
             slots,
             main: if crate::flags::has("ADA_SINGLE_BUFFER") { Lane::new(Stream::main())? } else { Lane::double(Stream::main())? },
@@ -149,6 +175,19 @@ impl Cache {
             ahead_done: Event::new()?,
             miss: Lane::new(Stream::side()?)?,
             miss_done: Event::new()?,
+            gate_ready: Event::new()?,
+            decode_splits: 0,
+            decode_cpu: 0,
+            decode_cpu_ns: 0,
+            sched_cpu_ema_ns: 0,
+            sched_cpu_samples: 0,
+            sched_layer_ema_ns: 0,
+            sched_layer_samples: 0,
+            sched_last_land: None,
+            sched_prev_cpu: false,
+            sched_offload: false,
+            sched_two: false,
+            sched_probe: 0,
             prefetched: 0,
             source: None,
             pin_at: Vec::new(),
@@ -165,6 +204,7 @@ impl Cache {
             used: vec![0; slots],
             often: vec![0; 40 * 3 * 256],
             owner_id: vec![0; slots],
+            long_refill: Vec::new(),
             rng: 0x9E37_79B9_7F4A_7C15,
             bonus: crate::flags::var("ADA_BONUS").and_then(|v| v.parse().ok()).unwrap_or(640),
             clock: 0,
@@ -195,14 +235,23 @@ impl Cache {
 
     /// The device address of a slot.
     fn addr(&self, slot: usize) -> u64 {
-        if slot < self.slots { self.mem.ptr + (slot * self.slot_bytes) as u64 } else { self.extra[slot - self.slots] }
+        if slot < self.slots { self.mem.ptr + self.offset(slot) as u64 } else { self.extra[slot - self.slots] }
+    }
+
+    fn offset(&self, s: usize) -> usize {
+        self.offsets.get(s).copied().unwrap_or(s * self.slot_bytes)
+    }
+
+    fn capacity(&self, s: usize) -> usize {
+        if self.offsets.is_empty() || s >= self.slots { self.slot_bytes }
+        else { self.offsets[s+1] - self.offsets[s] }
     }
 
     /// The slot at a device address `addr` returned.
     fn slot_at(&self, at: u64) -> usize {
-        let end = self.mem.ptr + (self.slots * self.slot_bytes) as u64;
+        let end = self.mem.ptr + self.mem.bytes as u64;
         if (self.mem.ptr..end).contains(&at) {
-            ((at - self.mem.ptr) as usize) / self.slot_bytes
+            { let off = (at-self.mem.ptr) as usize; if self.offsets.is_empty() { off / self.slot_bytes } else { self.offsets.binary_search(&off).expect("slot address") } }
         } else {
             self.slots + self.extra.iter().position(|&a| a == at).expect("a borrowed slot")
         }
@@ -248,6 +297,11 @@ impl Cache {
         Ok(())
     }
 
+    /// Own slots not lent to prompt buffers.
+    pub fn usable(&self) -> usize {
+        self.slots - self.lent
+    }
+
     /// How many slots are borrowed.
     pub fn extra(&self) -> usize {
         self.extra.len()
@@ -257,7 +311,10 @@ impl Cache {
     pub fn lend(&mut self, bytes: usize) -> Res<u64> {
         self.give_back();
         self.release_spares();
-        let k = bytes.div_ceil(self.slot_bytes);
+        if bytes > self.lendable() { return Err("prompt exceeds lendable expert memory".into()); }
+        let k = if self.offsets.is_empty() { bytes.div_ceil(self.slot_bytes) } else {
+            self.slots + 1 - self.offsets.partition_point(|&off| off <= self.mem.bytes - bytes)
+        };
         if k > self.lendable_slots() {
             return Err("the expert cache is too small to lend the prompt buffers".into());
         }
@@ -267,11 +324,81 @@ impl Cache {
             self.used[s] = u64::MAX;
         }
         self.lent = k;
-        Ok(self.mem.ptr + ((self.slots - k) * self.slot_bytes) as u64)
+        Ok(self.mem.ptr + self.offset(self.slots-k) as u64)
     }
 
-    /// The matrices cached now, outside lent slots (to bring them back with `refill` after a long prompt).
-    pub fn holding(&self) -> Vec<(u32, u32, u32)> {
+    pub(crate) fn startup_cache(&self) -> StartupCache {
+        debug_assert!(self.extra.is_empty() && self.lent == 0 && self.spares.iter().all(|&p| p == 0));
+        StartupCache {
+            owner: self.owner.clone(), used: self.used.clone(), often: self.often.clone(),
+            clock: self.clock, rng: self.rng,
+        }
+    }
+
+    /// Control for full isolation. Keep the actual slot contents and all address
+    /// mappings, but reset eviction history to the startup state (all ages zero).
+    pub(crate) fn restore_policy(&mut self, gpu: &Gpu, saved: StartupCache) -> Res<()> {
+        if self.lent != 0 || !self.extra.is_empty() || saved.owner.len() != self.slots {
+            return Err("expert cache still borrowed after startup".into());
+        }
+        gpu.sync()?;
+        self.release_spares();
+        self.restore_history(saved);
+        Ok(())
+    }
+
+    fn restore_history(&mut self, saved: StartupCache) {
+        for (key, id) in self.owner.iter().zip(&mut self.owner_id) {
+            if key.is_none() { *id = 0; }
+        }
+        self.used = saved.used;
+        self.often = saved.often;
+        self.clock = saved.clock;
+        self.rng = saved.rng;
+    }
+
+    /// Discard synthetic warm-up traffic without reloading unchanged expert matrices.
+    /// The caller has returned KV loans and prompt scratch. Restore the physical
+    /// slot order too, since eviction samples slot numbers with a seeded RNG.
+    pub(crate) fn restore_startup<'m>(&mut self, gpu: &Gpu, model: &'m Model, saved: StartupCache,
+        tensor: impl Fn(usize, usize) -> &'m Tensor) -> Res<usize> {
+        if self.lent != 0 || !self.extra.is_empty() || saved.owner.len() != self.slots {
+            return Err("expert cache still borrowed after startup".into());
+        }
+        gpu.sync()?;
+        self.release_spares();
+        let mut copies = Vec::new();
+        // Detach every displaced key before reattaching any (slots may have swapped).
+        for (slot, &key) in saved.owner.iter().enumerate() {
+            if self.owner[slot] == key { continue; }
+            self.detach(slot);
+            if let Some((il, m, e)) = key {
+                let (l, j) = (il as usize, m as usize);
+                let t = tensor(l, j);
+                let (p, n) = self.raw(model, t, l, j, e as usize);
+                copies.push((t.kind, p as usize, n, self.addr(slot)));
+            }
+        }
+        let count = copies.len();
+        if count > 0 {
+            self.transfer(gpu, MAIN, &mut copies)?;
+            gpu.sync()?;
+        }
+        for (slot, &key) in saved.owner.iter().enumerate() {
+            if let Some(k) = key {
+                if self.owner[slot].is_none() { self.attach(k, slot); }
+            }
+        }
+        self.restore_history(saved);
+        Ok(count)
+    }
+
+    /// Long prompts already pay for a refill. Target the saved decode profile
+    /// directly, avoiding a separate restoration after synthetic warm-up.
+    pub fn holding(&self, long_prompt: bool) -> Vec<(u32, u32, u32)> {
+        if long_prompt && !self.long_refill.is_empty() {
+            return self.long_refill.clone();
+        }
         self.owner[..self.slots - self.lent].iter().chain(&self.owner[self.slots..]).flatten().copied().collect()
     }
 
@@ -283,7 +410,11 @@ impl Cache {
         victims.sort_by_key(|&s| (self.owner[s].is_some(), self.used[s]));
         let lost: Vec<(u32, u32, u32)> = keys.iter().filter(|k| self.slot_of(**k).is_none()).copied().collect();
         let mut misses = Vec::new();
-        for (key, slot) in lost.into_iter().zip(victims) {
+        let mut pools = std::collections::BTreeMap::<usize,Vec<usize>>::new();
+        for slot in victims.into_iter().rev() { pools.entry(self.capacity(slot)).or_default().push(slot); }
+        for key in lost {
+            let size = if self.native { tensor(key.0 as usize,key.1 as usize).bytes / 256 } else { self.slot_bytes };
+            let Some(slot) = pools.range_mut(size..).find_map(|(_,pool)| pool.pop()) else { continue };
             self.detach(slot);
             self.attach(key, slot);
             self.used[slot] = self.clock;
@@ -301,12 +432,13 @@ impl Cache {
     /// Slots that may be lent: all but what two layers' experts need to stream through (2048), or half the cache if
     /// it is small.
     fn lendable_slots(&self) -> usize {
-        self.slots - 2048.min(self.slots / 2)
+        let reserve = crate::flags::var("ADA_LEND_RESERVE").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048).clamp(256, 2048);
+        self.slots - reserve.min((self.mem.bytes / self.slot_bytes) / 2)
     }
 
     /// Bytes `lend` would give.
     pub fn lendable(&self) -> usize {
-        self.lendable_slots() * self.slot_bytes
+        self.mem.bytes - self.offset(self.slots - self.lendable_slots())
     }
 
     pub fn give_back(&mut self) {
@@ -367,10 +499,62 @@ impl Cache {
         }
         let mut order: Vec<usize> = (0..self.often.len()).filter(|&i| self.often[i] > 0).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.often[i]));
+        // "warm" reproduces the original warm list. "full" spends the
+        // remaining tenth on complete gate/up/down groups instead of retaining
+        // whichever matrices happened to be in the final prompt layers.
+        let mut warm_count = self.slots * 9 / 10;
+        if self.native && self.slot_bytes == 860160 && crate::flags::is("ADA_XL_SLOTS", "1")
+            && !crate::flags::has("ADA_GPU_ROUTE") && self.slots >= 2304 && order.len() >= self.slots {
+            // Prompt scratch borrows the tail. Keep the first 2048 slots large
+            // enough for any layer, including two overlapping transfer stages.
+            let mut offsets = vec![0];
+            let mut end = 0;
+            for (s,&id) in order.iter().enumerate() {
+                let bytes = if s < 2048 { self.slot_bytes } else { tensor(id/768,id/256%3).bytes / 256 };
+                if end + bytes > self.mem.bytes * 9 / 10 { break; }
+                end += bytes;
+                offsets.push(end);
+            }
+            warm_count = offsets.len()-1;
+            while end + self.slot_bytes <= self.mem.bytes { end += self.slot_bytes; offsets.push(end); }
+            *offsets.last_mut().unwrap() = self.mem.bytes;
+            self.slots = offsets.len()-1;
+            self.offsets = offsets;
+            self.owner.resize(self.slots,None);
+            self.owner_id.resize(self.slots,0);
+            self.used.resize(self.slots,0);
+            self.protected.resize(self.slots,false);
+            eprintln!("XL mixed-size slots: {} slots, {warm_count} warm matrices",self.slots);
+        }
+        match crate::flags::var("ADA_LONG_REFILL") {
+            Some("warm") => {
+                self.long_refill = order.iter().take(warm_count).map(|&i| {
+                    ((i / 768) as u32, ((i / 256) % 3) as u32, (i % 256) as u32)
+                }).collect();
+            }
+            Some("full") => {
+                let mut groups = Vec::new();
+                for (layer, uses) in self.often.chunks_exact(768).enumerate() {
+                    for e in 0..256 {
+                        let count = uses[e].min(uses[e + 256]).min(uses[e + 512]);
+                        if count > 0 { groups.push((std::cmp::Reverse(count), layer as u32, e as u32)); }
+                    }
+                }
+                groups.sort_unstable();
+                if groups.len() * 3 >= warm_count {
+                    self.long_refill = groups.into_iter().take(self.slots / 3)
+                        .flat_map(|(_, l, e)| [(l, 0, e), (l, 1, e), (l, 2, e)]).collect();
+                }
+            }
+            _ => {}
+        }
+        if !self.long_refill.is_empty() {
+            eprintln!("long prompt refill profile has {} expert matrices", self.long_refill.len());
+        }
         // The counts choose what to load; as live popularity they would pin these experts against the new conversation.
         self.often.iter_mut().for_each(|v| *v = 0);
         // Leave a tenth of the cache for what the conversation brings.
-        order.truncate(self.slots * 9 / 10);
+        order.truncate(warm_count);
         let mut misses = Vec::new();
         for (slot, &id) in order.iter().enumerate() {
             let (layer, m, e) = (id / 768, (id / 256) % 3, id % 256);
@@ -506,14 +690,16 @@ impl Cache {
     }
 
     /// A slot to reuse: the least valuable of a random sample, skipping slots in use since `begin`.
-    fn victim(&mut self) -> Option<usize> {
+    fn victim(&mut self) -> Option<usize> { self.victim_for(self.slot_bytes) }
+
+    fn victim_for(&mut self, need: usize) -> Option<usize> {
         let mut best: Option<(u64, usize)> = None;
         for _ in 0..48 {
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 7;
             self.rng ^= self.rng << 17;
             let s = (self.rng >> 11) as usize % self.total();
-            if self.used[s] >= self.clock || self.protected[s] {
+            if self.used[s] >= self.clock || self.protected[s] || self.capacity(s) < need {
                 continue;
             }
             let value = self.used[s] + self.bonus * u64::from(self.often[self.owner_id[s] as usize].min(64));
@@ -522,7 +708,7 @@ impl Cache {
             }
         }
         // Nearly everything sampled was in use: fall back to a full scan for any free slot.
-        best.map(|b| b.1).or_else(|| (0..self.total()).find(|&s| self.used[s] < self.clock && !self.protected[s]))
+        best.map(|b| b.1).or_else(|| (0..self.total()).find(|&s| self.used[s] < self.clock && !self.protected[s] && self.capacity(s) >= need))
     }
 
     /// Starts a group of lookups: no slot returned from here on is evicted until the next call to this.
@@ -531,7 +717,7 @@ impl Cache {
         let _ = self.ahead_done.wait_in(&Stream::main());
         self.clock += 1;
         // Old popularity fades, so the cache follows the conversation.
-        if self.clock % 4096 == 0 {
+        if decay_every() > 0 && self.clock % decay_every() == 0 {
             self.often.iter_mut().for_each(|v| *v /= 2);
         }
     }
@@ -552,33 +738,160 @@ impl Cache {
     /// As `get_layer`, but what is missing comes in beside the main stream: returns the slots and a mask of the
     /// entries (of 8) with a matrix still on its way. The main stream must `wait_misses` before reading those.
     /// Entries in `skip` are left out (computed elsewhere): no lookup, no transfer, not in the mask.
-    pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8) -> Res<([[u64; 8]; 3], u8)> {
+    pub fn get_layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8, pipeline: bool) -> Res<([[u64; 8]; 3], u8)> {
         let mut misses = std::mem::take(&mut self.miss_buf);
         misses.clear();
-        let r = self.layer_split(gpu, model, layer, tensors, ids, skip, &mut misses);
+        let r = self.layer_split(gpu, model, layer, tensors, ids, skip, pipeline, &mut misses);
         self.miss_buf = misses;
         r
     }
 
-    fn layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8,
+    fn layer_split(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], skip: u8, pipeline: bool,
                    misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<([[u64; 8]; 3], u8)> {
-        let keep = (0..8).find(|&i| skip & (1 << i) == 0).unwrap_or(0);
-        let looked: [usize; 8] = std::array::from_fn(|i| if skip & (1 << i) != 0 { ids[keep] } else { ids[i] });
-        let out = self.lookup(model, layer, tensors, &looked, misses)?;
+        let mut out = [[0; 8]; 3];
+        let mut mask = 0u8;
+        let mut gate_end = 0;
+        for m in 0..3 {
+            if m == 2 { gate_end = misses.len(); }
+            for (i, &id) in ids.iter().enumerate() {
+                if skip & (1 << i) != 0 { continue; }
+                let before = misses.len();
+                out[m][i] = self.lookup_key(model, layer, m, tensors[m], id, misses)?;
+                if misses.len() != before { mask |= 1 << i; }
+            }
+        }
         if misses.is_empty() {
             return Ok((out, 0));
         }
-        let mut mask = 0u8;
-        for m in misses.iter() {
-            for i in 0..8 {
-                if skip & (1 << i) == 0 && (0..3).any(|k| out[k][i] == m.3) {
-                    mask |= 1 << i;
-                }
-            }
+        if pipeline {
+            // A hit in the gate/up pair needs no transfer, even if its down matrix missed.
+            let (gu, down) = misses.split_at_mut(gate_end);
+            if !gu.is_empty() { self.transfer(gpu, MISS, gu)?; }
+            self.gate_ready.record(&self.miss.stream)?;
+            if !down.is_empty() { self.transfer(gpu, MISS, down)?; }
+            self.decode_splits += 1;
+        } else {
+            self.transfer(gpu, MISS, misses)?;
         }
-        self.transfer(gpu, MISS, misses)?;
         self.miss_done.record(&self.miss.stream)?;
         Ok((out, mask))
+    }
+
+    pub fn wait_gate(&self) -> Res<()> {
+        self.gate_ready.wait_in(&Stream::main())
+    }
+
+    fn cold_absent(&self, layer: usize, ids: &[usize; 8]) -> ([usize; 8], usize, usize) {
+        let mut list = [0usize; 8];
+        let mut count = 0;
+        let mut missing = 0;
+        let Some((_, starts)) = &self.source else { return (list, 0, 0) };
+        for (i, &e) in ids.iter().enumerate() {
+            let absent = (0..3).filter(|&m| self.slot_of((layer as u32, m as u32, e as u32)).is_none()).count();
+            missing += absent;
+            if absent != 3 { continue; }
+            let pinned = (0..3).all(|m| {
+                let t = layer * 3 + m;
+                t < starts.len() || self.pin_at.get(t * 256 + e).is_some_and(|&p| p != u64::MAX)
+            });
+            if pinned {
+                list[count] = i;
+                count += 1;
+            }
+        }
+        list[..count].sort_by_key(|&i| (self.popularity(layer, ids[i]), std::cmp::Reverse(i)));
+        (list, count, missing)
+    }
+
+    /// Offload a cold, entirely absent expert only when enough other transfers
+    /// remain to overlap CPU work. Keep partial hits and frequent experts on GPU.
+    pub fn cpu_candidate(&self, layer: usize, ids: &[usize; 8], min_matrices: usize) -> u8 {
+        let (list, count, missing) = self.cold_absent(layer, ids);
+        if count == 0 || missing < min_matrices { return 0; }
+        1 << list[0]
+    }
+
+    /// P19: bounded online cost model for selecting one or two cold experts for CPU offload during single-token
+    /// decode. CPU and GPU-only layer times are smoothed separately and the number of offloaded experts follows
+    /// the predicted max(overlapped CPU, GPU) completion time with hysteresis.
+    pub fn adaptive_candidates(&mut self, layer: usize, ids: &[usize; 8], min_matrices: usize) -> u8 {
+        let (list, count, missing) = self.cold_absent(layer, ids);
+        if count == 0 || missing < min_matrices {
+            self.sched_two = false;
+            return 0;
+        }
+        let warm = self.sched_layer_samples >= 4 && self.sched_cpu_samples >= 2 && self.sched_layer_ema_ns > 0;
+        if !warm {
+            self.sched_offload = true;
+            return 1 << list[0];
+        }
+        let cpu = self.sched_cpu_ema_ns as u128;
+        let gpu = self.sched_layer_ema_ns as u128;
+        // Hysteresis: start offloading below 45% of a GPU-only layer, stop above 60%.
+        if self.sched_offload {
+            if cpu * 100 > gpu * 60 { self.sched_offload = false; }
+        } else if cpu * 100 <= gpu * 45 {
+            self.sched_offload = true;
+        }
+        if !self.sched_offload {
+            self.sched_two = false;
+            // Bounded exploration: if the CPU was too slow earlier, retry one offload every 32 candidate layers
+            // so a faster CPU state (or a stale warm-up sample) can re-enable the scheduler.
+            self.sched_probe = self.sched_probe.wrapping_add(1);
+            if self.sched_probe >= 32 {
+                self.sched_probe = 0;
+                return 1 << list[0];
+            }
+            return 0;
+        }
+        self.sched_probe = 0;
+        // A second expert is added below 40% for two CPU jobs, dropped above 52%, if allowed.
+        static TWO_UP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+        static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let two_up = *TWO_UP.get_or_init(|| crate::flags::var("ADA_DECODE_SCHED_TWO").and_then(|v| v.parse().ok()).filter(|n: &u128| (20..=55).contains(n)).unwrap_or(40));
+        let max = *MAX.get_or_init(|| crate::flags::var("ADA_DECODE_SCHED_MAX").and_then(|v| v.parse().ok()).filter(|n: &usize| (1..=2).contains(n)).unwrap_or(2));
+        let two_on = max >= 2 && count >= 2 && cpu * 200 <= gpu * two_up;
+        let two_off = max < 2 || count < 2 || cpu * 200 > gpu * (two_up + 12);
+        if two_on { self.sched_two = true; } else if two_off { self.sched_two = false; }
+        let mut mask = 1 << list[0];
+        if self.sched_two { mask |= 1 << list[1]; }
+        mask
+    }
+
+    /// P19: one decode layer's landing time; intervals from layers that did not offload update the GPU-only EMA.
+    pub fn sample_landing(&mut self, now: std::time::Instant) {
+        if let Some(prev) = self.sched_last_land {
+            let dt = now.duration_since(prev).as_nanos() as u64;
+            if !self.sched_prev_cpu && (50_000..=5_000_000).contains(&dt) {
+                let s = dt.clamp(100_000, 3_000_000);
+                self.sched_layer_ema_ns = if self.sched_layer_samples == 0 { s } else { (self.sched_layer_ema_ns * 7 + s) / 8 };
+                self.sched_layer_samples = self.sched_layer_samples.saturating_add(1).min(1024);
+            }
+        }
+        self.sched_last_land = Some(now);
+    }
+
+    /// P19: one offloaded expert's measured CPU wall time. Limit one-sample upward outliers to twice the current
+    /// estimate (a preemption or a cold cache fault must not switch the scheduler off); recover downward quickly when
+    /// an estimate was stale or the CPU becomes free.
+    pub fn sample_cpu(&mut self, ns: u64) {
+        let s = ns.clamp(5_000, 3_000_000);
+        let old = self.sched_cpu_ema_ns;
+        self.sched_cpu_ema_ns = if self.sched_cpu_samples == 0 {
+            s
+        } else if self.sched_cpu_samples == 1 {
+            old.min(s)
+        } else if s * 2 < old {
+            (old + 3 * s) / 4
+        } else {
+            let limited = s.min(old.saturating_mul(2).max(20_000)).max(old / 2).max(5_000);
+            (old * 7 + limited) / 8
+        };
+        self.sched_cpu_samples = self.sched_cpu_samples.saturating_add(1).min(1024);
+    }
+
+    pub fn note_offloaded(&mut self, used: bool) {
+        self.sched_prev_cpu = used;
     }
 
     /// MTP checks with CPU experts (engine/hybrid.rs): the slots of expert `e`'s three matrices when all are in VRAM,
@@ -994,7 +1307,7 @@ impl Cache {
                     continue;
                 }
                 // Out of room: stop here, but still send what was given slots (they are marked as holding it).
-                let Some(slot) = self.victim() else { break 'all };
+                let Some(slot) = self.victim_for(if self.native { t.bytes / 256 } else { self.slot_bytes }) else { break 'all };
                 self.detach(slot);
                 self.attach(key, slot);
                 // Recent enough to survive until the layer it was fetched for.
@@ -1040,7 +1353,7 @@ impl Cache {
         }
         self.misses += 1;
         // Not one handed out since `begin`; among a random sample the stalest, with credit for being popular.
-        let slot = self.victim().ok_or("the expert cache is too small for one block")?;
+        let slot = self.victim_for(if self.native { t.bytes / 256 } else { self.slot_bytes }).ok_or("the expert cache is too small for one block")?;
         self.detach(slot);
         self.attach(key, slot);
         self.used[slot] = self.clock;
@@ -1051,7 +1364,7 @@ impl Cache {
     }
 
     /// Sends the raw blocks of `misses` to the GPU and repacks them into their slots, `STAGED` at a time.
-    fn transfer(&mut self, gpu: &Gpu, which: u8, misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<()> {
+    fn transfer(&mut self, gpu: &Gpu, which: u8, misses: &mut [(Kind, usize, usize, u64)]) -> Res<()> {
         self.transfer_bytes += misses.iter().map(|m| m.2 as u64).sum::<u64>();
         // The wider GGUF formats are already in kernel layout: pinned experts are copied straight from page-locked RAM,
         // the rest come from the SSD tier (parallel direct reads) when it is set up, else through the ring.
@@ -1204,4 +1517,10 @@ impl Cache {
         }
         Ok((checked, bad))
     }
+}
+
+/// ADA_OFTEN_DECAY: lookups between halvings of the experts' popularity (default 4096; 0 = never).
+fn decay_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| crate::flags::var("ADA_OFTEN_DECAY").and_then(|v| v.parse().ok()).unwrap_or(4096))
 }

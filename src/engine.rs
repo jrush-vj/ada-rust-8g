@@ -272,6 +272,9 @@ pub struct Engine<'g> {
     ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     /// The state after a system prompt, kept to start later conversations that begin with it.
     pub saved: Option<Snapshot>,
+    /// P24: the state after the last long prompt (at most one snapshot, bounded by the GPU window) and its next-token
+    /// logits, for reusing a repeated or extended prompt without reprocessing it.
+    prefix: Option<(Snapshot, Vec<f32>)>,
     /// Where the prompt being fed ends, so prompt buffers need not reach the whole context.
     pub(crate) prompt_end: usize,
     /// What the expert cache held before a long prompt streamed every expert through it, put back when it ends.
@@ -436,19 +439,23 @@ fn available_ram() -> usize {
 /// - a prompt block's host buffers (embeddings and per-layer embeddings: page-locked copies and the decoded rows,
 ///   about 0.5 GiB at 8,192 tokens) and the SSD staging buffer (256 MiB);
 /// - the file-backed memory that remains: per-layer embedding rows read through the mapping (peaks of ~1.1 GiB of page
-///   cache during a 120K prompt, reclaimed as it goes), or the row cache of ADA_PLE_IO=direct.
+///   cache during a 120K prompt, reclaimed as it goes), or the row cache of ADA_PLE_IO=direct. This part scales with the
+///   configured context: short coding contexts (<=32K) need much less than the 1 GiB long-prompt estimate, and the
+///   reclaimed RAM keeps more expert matrices pinned on models that do not fit in RAM (UD-Q4_K_XL).
 /// Experts are read from the file with direct I/O, so their page cache needs no room. Until 2026-12-17 this was a flat
 /// 5 GB, which left ~4.3 GiB unused during a 120K prompt and 1.7 GB of experts in the file (read again from the SSD by
 /// every prompt block: ~36 GiB per 120K prompt).
-fn pin_reserve() -> usize {
+fn pin_reserve(context: usize) -> usize {
     if let Some(mb) = crate::flags::var("ADA_PIN_RESERVE_MB").and_then(|v| v.parse::<usize>().ok()) {
         return mb << 20;
     }
     let block = crate::prefill::block_size() * D * 4;
-    let prompt = 4 * block + (256 << 20) + (256 << 20);
+    let prompt = if context <= 32768 { 512 << 20 } else { 4 * block + (256 << 20) + (256 << 20) };
     let ple = if crate::flags::var("ADA_PLE_IO") == Some("direct") {
         crate::flags::var("ADA_PLE_CACHE_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20
-    } else { 1 << 30 };
+    } else {
+        ((1usize << 30) * context.min(131072) / 131072).max(256 << 20)
+    };
     (1 << 30) + prompt + ple
 }
 
@@ -572,6 +579,15 @@ impl<'g> Engine<'g> {
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
             Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: matrix(&format!("{prefix}_{down}.weight"))?, up: matrix(&format!("{prefix}_up.weight"))? })
         };
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE init free_vram_mib={} avail_ram_mib={}", gpu.free_memory()? >> 20, available_ram() >> 20);
+        }
+        // A missing table would silently bypass the trained n-gram branch.
+        if !model.tensors.contains_key("per_layer_token_embd.weight")
+            && model.tensors.keys().any(|key| key.ends_with(".ple_key.weight"))
+        {
+            return Err("model has PLE layers but lacks per_layer_token_embd.weight; use a complete GGUF".into());
+        }
         let mut layers = Vec::new();
         for il in 0..LAYERS {
             let n = |m: &str| format!("blk.{il}.{m}");
@@ -723,13 +739,50 @@ impl<'g> Engine<'g> {
         let output = matrix("output.weight")?;
         let vocab = output.rows;
         // the draft layer before the expert cache takes what VRAM is left
-        let mtp = if std::env::var_os("ADA_MTP").is_some_and(|v| v != "0") && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight")) {
-            if window < context && (!crate::flags::is("ADA_TIERED_MTP", "1") ||
+        let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
+        // P27: low-overhead load-time break-even policy (evaluated once before allocation; no per-token cost).
+        // Expected completion comes from ADA_EXPECT_TOKENS (conservative default 1024); latency primitives default to
+        // measured baselines (1500 prefill / 45 decode tok/s, 4% tiered prefill penalty, 15% decode gain, 0.6 s draft
+        // reload) and can be overridden. Break-even = incremental first-token time / seconds saved per output token.
+        let pnum = |k: &str, d: f64| crate::flags::var(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d);
+        let expect_tokens = pnum("ADA_EXPECT_TOKENS", 1024.0);
+        let prompt_est = pnum("ADA_EXPECT_PROMPT_TOKENS", (context / 2).max(1024) as f64);
+        let prefill_tps = pnum("ADA_POLICY_PREFILL_TPS", 1500.0);
+        let decode_tps = pnum("ADA_POLICY_DECODE_TPS", 45.0);
+        let penalty = pnum("ADA_POLICY_PREFILL_PENALTY", 0.04).min(0.5);
+        let gain = pnum("ADA_POLICY_DECODE_GAIN", 0.15).min(1.0);
+        let reload_s = crate::flags::var("ADA_POLICY_RELOAD_COST_S").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.6);
+        let delta_ttft = (prompt_est / prefill_tps) * (penalty / (1.0 - penalty)) + reload_s;
+        let save_per_token = (1.0 / decode_tps) * (gain / (1.0 + gain));
+        let breakeven = delta_ttft / save_per_token.max(1e-9);
+        let has_draft = model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight"));
+        let support = window < context && context <= 131072
+            && layers.iter().all(|l| l.experts.iter().all(|t| native_expert(t.kind)))
+            && available_ram() >= experts_bytes.saturating_add(pin_reserve(context));
+        let auto_tiered = support && expect_tokens >= breakeven;
+        if window < context && has_draft && crate::flags::var("ADA_TIERED_MTP").is_none() {
+            eprintln!("P27 policy: support={support} expected_tokens={expect_tokens:.0} breakeven_tokens={breakeven:.0} delta_ttft={delta_ttft:.2}s saving_us_per_token={:.0} -> auto_tiered={auto_tiered}",
+                save_per_token * 1e6);
+        }
+        let tiered = match crate::flags::var("ADA_TIERED_MTP").as_deref() {
+            Some("1") => true,
+            Some(_) => false,
+            None => auto_tiered,
+        };
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE mtp_decision auto_tiered={auto_tiered} tiered={tiered} has_draft={has_draft} avail_ram_mib={} free_vram_mib={} experts_gb={:.2}",
+                available_ram() >> 20, gpu.free_memory()? >> 20, experts_bytes as f64 / 1e9);
+        }
+        let mut mtp = if std::env::var_os("ADA_MTP").is_some_and(|v| v != "0") && has_draft {
+            if window < context && (!tiered ||
                 layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
                 eprintln!("MTP with a host KV tier requires QSA and ADA_TIERED_MTP=1: off");
                 None
             } else {
                 let started = std::time::Instant::now();
+                if window < context && tiered && crate::flags::var("ADA_TIERED_MTP").is_none() {
+                    eprintln!("tiered MTP auto-enabled for model with RAM-resident experts (context {context})");
+                }
                 // ADA_MTP_FILE: the draft layer from a standalone GGUF (e.g. unsloth's updated mtp-*.gguf) instead of
                 // the model's own blk.40
                 let m = match std::env::var("ADA_MTP_FILE") {
@@ -746,13 +799,19 @@ impl<'g> Engine<'g> {
         if copy && mtp.is_some() {
             return Err("ADA_SPEC=copy requires ADA_MTP=0".into());
         }
-        if copy && window < context && (!crate::flags::is("ADA_TIERED_MTP", "1") ||
+        if copy && window < context && (!tiered ||
             layers.iter().any(|l| matches!(l.mix, Mix::Attention { qsa: None, .. }))) {
             return Err("tiered lookup requires QSA and ADA_TIERED_MTP=1".into());
         }
-        let verifier = if copy || mtp.is_some() {
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE after_mtp mtp={} free_vram_mib={} avail_ram_mib={}", mtp.is_some(), gpu.free_memory()? >> 20, available_ram() >> 20);
+        }
+        let mut verifier = if copy || mtp.is_some() {
             Some(mtp::Verifier::new(context, window, vocab, mtp.is_some())?)
         } else { None };
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE after_verifier verifier={} free_vram_mib={} avail_ram_mib={}", verifier.is_some(), gpu.free_memory()? >> 20, available_ram() >> 20);
+        }
         let f = |floats: usize| zeroed(floats);
         let s = Scratch {
             res: f(WIDE)?,
@@ -812,11 +871,32 @@ impl<'g> Engine<'g> {
             eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
         };
         let blas = crate::blas::Blas::new()?;
-        // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
-        let free = gpu.free_memory()?;
         // ADA_VRAM_MARGIN_MIB: the VRAM left out of the cache for what is allocated after it (default 350)
         let margin = crate::flags::var("ADA_VRAM_MARGIN_MIB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(350) << 20;
+        // P26: an automatic tiered-MTP draft is only useful if the remaining VRAM still fits a sane prompt block.
+        // Unbound's larger dense weights leave only 1.3 GiB lendable with draft+verifier, dropping the prefill block
+        // from 6144 to 2048 tokens and tripling passes; fall back to plain MTP-off (or no tiered draft) in that case.
+        if window < context && auto_tiered && crate::flags::var("ADA_TIERED_MTP").is_none() && native && largest > 0 {
+            let free_with = gpu.free_memory()?;
+            let approx_slots = (free_with.saturating_sub(margin) / largest).max(64);
+            let lend_slots = approx_slots - 2048.min(approx_slots / 2);
+            let lend_bytes = lend_slots.saturating_mul(largest);
+            let need = crate::prefill::Batch::size(context, 4096, context);
+            if lend_bytes < need {
+                eprintln!("tiered MTP auto-disabled: projected cache lendable {} MiB < prompt staging {} MiB at block 4096 (context {context}); using plain decode",
+                    lend_bytes >> 20, need >> 20);
+                mtp = None;
+                verifier = None;
+                gpu.sync()?;
+            }
+        }
+        // The expert cache takes what VRAM is left, less a margin, unless a size was asked for.
+        let free = gpu.free_memory()?;
         let mut cache = Cache::new(gpu, if expert_cache == 0 { free.saturating_sub(margin) } else { expert_cache }, native.then_some(largest))?;
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE cache_created free_before_margin_mib={} margin_mib={} slots={} slot_bytes={} lendable_mib={} free_after_mib={}",
+                free >> 20, margin >> 20, cache.slots(), cache.slot_bytes(), cache.lendable() >> 20, gpu.free_memory()? >> 20);
+        }
         if !crate::flags::is("ADA_DIRECT_PIN", "1") {
             for l in &layers {
                 l.experts.iter().for_each(|t| model.prefetch(t));
@@ -841,12 +921,11 @@ impl<'g> Engine<'g> {
         }
         // Every expert in page-locked RAM (about 12 GB, locked), so misses are copied by the GPU without the CPU: done
         // when RAM allows it, unless ADA_PIN=0.
-        let experts_bytes: usize = layers.iter().flat_map(|l| l.experts.iter().map(|t| t.bytes)).sum();
         // The larger quantizations pin what free RAM allows, less `pin_reserve()`; ADA_PIN_GB fixes it.
         let budget = match crate::flags::var("ADA_PIN_GB").and_then(|v| v.parse::<usize>().ok()) {
             Some(gb) => gb << 30,
             None if native => {
-                let (avail, reserve) = (available_ram(), pin_reserve());
+                let (avail, reserve) = (available_ram(), pin_reserve(context));
                 eprintln!("pinning budget: {:.2} GiB available less {:.2} GiB reserve", avail as f64 / (1u64 << 30) as f64, reserve as f64 / (1u64 << 30) as f64);
                 avail.saturating_sub(reserve)
             }
@@ -862,6 +941,9 @@ impl<'g> Engine<'g> {
             let started = std::time::Instant::now();
             let bytes = cache.hold_in_ram(model, |il, m| &layers[il].experts[m], budget, &profile)?;
             eprintln!("{:.1} GB of experts held in page-locked RAM in {:.1} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64());
+            if crate::flags::has("ADA_P26_TRACE") {
+                eprintln!("P26_TRACE after_pinning pinned_gb={:.2} avail_ram_mib={} free_vram_mib={}", bytes as f64 / 1e9, available_ram() >> 20, gpu.free_memory()? >> 20);
+            }
         }
         if !warm_first {
             warm(&mut cache)?;
@@ -877,7 +959,7 @@ impl<'g> Engine<'g> {
             }
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prefix: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -1069,6 +1151,38 @@ impl<'g> Engine<'g> {
         self.saved = Some(Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, mpos, pos_next: pos_next as i64 as i32 });
         eprintln!("loaded the saved system-prompt state ({n} tokens, {mb} MB) in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
         true
+    }
+
+    /// P24: save the prompt-end state for repeated or extended prompts. Bounded to one snapshot within the GPU
+    /// window; skipped when RAM headroom is small or for short prompts where snapshotting costs more than it saves.
+    pub fn save_prefix(&mut self, logits: &[f32]) {
+        if crate::flags::is("ADA_PREFIX_REUSE", "0") || !self.images.is_empty() { return; }
+        let n = self.tokens.len();
+        if n < 1024 || n > self.window { return; }
+        if let Some((s, _)) = &self.prefix {
+            if s.tokens == self.tokens { return; }
+        }
+        let bytes: usize = self.snapshot_parts(n).iter().map(|p| p.1).sum();
+        if available_ram() < bytes.saturating_add(768 << 20) { return; }
+        if let Ok(s) = self.snapshot() {
+            self.prefix = Some((s, logits.to_vec()));
+        }
+    }
+
+    /// P24: length of the saved prefix when `prompt` starts with it (exact repeat or extension).
+    pub fn prefix_match(&self, prompt: &[u32]) -> Option<usize> {
+        let (s, _) = self.prefix.as_ref()?;
+        (prompt.len() >= s.tokens.len() && prompt.starts_with(&s.tokens)).then_some(s.tokens.len())
+    }
+
+    /// P24: restore the saved prefix state and return its next-token logits.
+    pub fn restore_prefix(&mut self) -> Res<Vec<f32>> {
+        let Some((s, l)) = self.prefix.take() else { return Err("no saved prefix".into()); };
+        let r = self.restore(&s);
+        let out = l.clone();
+        self.prefix = Some((s, l));
+        r?;
+        Ok(out)
     }
 
     /// Puts back the state of a `snapshot`.
@@ -1349,39 +1463,7 @@ impl<'g> Engine<'g> {
                 if let (Some(p), true) = (dump, list != 0) {
                     crate::lcdump::put_mem("list", p, il, list, QSA_TOP * 4)?;
                 }
-                // Every cell up to pos (then pos < window, so slot = cell), or the kept ones: gathered from both tiers
-                // when the host holds some, else listed.
-                let (keys, values, cells) = match (list, host) {
-                    (0, _) => (keys.ptr, values.ptr, 0),
-                    (_, Some(h)) if h.pages.is_some() => {
-                        let p = h.pages.as_ref().expect("matched");
-                        (keys.ptr, values.ptr, self.pages_step(h, p, list, pos, n, keys.ptr, values.ptr)?)
-                    }
-                    (_, Some(h)) => {
-                        let (gk, gv) = self.gathered();
-                        let plan = if h.slots == 0 { 0 } else { self.far_plan_at() };
-                        if plan != 0 {
-                            self.run("far_plan", 1, QSA_TOP as u32, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(self.window as i32), Arg::I32(h.slots as i32), Arg::Ptr(h.tags.ptr), Arg::Ptr(h.claim.ptr), Arg::Ptr(plan)])?;
-                        }
-                        self.run("kv_gather", n.div_ceil(2), 256, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(n as i32), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::Ptr(gk), Arg::Ptr(gv), Arg::Ptr(plan), Arg::Ptr(h.far.ptr)])?;
-                        (gk, gv, 0)
-                    }
-                    (_, None) => {
-                        let cells = self.qsa_cells_at();
-                        self.each("qsa_cells_list", n, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(n as i32), Arg::Ptr(cells)])?;
-                        (keys.ptr, values.ptr, cells)
-                    }
-                };
-                // split over the cells (at most 64 parts), then joined (kernels/qsa_attn.cuh)
-                let per = n.div_ceil(64).next_multiple_of(64).max(64);
-                let chunks = n.div_ceil(per);
-                self.k["attn_decode"].launch_2d(
-                    chunks as u32,
-                    2,
-                    256,
-                    &[Arg::Ptr(s.xn.ptr), Arg::I32(512), Arg::Ptr(keys), Arg::Ptr(values), Arg::Ptr(cells), Arg::I32(n as i32), Arg::I32(per as i32), Arg::F32(0.0625), Arg::Ptr(s.attn.ptr)],
-                )?;
-                self.each("attn_combine", 16 * 256, &[Arg::Ptr(s.attn.ptr), Arg::I32(chunks as i32), Arg::Ptr(s.gate.ptr)])?;
+                self.attend_row(keys, values, host.as_ref(), pos, list, n, s.xn.ptr, s.gate.ptr)?;
                 if let Some(p) = dump {
                     crate::lcdump::put_mem("attn", p, il, s.gate.ptr, 4096 * 4)?;
                 }
@@ -1389,6 +1471,51 @@ impl<'g> Engine<'g> {
                 out.mul(s.gate.ptr, s.block.ptr)
             }
         }
+    }
+
+    pub(crate) fn score_queries(&self, qi: u64, pooled: u64, scores: u64, nb: usize, n: usize) -> Res<()> {
+        self.k["qsa_scores"].launch_2d(nb.div_ceil(8) as u32, n as u32, 256,
+            &[Arg::Ptr(qi), Arg::Ptr(pooled), Arg::Ptr(scores), Arg::I32(nb as i32)])
+    }
+
+    /// One query, using the same gather, far-cache policy and reduction for
+    /// plain decode and multi-row verification. The caller serializes KV writes.
+    pub(crate) fn attend_row(&self, keys: &Mem, values: &Mem, host: Option<&HostKv>,
+                             pos: usize, list: u64, n: usize, query: u64, output: u64) -> Res<()> {
+        let s = &self.s;
+        // Every cell up to pos (then pos < window, so slot = cell), or the kept ones: gathered from both tiers
+        // when the host holds some, else listed.
+        let (keys, values, cells) = match (list, host) {
+            (0, _) => (keys.ptr, values.ptr, 0),
+            (_, Some(h)) if h.pages.is_some() => {
+                let p = h.pages.as_ref().expect("matched");
+                (keys.ptr, values.ptr, self.pages_step(h, p, list, pos, n, keys.ptr, values.ptr)?)
+            }
+            (_, Some(h)) => {
+                let (gk, gv) = self.gathered();
+                let plan = if h.slots == 0 { 0 } else { self.far_plan_at() };
+                if plan != 0 {
+                    self.run("far_plan", 1, QSA_TOP as u32, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(self.window as i32), Arg::I32(h.slots as i32), Arg::Ptr(h.tags.ptr), Arg::Ptr(h.claim.ptr), Arg::Ptr(plan)])?;
+                }
+                self.run("kv_gather", n.div_ceil(2), 256, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(n as i32), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::Ptr(gk), Arg::Ptr(gv), Arg::Ptr(plan), Arg::Ptr(h.far.ptr)])?;
+                (gk, gv, 0)
+            }
+            (_, None) => {
+                let cells = self.qsa_cells_at();
+                self.each("qsa_cells_list", n, &[Arg::Ptr(list), Arg::I32(pos as i32), Arg::I32(n as i32), Arg::Ptr(cells)])?;
+                (keys.ptr, values.ptr, cells)
+            }
+        };
+        // split over the cells (at most 64 parts), then joined (kernels/qsa_attn.cuh)
+        let per = n.div_ceil(64).next_multiple_of(64).max(64);
+        let chunks = n.div_ceil(per);
+        self.k["attn_decode"].launch_2d(
+            chunks as u32,
+            2,
+            256,
+            &[Arg::Ptr(query), Arg::I32(512), Arg::Ptr(keys), Arg::Ptr(values), Arg::Ptr(cells), Arg::I32(n as i32), Arg::I32(per as i32), Arg::F32(0.0625), Arg::Ptr(s.attn.ptr)],
+        )?;
+        self.each("attn_combine", 16 * 256, &[Arg::Ptr(s.attn.ptr), Arg::I32(chunks as i32), Arg::Ptr(output)])
     }
 
     // Causal microbatch: write the next KV row only after the preceding
@@ -1441,6 +1568,27 @@ impl<'g> Engine<'g> {
         }
         let l = &self.layers[il];
         let s = &self.s;
+        // The experimental paths are for native, single-token, rank-ordered decode.
+        let eligible = split_misses() && exact_sum() && self.cpu_pool.is_none()
+            && !debug_skip_misses() && decode_tail_skip().is_none()
+            && l.expert_few.0.is_some() && l.experts.iter().all(|t| native_expert(t.kind));
+        static PIPE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        static CPU_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static SCHED_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let pipeline = eligible && *PIPE.get_or_init(|| crate::flags::is("ADA_DECODE_PIPE", "1"));
+        // P19: 0 = GPU-only, 1 = P13 threshold heuristic (`ADA_DECODE_CPU_MIN`), 2 = adaptive cost-based scheduler.
+        let mode = *MODE.get_or_init(|| {
+            if crate::flags::is("ADA_DECODE_SCHED", "0") || crate::flags::var("ADA_DECODE_CPU_MIN") == Some("0") { return 0; }
+            if crate::flags::is("ADA_DECODE_SCHED", "p13") || crate::flags::var("ADA_DECODE_CPU_MIN").is_some() { return 1; }
+            if crate::flags::is("ADA_DECODE_SCHED", "1") || crate::flags::var("ADA_DECODE_SCHED").is_none() { return 2; }
+            0
+        });
+        let cpu_min = *CPU_MIN.get_or_init(|| crate::flags::var("ADA_DECODE_CPU_MIN")
+            .and_then(|v| v.parse().ok()).filter(|n| (4..=24).contains(n)).unwrap_or(0));
+        let sched_min = *SCHED_MIN.get_or_init(|| crate::flags::var("ADA_DECODE_SCHED_MIN")
+            .and_then(|v| v.parse().ok()).filter(|n| (3..=24).contains(n)).unwrap_or(3));
+        let schedule = eligible && mode != 0 && (mode != 1 || cpu_min != 0) && !crate::cpu_experts::i16_input();
         l.router.mul(s.mixed.ptr, s.logits8.ptr)?;
         // The next layer's router on this layer's input: a guess at which experts it will want.
         // Only worth a second router pass when fetching ahead is on (or its accuracy is being measured).
@@ -1454,7 +1602,7 @@ impl<'g> Engine<'g> {
         self.routed.wait_in(&self.copier)?;
         self.prefetch_next(il)?;
         s.logits8.read_async(&mut self.pinned, 512 * 4, &self.copier)?;
-        if self.cpu_pool.is_some() {
+        if self.cpu_pool.is_some() || schedule {
             s.mixed.read_async(&mut self.pinned_x, D * 4, &self.copier)?;
         }
         self.landed.record(&self.copier)?;
@@ -1483,11 +1631,25 @@ impl<'g> Engine<'g> {
         let l = &self.layers[il];
         self.chosen = ids;
         self.cache.begin();
+        if schedule { self.cache.sample_landing(std::time::Instant::now()); }
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
         // Uncached experts come in beside the main stream, which meanwhile works on the cached ones; then on those.
         // With two or more experts uncached, the CPU takes the one with the smallest weight while PCIe brings the others.
         let mut on_cpu = 0u8;
-        if split_misses() && self.cpu_pool.is_some() {
+        if schedule {
+            on_cpu = if mode == 1 {
+                self.cache.cpu_candidate(il, &ids, cpu_min)
+            } else {
+                self.cache.adaptive_candidates(il, &ids, sched_min)
+            };
+            for i in 0..8 {
+                if on_cpu & (1 << i) != 0 { self.cache.note_elsewhere(il, ids[i]); }
+            }
+            self.cache.note_offloaded(on_cpu != 0);
+        } else if eligible {
+            self.cache.note_offloaded(false);
+        }
+        if !schedule && split_misses() && self.cpu_pool.is_some() {
             let missing: Vec<usize> = (0..8).filter(|&i| !self.cache.is_cached(il, ids[i])).collect();
             if missing.len() >= 2 {
                 let pick = *missing.iter().min_by(|&&a, &&b| scores[a].total_cmp(&scores[b])).expect("not empty");
@@ -1506,7 +1668,7 @@ impl<'g> Engine<'g> {
             crate::prefill::TAIL_SKIPPED.fetch_add(u64::from(skipped.count_ones()), std::sync::atomic::Ordering::Relaxed);
         }
         let (slots, missed) = if split_misses() {
-            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids, on_cpu | skipped)?
+            self.cache.get_layer_split(self.gpu, self.model, il, tensors, &ids, on_cpu | skipped, pipeline)?
         } else {
             (self.cache.get_layer(self.gpu, self.model, il, tensors, &ids)?, 0)
         };
@@ -1526,12 +1688,12 @@ impl<'g> Engine<'g> {
         }
         // Exact sums (the default, ADA_EXACT_SUM=0 restores the old ones): every expert's down projection goes to its own
         // row and the rows are added in router rank order, so the result does not depend on which experts happened to be
-        // cached, while the cached ones still compute as the others come in. (Not with experts computed on the CPU.)
-        let parts = exact_sum() && on_cpu == 0 && !debug_skip_misses();
+        // cached. The adaptive CPU path supplies its own rank row too.
+        let parts = exact_sum() && (on_cpu == 0 || schedule) && !debug_skip_misses();
         // CUDA reductions over two partial sums depend on which matrices
         // happened to be cached. Scatter the gate/up products to router
         // rank instead, and run the ordinary eight-expert down kernel once.
-        if ngroups == 2 && on_cpu == 0 && !parts {
+        if ngroups == 2 && on_cpu == 0 && !parts && skipped == 0 {
             let (s, l) = (&self.s, &self.layers[il]);
             if let Some(gu) = &l.ordered_gateup {
                 let mut tables = [0u64; 48];
@@ -1560,9 +1722,9 @@ impl<'g> Engine<'g> {
                 ngroups = 0;
             }
         }
-        let mut cpu_done = on_cpu == 0;
+        let mut cpu_done = on_cpu == 0 || schedule;
         for (part, &(group, late)) in group_list[..ngroups].iter().enumerate() {
-            if late {
+            if late && !pipeline {
                 if !cpu_done {
                     self.cpu_expert(il, &ids, &scores, on_cpu)?;
                     cpu_done = true;
@@ -1589,14 +1751,38 @@ impl<'g> Engine<'g> {
                 }
             }
             let (s, l) = (&self.s, &self.layers[il]);
-            let (tables_at, scores_at, out) = (s.tables.ptr + (part * 6 * 64) as u64, s.scores.ptr + (part * 32) as u64, if part == 0 { &s.a } else { &s.a2 });
-            self.ring.send(self.gpu, tables_at, &tables)?;
-            self.ring.send(self.gpu, scores_at, &weights)?;
+            let out = if part == 0 { &s.a } else { &s.a2 };
+            let (tables_at, scores_at) = if pipeline && missed != 0 {
+                // Don't queue tiny H2D table transfers behind the bulk expert copies.
+                // Each group has a separate host slice. The next layer's router
+                // read fences both copies. Main-stream order allows reusing s.tables.
+                let offset = 2048 + part * 512;
+                // SAFETY: the upper 2 KiB of the 4 KiB router buffer are unused.
+                // Each group writes 384 bytes of addresses and 32 bytes of weights.
+                unsafe {
+                    let p = self.pinned.as_mut_ptr().add(offset);
+                    std::ptr::copy_nonoverlapping(tables.as_ptr().cast::<u8>(), p, 384);
+                    std::ptr::copy_nonoverlapping(weights.as_ptr().cast::<u8>(), p.add(384), 32);
+                }
+                let src = self.pinned.device_ptr()? + offset as u64;
+                self.each("copy_f32", 104, &[Arg::Ptr(src), Arg::Ptr(s.tables.ptr), Arg::I32(104)])?;
+                if late { self.cache.wait_gate()?; }
+                (s.tables.ptr, s.tables.ptr + 384)
+            } else {
+                let t = s.tables.ptr + (part * 6 * 64) as u64;
+                let w = s.scores.ptr + (part * 32) as u64;
+                self.ring.send(self.gpu, t, &tables)?;
+                self.ring.send(self.gpu, w, &weights)?;
+                (t, w)
+            };
             let table = |i: usize| Arg::Ptr(tables_at + (i * 64) as u64);
             // exact: each member's down projection into the row of its router rank (the routes are in rank order)
             let order = (0..count).fold(0i32, |o, i| o | ((members[i] as i32) << (3 * i)));
-            let down_parts = |h: u64, u: u64| l.expert_parts.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(h), Arg::Ptr(u),
-                Arg::Ptr(scores_at), Arg::Ptr(s.parts8.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32), Arg::I32(order)]);
+            let down_parts = |h: u64, u: u64| {
+                if pipeline && late { self.cache.wait_misses()?; }
+                l.expert_parts.launch(expert_blocks().1, 256, &[table(4), table(5), Arg::Ptr(h), Arg::Ptr(u),
+                    Arg::Ptr(scores_at), Arg::Ptr(s.parts8.ptr), Arg::I32(512), Arg::I32(D as i32), Arg::I32(count as i32), Arg::I32(order)])
+            };
             match (&l.expert_gateup, &l.expert_few.0) {
                 // fewer than 8: only those read (blocks in proportion)
                 (_, Some(gu)) if count < 8 => {
@@ -1629,7 +1815,15 @@ impl<'g> Engine<'g> {
                 }
             }
         }
-        if !cpu_done {
+        if schedule && on_cpu != 0 {
+            // Both GPU groups are queued. CPU computation now overlaps the
+            // remaining transfers and math. Join before the rank-ordered sum.
+            for rank in 0..8 {
+                if on_cpu & (1 << rank) != 0 {
+                    self.decode_cpu_rank(il, ids[rank], rank, scores[rank])?;
+                }
+            }
+        } else if !cpu_done {
             self.cpu_expert(il, &ids, &scores, on_cpu)?;
         }
         self.mark("expert maths")?;
@@ -1716,7 +1910,7 @@ impl<'g> Engine<'g> {
         self.norm(qi, x.q_norm.ptr, qi, 512, 128, 128)?;
         let rp = self.mpos_host.get(pos).map_or(pos as i32, |p| p[0]);
         self.each("rope", 4 * 32, &[Arg::Ptr(qi), Arg::I32(4), Arg::I32(128), Arg::I32(ROPE_DIMS), Arg::I32(rp), Arg::F32(ROPE_BASE)])?;
-        self.run("qsa_scores", nv.div_ceil(8), 256, &[Arg::Ptr(qi), Arg::Ptr(x.pooled.ptr), Arg::Ptr(scores), Arg::I32(nv as i32)])?;
+        self.score_queries(qi, x.pooled.ptr, scores, nv, 1)?;
         let dump = crate::flags::var("ADA_QSA_DUMP");
         self.run(Self::qsa_kernel(None), 1, 1024, &[Arg::Ptr(scores), Arg::Ptr(if dump.is_some() { flags } else { 0 }), Arg::I32(nv as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
         // ADA_QSA_DUMP=dir: this layer's block scores and picks, overwritten each token (the last one stays)

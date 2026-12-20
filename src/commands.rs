@@ -213,8 +213,34 @@ pub fn run(args: Vec<String>) -> Res<()> {
             // the system-prompt state an earlier run saved, if it still fits this model, binary and settings
             engine.load_snapshot();
             // the first request's one-time costs, paid before the server answers (ADA_NO_WARMUP=1 skips)
+            // P9/P10 measured the mixed IQ4_XS/Q4_K model with a host KV tier and no drafter.
+            // Keep short-context, tiered MTP and other formats opt-in.
+            let isolate = crate::flags::var("ADA_WARMUP_ISOLATE");
+            let policy_only = isolate == Some("policy");
+            let automatic = engine.context > engine.window && engine.mtp.is_none()
+                && engine.layers.iter().all(|l| {
+                    use crate::quant::Kind;
+                    l.experts[0].kind == Kind::Iq4Xs && l.experts[1].kind == Kind::Iq4Xs
+                        && l.experts[2].kind == Kind::Q4K
+                });
+            let preserve = !crate::flags::has("ADA_NO_WARMUP")
+                && (isolate == Some("1") || policy_only || (isolate.is_none() && automatic));
+            let startup = preserve.then(|| engine.cache.startup_cache());
             if let Err(e) = run::warm_up(&mut engine, &tokenizer) {
+                if preserve { return Err(e); }
                 eprintln!("warm-up failed: {e}");
+            }
+            if let Some(saved) = startup {
+                let start = std::time::Instant::now();
+                engine.kv_need(run::context())?;
+                if policy_only {
+                    engine.cache.restore_policy(&gpu, saved)?;
+                    eprintln!("warm-up eviction policy restored, resident experts unchanged");
+                } else {
+                    let layers = &engine.layers;
+                    let n = engine.cache.restore_startup(&gpu, &model, saved, |l, m| &layers[l].experts[m])?;
+                    eprintln!("warm-up isolated, restored {n} expert matrices in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+                }
             }
             // ADA_MAIN_CPU=4,6 or 4-7: the serving thread (it routes every layer of every token) on those CPUs. Set after
             // loading, so the worker pools made during loading keep every CPU; threads started later inherit this set.

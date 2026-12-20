@@ -32,10 +32,13 @@ pub struct Controller {
 
 impl Controller {
     pub fn choose(&mut self, lookup: bool) -> usize {
+        self.choose_from(lookup, min_drafts())
+    }
+
+    fn choose_from(&mut self, lookup: bool, lo: usize) -> usize {
         let count = if lookup { 5 } else { 4 };
         // ADA_SPEC_MIN: the fewest drafts an MTP step makes (default 1: with checks this cheap a plain step never pays
         // when a draft is kept even 1 time in 6; 0 restores the plain-step arm)
-        let lo = min_drafts();
         if let Some(i) = (lo..count).find(|&i| self.arms[i].trials < 2) {
             return i;
         }
@@ -130,21 +133,105 @@ impl Suffix {
     }
 }
 
+/// Prompt-only continuation proposals. A short match is useful for verbatim
+/// extraction but only when the best occurrences agree about what follows.
+pub struct PromptDraft {
+    last: HashMap<[u32; 2], usize>,
+    previous: Vec<usize>,
+    len: usize,
+    cooldown: usize,
+    rejected: usize,
+}
+
+impl PromptDraft {
+    pub fn new(prompt: &[u32]) -> Self {
+        let mut last = HashMap::new();
+        let mut previous = Vec::with_capacity(prompt.len());
+        for (i, pair) in prompt.windows(2).enumerate() {
+            previous.push(last.insert([pair[0], pair[1]], i).unwrap_or(usize::MAX));
+        }
+        Self { last, previous, len: prompt.len(), cooldown: 0, rejected: 0 }
+    }
+
+    pub fn predict(&mut self, history: &[u32], token: u32, room: usize, eos: u32) -> Vec<u32> {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return vec![];
+        }
+        if room < 2 || history.is_empty() || history.len() < self.len { return vec![]; }
+        let Some(mut pos) = self.last.get(&[history[history.len() - 1], token]).copied() else { return vec![] };
+        let mut best = 0;
+        let mut shared = &history[..0];
+        for _ in 0..16 {
+            let depth = 2 + history[..pos].iter().rev().zip(history[..history.len()-1].iter().rev())
+                .take(14).take_while(|(x,y)| x == y).count();
+            let tail = &history[pos+2..self.len.min(pos+2+room.min(3))];
+            if depth > best {
+                best = depth;
+                shared = tail;
+            } else if depth == best {
+                let equal = shared.iter().zip(tail).take_while(|(x,y)| x == y).count();
+                shared = &shared[..equal];
+            }
+            pos = self.previous[pos];
+            if pos == usize::MAX {
+                let n = shared.iter().take_while(|&&v| v != eos).count();
+                // After repeated failures, require stronger evidence of copying.
+                // A longer match can still restart extraction later in the reply.
+                let minimum = if self.rejected >= 2 { 5 } else { 2 };
+                return if n >= 2 && best >= minimum { shared[..n].to_vec() } else { vec![] };
+            }
+        }
+        vec![] // too frequent to establish agreement within the search budget
+    }
+
+    pub fn observe(&mut self, kept: usize) {
+        if kept == 0 {
+            self.rejected = (self.rejected + 1).min(5);
+            self.cooldown = (1 << (self.rejected + 1)) - 1;
+        } else {
+            self.rejected = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn prompt_drafts_are_bounded_and_unambiguous() {
+        let h = [0,1,2,3,4,5, 9,1,2,3,4,6, 7,1];
+        let mut d = PromptDraft::new(&h);
+        assert_eq!(d.predict(&h,2,3,99), [3,4]);
+        assert!(d.predict(&h,2,3,4).is_empty());
+        assert!(d.predict(&h,2,1,99).is_empty());
+        let mut more = h.to_vec();
+        more.extend([9,1]);
+        assert_eq!(d.predict(&more,2,3,99), [3,4,6]);
+        assert_eq!(d.predict(&more,2,2,99), [3,4]);
+        d.observe(0);
+        for _ in 0..3 { assert!(d.predict(&more,2,3,99).is_empty()); }
+        assert_eq!(d.predict(&more,2,3,99), [3,4,6]);
+        d.observe(0);
+        for _ in 0..8 { assert!(d.predict(&more,2,3,99).is_empty()); }
+        d.observe(2);
+        assert_eq!(d.predict(&more,2,3,99), [3,4,6]);
+        let repeated = [1; 40];
+        assert!(PromptDraft::new(&repeated).predict(&repeated,1,3,99).is_empty());
+    }
+
+    #[test]
     fn prefers_actual_rate_and_revisits_losers() {
         let mut c = Controller::default();
         for _ in 0..160 {
-            let i = c.choose(false);
+            let i = c.choose_from(false, 0);
             c.observe(i, i, [18., 40., 60., 81.][i], 25, 4096);
         }
         assert_eq!(c.current, 0);
         assert!(c.arms.iter().take(4).all(|a| a.trials > 2));
         for _ in 0..320 {
-            let i = c.choose(false);
+            let i = c.choose_from(false, 0);
             c.observe(i, i, [25., 33., 37., 39.][i], 100, 32768);
         }
         assert_eq!(c.current, 3);
@@ -158,7 +245,8 @@ mod tests {
                 c.observe(i, i, [20., 39., 65., 90.][i], 0, 64);
             }
         }
-        assert_eq!(c.choose(false), 0);
+        assert_eq!(c.choose_from(false, 0), 0);
+        assert_eq!(c.choose_from(false, 1), 1);
     }
 
     #[test]

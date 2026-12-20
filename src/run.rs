@@ -177,7 +177,8 @@ pub fn warm_up(engine: &mut Engine, tokenizer: &Tokenizer) -> Res<()> {
     for temperature in [0.0, 0.7] {
         let o = Options { max_tokens: 3, temperature, top_p: 0.8, mtp: false };
         engine.reset()?;
-        generate_with(engine, tokenizer, &prompt, Vec::new(), &o, &mut |_| true)?;
+        // Synthetic requests must not decay or retrain the on-disk expert profile.
+        generate_inner(engine, tokenizer, &prompt, Vec::new(), &o, &mut |_| true, false)?;
     }
     if let Some(s) = engine.saved.take() {
         let restored = engine.restore(&s);
@@ -191,6 +192,11 @@ pub fn warm_up(engine: &mut Engine, tokenizer: &Tokenizer) -> Res<()> {
 
 /// As `generate`, for a prompt with pictures (see `chat_tokens`).
 pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], images: Vec<ImageSpan>, o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Res<Stats> {
+    generate_inner(engine, tokenizer, prompt, images, o, emit, !crate::flags::is("ADA_FREEZE_PROFILE", "1"))
+}
+
+fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], images: Vec<ImageSpan>, o: &Options,
+                  emit: &mut dyn FnMut(&str) -> bool, save_profile: bool) -> Res<Stats> {
     // Reuse the state if the new prompt continues the conversation already in it, pictures included.
     // The previous check lent a stage-free batch. A follow-up prompt may
     // need a full staging buffer even when it contains only a few tokens.
@@ -201,32 +207,39 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
     let same_pictures = fed(&engine.images) == fed(&images);
     let mut images = images;
-    // How much of the prompt the saved system-prompt state already holds: when it holds more than the engine (an
-    // empty engine after a start or a reset continues every prompt), restoring it beats continuing.
-    let saved_len = engine.saved.as_ref()
-        .filter(|s| snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens))
-        .map_or(0, |s| s.tokens.len());
-    if draft_valid && keep >= saved_len && keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
-        // the pictures already fed keep their positions
-        for s in images.iter_mut() {
-            if let Some(old) = engine.images.iter().find(|o| o.start == s.start && o.hash == s.hash) {
-                s.pos0 = old.pos0;
-            }
-        }
-        engine.images = images;
+    // P24: a saved prompt prefix (exact repeat or extension) beats conversation and system-prompt restoration.
+    let prefix_match = if snapshots && images.is_empty() { engine.prefix_match(prompt) } else { None };
+    let mut prefix_logits = None;
+    if prefix_match.is_some() {
+        prefix_logits = Some(engine.restore_prefix()?);
     } else {
-        // a new conversation: from the saved state after its system prompt if it is the same one, else from nothing
-        match engine.saved.take() {
-            Some(s) if snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens) => {
-                engine.restore(&s)?;
-                engine.saved = Some(s);
+        // How much of the prompt the saved system-prompt state already holds: when it holds more than the engine (an
+        // empty engine after a start or a reset continues every prompt), restoring it beats continuing.
+        let saved_len = engine.saved.as_ref()
+            .filter(|s| snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens))
+            .map_or(0, |s| s.tokens.len());
+        if draft_valid && keep >= saved_len && keep < prompt.len() && prompt.starts_with(&engine.tokens) && same_pictures {
+            // the pictures already fed keep their positions
+            for s in images.iter_mut() {
+                if let Some(old) = engine.images.iter().find(|o| o.start == s.start && o.hash == s.hash) {
+                    s.pos0 = old.pos0;
+                }
             }
-            saved => {
-                engine.saved = saved;
-                engine.reset()?;
+            engine.images = images;
+        } else {
+            // a new conversation: from the saved state after its system prompt if it is the same one, else from nothing
+            match engine.saved.take() {
+                Some(s) if snapshots && s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens) => {
+                    engine.restore(&s)?;
+                    engine.saved = Some(s);
+                }
+                saved => {
+                    engine.saved = saved;
+                    engine.reset()?;
+                }
             }
+            engine.images = images;
         }
-        engine.images = images;
     }
     let from = engine.tokens.len();
     let mut logits = vec![0f32; engine.vocab];
@@ -236,22 +249,27 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     // ADA_KPROF_PROMPT=1: kernel times of the prompt, per token
     let prompt_timing = crate::flags::has("ADA_KPROF_PROMPT");
     crate::cuda::KERNEL_TIMING.store(prompt_timing, std::sync::atomic::Ordering::Relaxed);
-    // The start of the first user turn: the state there (the system prompts) is saved for the next conversation. Only
-    // worth it for a real system prompt (b >= 64 below): the template's own effort line is about 10 tokens.
-    let user = tokenizer.encode("<|im_start|>user")?;
-    let boundary = if engine.images.is_empty() { prompt.windows(user.len()).position(|w| w == &user[..]) } else { None };
-    match boundary {
-        Some(b) if snapshots && b > from && b >= 64 && b <= engine.window && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
-            feed(engine, &prompt[from..b], &mut logits)?;
-            let s = engine.snapshot()?;
-            engine.save_snapshot(&s);
-            engine.saved = Some(s);
-            feed(engine, &prompt[b..], &mut logits)?;
+    if from < prompt.len() {
+        // The start of the first user turn: the state there (the system prompts) is saved for the next conversation. Only
+        // worth it for a real system prompt (b >= 64 below): the template's own effort line is about 10 tokens.
+        let user = tokenizer.encode("<|im_start|>user")?;
+        let boundary = if engine.images.is_empty() { prompt.windows(user.len()).position(|w| w == &user[..]) } else { None };
+        match boundary {
+            Some(b) if snapshots && b > from && b >= 64 && b <= engine.window && b < prompt.len() && engine.saved.as_ref().is_none_or(|s| s.tokens[..] != prompt[..b]) => {
+                feed(engine, &prompt[from..b], &mut logits)?;
+                let s = engine.snapshot()?;
+                engine.save_snapshot(&s);
+                engine.saved = Some(s);
+                feed(engine, &prompt[b..], &mut logits)?;
+            }
+            _ => feed(engine, &prompt[from..], &mut logits)?,
         }
-        _ => feed(engine, &prompt[from..], &mut logits)?,
+    } else if let Some(l) = prefix_logits {
+        logits = l;
     }
     if let Some(m) = &mut engine.mtp { m.valid = o.mtp; }
     stats.prompt_seconds = start.elapsed().as_secs_f64();
+    engine.save_prefix(&logits);
     if prompt_timing {
         crate::cuda::KERNEL_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
         let (times, busy) = crate::cuda::kernel_times()?;
@@ -297,7 +315,8 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
     };
     let counters = |e: &Engine| {
         let c = &e.cache;
-        [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions]
+        [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions,
+         c.decode_splits, c.decode_cpu, c.decode_cpu_ns]
     };
     let initial = counters(engine);
     let greedy = o.temperature <= 0.0 && crate::flags::is("ADA_GPU_GREEDY", "1");
@@ -319,6 +338,17 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();
+        // P15: verified prompt continuations for long greedy MTP requests.
+        // Preserve the normal depth controller for all other steps.
+        let mut prompt_draft = (greedy && !copy && cost && !lookup && engine.tokens.len() > engine.window
+            && match crate::flags::var("ADA_PROMPT_DRAFT") {
+                // Short answers over large documents can reuse prompt spans.
+                // Keep open-ended generation on the cost controller.
+                Some("auto") => max_tokens <= 256 && engine.tokens.len() >= 65536,
+                Some("1") => true,
+                _ => false,
+            }).then(|| crate::spec::PromptDraft::new(&engine.tokens));
+        let (mut prompt_steps, mut prompt_sent, mut prompt_kept) = (0usize, 0usize, 0usize);
         let mut index = crate::spec::Lookup::default();
         let mut suffix = crate::spec::Suffix::default();
         // A short suffix often ends right before a new number or identifier.
@@ -353,10 +383,13 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
             let before = engine.cache.misses;
             let pos = engine.tokens.len();
             let room = (max_tokens - stats.generated).min(engine.context - pos - 1);
-            let candidates = if smart { suffix.predict(&engine.tokens, next, room, engine.eos(), minimum) }
+            let candidates = if let Some(d) = &mut prompt_draft { d.predict(&engine.tokens, next, room, engine.eos()) }
+                else if smart { suffix.predict(&engine.tokens, next, room, engine.eos(), minimum) }
                 else if lookup { index.predict(&engine.tokens, next, room, engine.eos()) }
                 else { vec![] };
-            let arm = if cost { controller.choose(!candidates.is_empty()) }
+            let from_prompt = prompt_draft.is_some() && !candidates.is_empty();
+            let arm = if from_prompt { crate::spec::LOOKUP }
+                else if cost { controller.choose(!candidates.is_empty()) }
                 else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
                 else { want };
             if arm == 0 {
@@ -432,7 +465,12 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
                 engine.mtp_set_h(hk + (a * 8192 * 4) as u64)?;
             }
             if trace || cost { engine.gpu.sync()?; }
-            if cost && (from_lookup || arm <= room) {
+            if from_prompt {
+                prompt_steps += 1;
+                prompt_sent += drafts.len();
+                prompt_kept += a;
+                if let Some(d) = &mut prompt_draft { d.observe(a); }
+            } else if cost && (from_lookup || arm <= room) {
                 controller.observe(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
             }
             refill_ms += refill.elapsed().as_secs_f64() * 1000.0;
@@ -455,6 +493,7 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         }
         if trace {
             eprintln!("ADA_STEP {}", serde_json::json!({
+                "prompt_steps":prompt_steps, "prompt_sent":prompt_sent, "prompt_kept":prompt_kept,
                 "prefix_attempted_kept":positions, "depths":depths, "steps":steps,
                 "accepted":kept_total, "drafts":drafted, "draft_ms":times[0]*1000.,
                 "verify_ms":times[1]*1000., "rollback_ms":rollback_ms, "refill_ms":refill_ms,
@@ -498,7 +537,11 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         for (d, before) in delta.iter_mut().zip(initial) { *d -= before; }
         eprintln!("ADA_CACHE {}", serde_json::json!({
             "hits":delta[0], "misses":delta[1], "evictions":delta[2],
-            "expert_h2d_bytes":delta[3], "union_experts":delta[4], "unions":delta[5]
+            "expert_h2d_bytes":delta[3], "union_experts":delta[4], "unions":delta[5],
+            "slots":engine.cache.slots(), "extra":engine.cache.extra(), "usable":engine.cache.usable(),
+            "pipelined_layers":delta[6], "cpu_ranks":delta[7], "cpu_rank_ns":delta[8],
+            "cpu_ema_ns":engine.cache.sched_cpu_ema_ns, "layer_ema_ns":engine.cache.sched_layer_ema_ns,
+            "cpu_samples":engine.cache.sched_cpu_samples, "layer_samples":engine.cache.sched_layer_samples
         }));
     }
     if timing {
@@ -515,8 +558,10 @@ pub fn generate_with(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32],
         eprintln!("next-layer guess: {:.1}% of experts in the top 8, {:.1}% in the top 12", 100.0 * engine.guess_right as f64 / engine.guess_slots as f64, 100.0 * engine.guess_right12 as f64 / engine.guess_slots as f64);
     }
     // Expert usage, for warming the cache at the next start; failing to save it changes nothing else.
-    if let Err(e) = engine.save_profile() {
-        eprintln!("could not save the expert profile: {e}");
+    if save_profile {
+        if let Err(e) = engine.save_profile() {
+            eprintln!("could not save the expert profile: {e}");
+        }
     }
     if crate::flags::has("ADA_LAUNCHES") {
         use std::sync::atomic::Ordering::Relaxed;
@@ -611,6 +656,10 @@ fn feed(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<()> {
     engine.prompt_end = engine.tokens.len() + prompt.len();
     engine.feeding = [&engine.tokens[..], prompt].concat();
     engine.feed_block = engine.prompt_block(engine.prompt_end);
+    if crate::flags::has("ADA_P26_TRACE") {
+        eprintln!("P26_TRACE feed tokens={} prompt={} feed_block={} prompt_end={} cache_slots={} lendable_mib={}",
+            engine.tokens.len(), prompt.len(), engine.feed_block, engine.prompt_end, engine.cache.slots(), engine.cache.lendable() >> 20);
+    }
     let done = feed_blocks(engine, prompt, logits);
     engine.feeding.clear();
     done?;
@@ -628,6 +677,9 @@ fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<(
     let mut blocks = prompt.chunks(engine.feed_block).peekable();
     while let Some(block) = blocks.next() {
         let last = blocks.peek().is_none();
+        if crate::flags::has("ADA_P26_TRACE") {
+            eprintln!("P26_TRACE block pos={} len={} last={} feed_block={}", engine.tokens.len(), block.len(), last, engine.feed_block);
+        }
         // A handful of tokens are quicker one at a time: a block fetches nearly every expert of every layer. Pictures
         // always go through blocks (their positions are 3-D).
         let at = engine.tokens.len();

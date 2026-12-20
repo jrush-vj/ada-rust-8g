@@ -28,6 +28,13 @@ fn half_dense() -> bool {
 /// Prompts at least this long put the expert cache back as it was when they end (`Engine::end_prompt`).
 const REFILL_AFTER: usize = 8192;
 
+/// ADA_REFILL_AFTER: prompts at least this long put back, at their end, the experts their buffers and passage evicted
+/// (default REFILL_AFTER).
+fn refill_after() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| crate::flags::var("ADA_REFILL_AFTER").and_then(|v| v.parse().ok()).unwrap_or(REFILL_AFTER))
+}
+
 fn hgemm16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::flags::has("ADA_HGEMM16"))
@@ -423,7 +430,15 @@ impl Engine<'_> {
 
     /// b.mixed -> b.block for tokens at positions `pos..pos + n`.
     fn sequence_block(&self, b: &Batch, mix: &Mix, il: usize, pos: usize, n: usize) -> Res<()> {
-        if matches!(mix, Mix::Attention { .. }) && self.sparse_rows(n) {
+        let sparse = matches!(mix, Mix::Attention { .. }) && self.sparse_rows(n);
+        // P14: share weight reads across verifier rows once every row uses
+        // sparse selection. Diagnostic dumps and single rows keep the scalar path.
+        let verify_many = sparse && self.mtp_check && (2..=4).contains(&n)
+            && (pos + 1) / QSA_POOL > QSA_TOP
+            && !crate::flags::is("ADA_VERIFY_BATCH", "0")
+            && !crate::flags::has("ADA_QSA_DUMP") && !crate::lcdump::on()
+            && !crate::engine::qsa_off() && matches!(mix, Mix::Attention { qsa: Some(_), .. });
+        if sparse && !verify_many {
             return self.sparse_check(mix, il, pos, n, b.mixed.ptr, b.block.ptr);
         }
         let count = Arg::I32(n as i32);
@@ -502,7 +517,9 @@ impl Engine<'_> {
                 // the block's keys and values into the cache: the GPU ring (FP16) and the host tier (8 bits)
                 let end = pos + n;
                 let (hk, hv) = host.as_ref().map_or((0, 0), |h| (h.k, h.v));
-                self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count, Arg::I32(crate::engine::kv_round8())])?;
+                if !verify_many {
+                    self.run("kv_put", n, 128, &[Arg::Ptr(b.sg.ptr), Arg::Ptr(b.su.ptr), Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv), Arg::I32(pos as i32), count, Arg::I32(crate::engine::kv_round8())])?;
+                }
                 // QSA: blocks completed in this block of tokens get their indexer keys; queries that see more than
                 // QSA_TOP blocks list the ones they keep.
                 let nb = end / QSA_POOL;
@@ -523,6 +540,26 @@ impl Engine<'_> {
                         self.norm(qi, x.q_norm.ptr, qi, n * 512, 128, 128)?;
                         self.each("rope_mb", n * 4 * 32, &[Arg::Ptr(qi), Arg::I32(4 * n as i32), Arg::I32(128), Arg::I32(4), pos3, Arg::F32(ROPE_BASE)])?;
                         let (dots, scores) = (b.qsa.ptr + qs.dots as u64, b.qsa.ptr + qs.scores as u64);
+                        if verify_many {
+                            // Preserve decode's FP32 query scoring. Each selector
+                            // sees only the blocks completed by its own position.
+                            self.score_queries(qi, x.pooled.ptr, scores, nb, n)?;
+                            self.run(Self::qsa_kernel(None), n, 1024, &[Arg::Ptr(scores), Arg::Ptr(0),
+                                Arg::I32(nb as i32), Arg::I32(pos as i32), Arg::Ptr(list)])?;
+                            // Do not overwrite a ring slot or far-cache entry until
+                            // the preceding query has consumed the previous row.
+                            for t in 0..n {
+                                let p = pos + t;
+                                self.run("kv_put", 1, 128, &[Arg::Ptr(at(&b.sg, t * 512)), Arg::Ptr(at(&b.su, t * 512)),
+                                    Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::I32(self.window as i32), Arg::Ptr(hk), Arg::Ptr(hv),
+                                    Arg::I32(p as i32), Arg::I32(1), Arg::I32(crate::engine::kv_round8())])?;
+                                self.attend_row(keys, values, host.as_ref(), p, list + (t * QSA_TOP * 4) as u64,
+                                    QSA_TOP * QSA_POOL + (p + 1) % QSA_POOL, at(&b.wide, t * 8192), at(&b.norm, t * 4096))?;
+                            }
+                            self.each("gate_mul_b", n * 4096, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(b.four.ptr),
+                                Arg::I32(4096), Arg::I32(4096), count])?;
+                            return self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n);
+                        }
                         // only queries that see more than QSA_TOP blocks need scores
                         let first = (QSA_TOP * QSA_POOL + QSA_POOL - 1).saturating_sub(pos).min(n);
                         for c0 in (first..n).step_by(qs.chunk) {
@@ -1069,8 +1106,12 @@ impl Engine<'_> {
             // MTP checks: buffers for 4 tokens reaching the whole context, lent once for the whole reply
             let (cap, ctx) = if self.mtp_check { (4, self.context) } else { (cap, ctx) };
             // A long prompt flushes the cache; what it held (mostly what decoding uses) comes back at the end.
-            if self.before_prompt.is_none() && self.prompt_end.saturating_sub(self.tokens.len()) >= REFILL_AFTER {
-                self.before_prompt = Some(self.cache.holding());
+            // A zero threshold also matches verifier batches after prompt_end.
+            // Keep the original A/B switch and allow prompt-only refill separately.
+            if self.before_prompt.is_none() && self.prompt_end.saturating_sub(self.tokens.len()) >= refill_after()
+                && !(self.mtp_check && crate::flags::is("ADA_REFILL_PROMPT_ONLY", "1")) {
+                let long_prompt = !self.mtp_check && self.prompt_end.saturating_sub(self.tokens.len()) >= REFILL_AFTER;
+                self.before_prompt = Some(self.cache.holding(long_prompt));
             }
             let stage = if ctx > self.window && !sparse { ctx } else { 0 };
             let bytes = Batch::size(ctx, cap, stage);
@@ -1079,6 +1120,10 @@ impl Engine<'_> {
                 crate::engine::mtp::Verifier::STATE_BYTES
             } else { 0 };
             let base = self.cache.lend(bytes + extra)?;
+            if crate::flags::has("ADA_P26_TRACE") {
+                eprintln!("P26_TRACE batch cap={} ctx={} stage={} bytes_mib={} extra_mib={} endless_slots={}",
+                    cap, ctx, stage, bytes >> 20, extra >> 20, self.cache.slots() - self.cache.extra());
+            }
             let mut batch = Batch::carve(ctx, base, cap, stage);
             batch.checkpoints = verifier.map(|v| v.states.as_ref().map_or(base + bytes as u64, |s| s.ptr));
             self.batch = Some(batch);
@@ -1116,6 +1161,7 @@ impl Engine<'_> {
     /// so the reply is the same; this saves the draft layer and the last layer's experts on the older blocks.
     /// ADA_MTP_FILL_ALL=1: every block, as before.
     pub(crate) fn mtp_fill_needed(&self, pos: usize, n: usize) -> bool {
+        if crate::flags::is("ADA_MTP_FILL", "0") { return false; }
         if self.window >= self.context || self.feeding.is_empty() || crate::flags::is("ADA_MTP_FILL_ALL", "1") {
             return true;
         }

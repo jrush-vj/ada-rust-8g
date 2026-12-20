@@ -113,6 +113,9 @@ extern "C" __global__ void qsa_ring(const float * __restrict__ raw, float * __re
 // One query's block scores: score[b] = sum_h relu(q_h . pooled[b]) / sqrt(128) for the nv visible blocks (FP16 keys).
 // A warp per block: lane l holds dimensions 4l .. 4l + 3.
 extern "C" __global__ void qsa_scores(const float * __restrict__ q, const __half * __restrict__ pooled, float * __restrict__ score, int nv) {
+    // One grid row per query. The selector limits each row to its causal prefix.
+    q += (size_t) blockIdx.y * QSA_HEADS * QSA_DIM;
+    score += (size_t) blockIdx.y * nv;
     const int lane = threadIdx.x % 32, stride = gridDim.x * (blockDim.x / 32);
     float4 a[QSA_HEADS];
     #pragma unroll

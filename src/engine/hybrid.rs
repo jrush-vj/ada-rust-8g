@@ -339,6 +339,35 @@ impl Engine<'_> {
     }
 }
 
+impl Engine<'_> {
+    /// One single-token expert on the existing floating-point worker pool.
+    /// Only pinned matrices are selected. CPU dot reductions can round differently.
+    pub(super) fn decode_cpu_rank(&mut self, il: usize, e: usize, rank: usize, weight: f32) -> Res<()> {
+        // Make sure the lazy hybrid state and worker pool exist before timing the CPU expert.
+        with(self.gpu, |_| Ok(()))?;
+        let start = std::time::Instant::now();
+        let mats = std::array::from_fn(|m| {
+            let t = &self.layers[il].experts[m];
+            (t.kind, self.cache.raw(self.model, t, il, m, e).0)
+        });
+        let dst = self.s.parts8.ptr + (rank * D * 4) as u64;
+        let src = with(self.gpu, |h| {
+            let jobs = vec![ExpertJob { mats, w: [weight, 0.0, 0.0, 0.0] }];
+            // SAFETY: landed synchronized the D-float input. The pinned expert
+            // storage and output live through run(). The next router read fences
+            // the main-stream output copy before any worker reuses h.out.
+            let job = unsafe { Job::new(1, self.pinned_x.as_ptr().cast(), h.out.as_mut_ptr().cast(), jobs) };
+            h.pool.run(Arc::new(job));
+            Ok(h.out_dev)
+        })?;
+        self.cache.decode_cpu += 1;
+        let ns = start.elapsed().as_nanos() as u64;
+        self.cache.decode_cpu_ns += ns;
+        self.cache.sample_cpu(ns);
+        self.each("copy_f32", D, &[Arg::Ptr(src), Arg::Ptr(dst), Arg::I32(D as i32)])
+    }
+}
+
 /// Per check step: a line for ADA_MTP_STATS (and resets the counters).
 pub(crate) fn report(steps: f64) -> Option<String> {
     let v: Vec<f64> = STATS.iter().map(|c| c.swap(0, Relaxed) as f64).collect();
