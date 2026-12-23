@@ -25,10 +25,9 @@ I built Ada for **Qwen4-35B-A3B UD-IQ4_XS** on my Lenovo LOQ 15IRX9 homelab. Its
 
 Ada reads the original GGUF shards directly. Keep both files in the same directory and point Ada at the first one. The stock IQ4_XS release includes its embedding table in the second shard. There is no conversion step. Use a compatible Qwen4 architecture. A GGUF filename alone does not guarantee compatibility.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/iq4-throughput-dark.svg">
-  <img src="docs/img/iq4-throughput-light.svg" alt="IQ4_XS decode and prefill rates at 32K, 64K and 128K capacity. Full results in the benchmark table below." width="100%">
-</picture>
+[![IQ4_XS decode and prefill throughput at 32K, 64K and 128K](docs/img/iq4-rates.png)](docs/img/iq4-rates.png)
+
+[Benchmark details](#benchmarks) &middot; [Phase results](#phase-results) &middot; [Measured effects](#measured-effects)
 
 ## Install
 
@@ -92,7 +91,9 @@ The terminal shows cached and fresh prompt tokens, prefill progress at block bou
 
 ## Benchmarks
 
-All numbers below are for stock **Qwen4-35B-A3B UD-IQ4_XS** shards (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` + shard 2) on the test machine in the table under **Test machine**. Timed measurements used the temporary guarded **1500 MHz GPU ceiling** and Intel `max_perf_pct=65` benchmark profile. They are not production defaults and are not a claim about a different model, clock or thermal profile. Prefill is input tokens divided by time to first token; decode is completion tokens divided by engine generation time after the first token (streaming measurement).
+[View the throughput chart at full size](docs/img/iq4-rates.png)
+
+The reference runs below are for stock **Qwen4-35B-A3B UD-IQ4_XS** shards (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` + shard 2) on the test machine in the table under **Test machine**. These reference measurements used the temporary guarded **1500 MHz GPU ceiling** and Intel `max_perf_pct=65` benchmark profile. They are not production defaults and are not a claim about a different model, clock or thermal profile. Prefill is input tokens divided by time to first token; decode is completion tokens divided by engine generation time after the first token (streaming measurement).
 
 ### IQ4_XS reference runs
 
@@ -117,6 +118,31 @@ The charts show control runs from the December 23 verifier experiments. The 32K 
 One run per workload on the corrected replay build. The 256K setting is a capacity option without a published speed measurement here.
 
 </details>
+
+## Phase results
+
+Selected IQ4_XS milestones on the Lenovo LOQ. Each row compares runs within its own experiment. Clock settings, prompts, generation lengths and builds changed between phases. Read across a row for the effect of a change. The rows are not a cumulative speedup curve.
+
+| Phases | Purpose | Measured result | Decision |
+|---|---|---|---|
+| P9–P16 | Preserve useful expert weights during startup and test cache layouts. | P11 warm-up isolation raised 120K retrieval decode from **38.95 to 43.9 tok/s (+12.7%)** across two rounds. P16 left 120K decode at 43.7 in both arms. | Keep isolation for long-context servers without tiered MTP. |
+| P17–P25 | Split expert work between CPU and GPU according to measured cost. | P19 plain coding decode rose from **47.35 to 51.82 tok/s (+9.4%)**. Passing tasks went from 17/20 to 18/20. | Favor adaptive scheduling on this workload. |
+| P26–P33 | Balance long-prompt processing against generation speed. | Across five 60K coding runs per build, prefill rose from 1,546.6 to 1,590.3 tok/s. Decode fell from 60.4 to 58.5. Both passed 5/5. | Mixed result. Faster prefill came with slower decode. |
+| P34–P40 | Check coding performance across a wider task sample. | **95/100** sampled HumanEval tasks passed at 64.1 tok/s. | Historical quality screen, separate from the long-context tests. |
+| P41–P53 | Freeze benchmark inputs and check whether repeated prompts reuse cached state. | P52 repeated a 120K prompt on the P43 build. First-token latency changed from 88.5 to 88.2 s. | No meaningful long-prefix reuse in that test. |
+| P54–P63 | Test draft models and compressed host KV storage. | P58 cut storage from 272 to 160 bytes per 256 values. Retrieval decode fell from 37.8 to 35.0 tok/s and generated text changed. | Keep compressed KV off. |
+| P64–P72 | Measure draft acceptance and compare native MTP with packed DFlash. | P68 short coding measured 45.7 tok/s plain and 55.1 with a three-draft cap. Packed DFlash increased draft time from 6.1 to 11.9 ms in its own test. | Retain native MTP. |
+| P73–P80 | Validate bounded prefix reuse across restarts. | P77 reused a 3,022-token prompt with identical output. Request wall time fell from **2.781 to 0.167 s** after restart. | Opt-in persistence. This is a cache hit, not raw prefill speed. |
+| P81–P89 | Reduce temporary prompt memory and test expert prefetch. | P87 at 64K measured **+1.92% prefill** and **-2.38% wall time** across 10 pairs. The decode interval crossed zero. | Prompt arena remains optional. |
+| P90–P100 | Check replay correctness and overlap CPU work with GPU verification. | P98 initially measured +1.9% decode across five pairs using different builds. | Retest with a single binary before drawing conclusions. |
+| P101–P106 | Isolate early submission and reduce verifier copies and allocations. | P102 measured **-2.01% per check** across 10 pairs. Decode changed +1.02% with an interval spanning zero. | Faster individual checks did not establish faster requests. |
+| P107–P108 | Test the combined changes at long context. | Five 64K pairs gave **-0.19% paired median decode change**. All ten answers matched and passed. One 128K pair went from 46.1 to 47.1 tok/s. | Keep defaults. The 128K result needs replication. |
+
+### Measured effects
+
+![Paired changes and 95% intervals for the 64K prompt arena and 32K early CPU submission experiments](docs/img/iq4-effects.png)
+
+The dots show median paired changes. The lines show 95% bootstrap intervals. Neither experiment established a decode speedup. The 64K arena improved prefill and first-token latency. The 32K scheduling change reduced time per verification check.
 
 ### Opt-in prompt arena experiment (`ADA_PROMPT_ARENA=1`, not default)
 
