@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 358" width="1080" height="358" font-family="Segoe UI,Arial,sans-serif" fill="#112337">
+<title>IQ4_XS throughput by workload at 1500 MHz</title>
+<rect width="1080" height="358" rx="20" fill="#f6f9fe"/>
+<text x="32" y="44" font-size="26" fill="#112337" font-weight="700" text-anchor="start">IQ4_XS   /   Throughput</text>
+<text x="1048" y="43" font-size="18" fill="#445a73" font-weight="500" text-anchor="end">RTX 4060 Laptop    /    1500 MHz</text>
+<text x="32" y="88" font-size="16" fill="#445a73" font-weight="700" text-anchor="start">WORKLOAD</text>
+<text x="298" y="88" font-size="16" fill="#146ac4" font-weight="700" text-anchor="start">DECODE   /   tok/s</text>
+<text x="686" y="88" font-size="16" fill="#00816d" font-weight="700" text-anchor="start">PREFILL   /   tok/s</text>
+<text x="32" y="128" font-size="20" fill="#112337" font-weight="650" text-anchor="start">32K   Short code</text>
+<text x="32" y="150" font-size="16" fill="#445a73" font-weight="500" text-anchor="start">82 in  /  1,024 out</text>
+<rect x="298" y="124" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="298" y="124" width="239.11" height="20" rx="6" fill="#146ac4"/>
+<text x="660" y="141" font-size="21" fill="#112337" font-weight="700" text-anchor="end">63.4</text>
+<rect x="686" y="124" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="686" y="124" width="17.34" height="20" rx="6" fill="#00816d"/>
+<text x="1048" y="141" font-size="21" fill="#112337" font-weight="700" text-anchor="end">105.1</text>
+<text x="32" y="196" font-size="20" fill="#112337" font-weight="650" text-anchor="start">64K   Long code</text>
+<text x="32" y="218" font-size="16" fill="#445a73" font-weight="500" text-anchor="start">60,053 in  /  545 out</text>
+<rect x="298" y="192" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="298" y="192" width="201.77" height="20" rx="6" fill="#146ac4"/>
+<text x="660" y="209" font-size="21" fill="#112337" font-weight="700" text-anchor="end">53.5</text>
+<rect x="686" y="192" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="686" y="192" width="240.27" height="20" rx="6" fill="#00816d"/>
+<text x="1048" y="209" font-size="21" fill="#112337" font-weight="700" text-anchor="end">1,456.2</text>
+<text x="32" y="264" font-size="20" fill="#112337" font-weight="650" text-anchor="start">128K   Generation</text>
+<text x="32" y="286" font-size="16" fill="#445a73" font-weight="500" text-anchor="start">120,246 in  /  768 out</text>
+<rect x="298" y="260" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="298" y="260" width="173.86" height="20" rx="6" fill="#146ac4"/>
+<text x="660" y="277" font-size="21" fill="#112337" font-weight="700" text-anchor="end">46.1</text>
+<rect x="686" y="260" width="264.00" height="20" rx="6" fill="#deE8f3"/>
+<rect x="686" y="260" width="228.29" height="20" rx="6" fill="#00816d"/>
+<text x="1048" y="277" font-size="21" fill="#112337" font-weight="700" text-anchor="end">1,383.6</text>
+<text x="32" y="330" font-size="17" fill="#445a73" font-weight="500" text-anchor="start">32K and 64K show medians of 10 and 5 runs. 128K is one run. Short prefill includes first-token latency.</text>
+</svg>

@@ -9,12 +9,12 @@
 <text x="368" y="118" font-size="64" font-weight="700" fill="#f2f5f9" letter-spacing="-1">ada-rust-8g</text>
 <rect x="368" y="138" width="72" height="5" rx="2.5" fill="#338ced"/>
 <rect x="446" y="138" width="26" height="5" rx="2.5" fill="#e76624"/>
-<text x="368" y="184" font-size="24" fill="#c9d1db">A 35B mixture-of-experts LLM on an 8 GB laptop GPU.</text>
-<text x="368" y="216" font-size="18" fill="#8b96a5">Rust + CUDA, written from scratch · direct GGUF loading · one-command install</text>
+<text x="368" y="184" font-size="24" fill="#c9d1db">Qwen4-35B-A3B IQ4_XS on an 8 GB laptop GPU.</text>
+<text x="368" y="216" font-size="18" fill="#8b96a5">Rust + CUDA · direct GGUF loading · 64K coding benchmark at 1500 MHz</text>
 <rect x="368" y="250" width="174" height="46" rx="23" fill="#161d27" stroke="#2b3646" stroke-width="1.5"/>
-<text x="384" y="279" font-size="18"><tspan font-weight="700" fill="#f2f5f9">59.1 tok/s</tspan><tspan fill="#8b96a5" dx="7">decode</tspan></text>
+<text x="384" y="279" font-size="18"><tspan font-weight="700" fill="#f2f5f9">53.5 tok/s</tspan><tspan fill="#8b96a5" dx="7">decode</tspan></text>
 <rect x="554.2" y="250" width="209" height="46" rx="23" fill="#161d27" stroke="#2b3646" stroke-width="1.5"/>
-<text x="570.2" y="279" font-size="18"><tspan font-weight="700" fill="#f2f5f9">1,544 tok/s</tspan><tspan fill="#8b96a5" dx="7">prefill</tspan></text>
+<text x="570.2" y="279" font-size="18"><tspan font-weight="700" fill="#f2f5f9">1,456 tok/s</tspan><tspan fill="#8b96a5" dx="7">prefill</tspan></text>
 <rect x="774.7" y="250" width="127" height="46" rx="23" fill="#161d27" stroke="#2b3646" stroke-width="1.5"/>
 <text x="790.7" y="279" font-size="18"><tspan font-weight="700" fill="#f2f5f9">8 GB</tspan><tspan fill="#8b96a5" dx="7">VRAM</tspan></text>
 <rect x="913.2" y="250" width="145" height="46" rx="23" fill="#161d27" stroke="#2b3646" stroke-width="1.5"/>
