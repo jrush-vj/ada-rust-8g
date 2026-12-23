@@ -10,6 +10,9 @@ categories = ["science", "command-line-utilities"]
 license = "MIT"
 
 [features]
+# Experimental lossy host KV. Leave both off for the standard Q8 path.
+kv4 = []
+kv3 = []
 # ada check-quant: compare every decoder with ggml (links libggml-base from GGML_LIB)
 ggml-check = []
 

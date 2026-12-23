@@ -93,6 +93,14 @@ pub struct Cache {
     sched_two: bool,
     sched_probe: u32,
     pub prefetched: u64,
+    /// Matrix-level prefetch accounting: requested guesses, actually queued copies, hits in the intended layer, evicted unused.
+    pub pf_requested: u64,
+    pub pf_transferred: u64,
+    pub pf_used: u64,
+    pub pf_wasted: u64,
+    pub pf_bytes: u64,
+    pub pf_budget_cut: u64,
+    pf_pending: Vec<(u32, u32, u32)>,
     /// A page-locked copy of every expert tensor, and where each (layer, matrix) starts in it: misses are copied by
     /// the GPU alone.
     source: Option<(Pinned, Vec<usize>)>,
@@ -189,6 +197,13 @@ impl Cache {
             sched_two: false,
             sched_probe: 0,
             prefetched: 0,
+            pf_requested: 0,
+            pf_transferred: 0,
+            pf_used: 0,
+            pf_wasted: 0,
+            pf_bytes: 0,
+            pf_budget_cut: 0,
+            pf_pending: Vec::new(),
             source: None,
             pin_at: Vec::new(),
             files: Vec::new(),
@@ -579,9 +594,22 @@ impl Cache {
         self.dirty = true;
     }
 
+    fn mark_pf_hit(&mut self, slot: usize) {
+        if self.pf_pending.is_empty() { return; }
+        let Some(key) = self.owner.get(slot).copied().flatten() else { return };
+        if let Some(i) = self.pf_pending.iter().position(|&k| k == key) {
+            self.pf_pending.swap_remove(i);
+            self.pf_used += 1;
+        }
+    }
+
     /// Empties `slot`.
     fn detach(&mut self, slot: usize) {
         if let Some(old) = self.owner[slot].take() {
+            if let Some(i) = self.pf_pending.iter().position(|&k| k == old) {
+                self.pf_pending.swap_remove(i);
+                self.pf_wasted += 1;
+            }
             self.evictions += 1;
             self.held[key_index(old)] = NONE;
             self.table[((old.0 * 3 + old.1) * 256 + old.2) as usize] = 0;
@@ -907,6 +935,7 @@ impl Cache {
             self.often[(layer * 3 + m) * 256 + e] += 1;
             out[m] = self.addr(slots[m]);
         }
+        for s in slots { self.mark_pf_hit(s); }
         self.hits += 3;
         Some(out)
     }
@@ -939,7 +968,9 @@ impl Cache {
     pub fn send_split(&mut self, gpu: &Gpu, mut misses: Vec<(Kind, usize, usize, u64)>) -> Res<()> {
         if !misses.is_empty() {
             self.ahead_done.wait_in(&self.miss.stream)?;
+            crate::cuda::timeline_mark(11, &self.miss.stream);
             self.transfer(gpu, MISS, &mut misses)?;
+            crate::cuda::timeline_mark(12, &self.miss.stream);
             self.miss_done.record(&self.miss.stream)?;
         }
         Ok(())
@@ -1299,36 +1330,79 @@ impl Cache {
 
     /// Starts fetching a guessed set of experts in the side stream. The next `begin` makes the main stream wait for it.
     pub fn prefetch(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize]) -> Res<()> {
+        self.prefetch_budget(gpu, model, layer, tensors, guess, None)
+    }
+
+    fn prefetch_budget(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize], budget: Option<u64>) -> Res<()> {
         let mut misses = Vec::new();
-        'all: for (m, t) in tensors.iter().enumerate() {
-            for &e in guess {
-                let key = (layer as u32, m as u32, e as u32);
-                if self.slot_of(key).is_some() {
-                    continue;
+        let mut queued_bytes = 0u64;
+        self.pf_requested += (guess.len() * 3) as u64;
+        if let Some(budget) = budget {
+            // Whole predicted experts only: a partial gate/up/down set cannot serve the next layer.
+            'budget_guess: for &e in guess {
+                let mut todo: Vec<(usize, &Tensor, (u32, u32, u32), u64)> = Vec::with_capacity(3);
+                let mut need = 0u64;
+                for (m, t) in tensors.iter().enumerate() {
+                    let key = (layer as u32, m as u32, e as u32);
+                    if self.slot_of(key).is_some() { continue; }
+                    let bytes = (t.bytes / t.shape[2]) as u64;
+                    todo.push((m, t, key, bytes));
+                    need += bytes;
                 }
-                // Out of room: stop here, but still send what was given slots (they are marked as holding it).
-                let Some(slot) = self.victim_for(if self.native { t.bytes / 256 } else { self.slot_bytes }) else { break 'all };
-                self.detach(slot);
-                self.attach(key, slot);
-                // Recent enough to survive until the layer it was fetched for.
-                self.used[slot] = self.clock;
-                let (p, n) = self.raw(model, t, layer, m, e);
-                misses.push((t.kind, p as usize, n, self.addr(slot)));
+                if need == 0 { continue; }
+                if queued_bytes + need > budget {
+                    self.pf_budget_cut += 1;
+                    break;
+                }
+                for (m, t, key, bytes) in todo {
+                    let Some(slot) = self.victim_for(if self.native { t.bytes / 256 } else { self.slot_bytes }) else { break 'budget_guess; };
+                    self.detach(slot);
+                    self.attach(key, slot);
+                    if !self.pf_pending.contains(&key) { self.pf_pending.push(key); }
+                    self.used[slot] = self.clock;
+                    let (p, n) = self.raw(model, t, layer, m, e);
+                    misses.push((t.kind, p as usize, n, self.addr(slot)));
+                    queued_bytes += bytes;
+                }
+            }
+        } else {
+            'all: for (m, t) in tensors.iter().enumerate() {
+                for &e in guess {
+                    let key = (layer as u32, m as u32, e as u32);
+                    if self.slot_of(key).is_some() {
+                        continue;
+                    }
+                    // Out of room: stop here, but still send what was given slots (they are marked as holding it).
+                    let Some(slot) = self.victim_for(if self.native { t.bytes / 256 } else { self.slot_bytes }) else { break 'all };
+                    self.detach(slot);
+                    self.attach(key, slot);
+                    if !self.pf_pending.contains(&key) { self.pf_pending.push(key); }
+                    // Recent enough to survive until the layer it was fetched for.
+                    self.used[slot] = self.clock;
+                    let (p, n) = self.raw(model, t, layer, m, e);
+                    misses.push((t.kind, p as usize, n, self.addr(slot)));
+                    queued_bytes += (t.bytes / t.shape[2]) as u64;
+                }
             }
         }
         if misses.is_empty() {
             return Ok(());
         }
         self.prefetched += misses.len() as u64;
+        self.pf_transferred += misses.len() as u64;
+        self.pf_bytes += queued_bytes;
         self.transfer(gpu, AHEAD, &mut misses)?;
         self.ahead_done.record(&self.ahead.stream)
     }
 
     /// As `prefetch`, queued behind the last `get_union_split` / `get_layer_split` misses, so those keep the link first.
-    pub fn prefetch_after_misses(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize]) -> Res<()> {
+    /// `budget`: optional bytes cap for this layer's predictions (ADA_PF_BUDGET_KB in check_prefetch).
+    pub fn prefetch_after_misses(&mut self, gpu: &Gpu, model: &Model, layer: usize, tensors: [&Tensor; 3], guess: &[usize], budget: Option<u64>) -> Res<()> {
         self.miss_done.wait_in(&self.ahead.stream)?;
-        self.prefetch(gpu, model, layer, tensors, guess)
+        self.prefetch_budget(gpu, model, layer, tensors, guess, budget)
     }
+
+    pub fn pending_prefetch(&self) -> u64 { self.pf_pending.len() as u64 }
 
     /// Finds or assigns slots; a newly assigned slot is added to `misses` as (matrix, data in the file, slot address).
     fn lookup<'m>(&mut self, model: &'m Model, layer: usize, tensors: [&Tensor; 3], ids: &[usize; 8], misses: &mut Vec<(Kind, usize, usize, u64)>) -> Res<[[u64; 8]; 3]> {
@@ -1348,6 +1422,7 @@ impl Cache {
         self.often[id] += 1;
         if let Some(slot) = self.slot_of(key) {
             self.used[slot] = self.clock;
+            self.mark_pf_hit(slot);
             self.hits += 1;
             return Ok(self.addr(slot));
         }

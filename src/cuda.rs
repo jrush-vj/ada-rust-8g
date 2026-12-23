@@ -155,6 +155,7 @@ pub static GAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static GAP_MARKS: std::sync::Mutex<Vec<(u8, usize)>> = std::sync::Mutex::new(Vec::new());
 
 pub fn gap_mark(tag: u8) {
+    timeline_mark(tag, &Stream::main());
     if !GAPS.load(std::sync::atomic::Ordering::Relaxed) { return; }
     let mut e = std::ptr::null_mut();
     // SAFETY: out-parameter; a timed event on the default stream.
@@ -596,5 +597,72 @@ impl Kernel {
             },
             "cuLaunchKernel",
         )
+    }
+}
+
+// Opt-in verifier timeline. Sample once every 32 checks after warmup.
+// GPU offsets are relative to the first main-stream event. Host offsets
+// measure enqueue time independently; neither series is additive across lanes.
+struct TimedEvent(Handle);
+
+impl Drop for TimedEvent {
+    fn drop(&mut self) {
+        // SAFETY: this is the sole owner, including on partial recording errors.
+        unsafe { cuEventDestroy_v2(self.0) };
+    }
+}
+
+struct Sample {
+    start: std::time::Instant,
+    events: Vec<(u8, u64, TimedEvent)>,
+}
+
+thread_local! {
+    static SAMPLE: std::cell::RefCell<Option<Sample>> = const { std::cell::RefCell::new(None) };
+    static CHECK_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub struct Timeline(usize);
+
+pub fn timeline_start(width: usize) -> Option<Timeline> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::flags::is("ADA_VERIFY_TRACE", "1")) { return None; }
+    let i = CHECK_INDEX.with(|v| { let i = v.get(); v.set(i.wrapping_add(1)); i });
+    if i % 32 != 8 { return None; }
+    SAMPLE.with(|s| s.replace(Some(Sample { start: std::time::Instant::now(), events: Vec::with_capacity(400) })));
+    timeline_mark(0, &Stream::main());
+    Some(Timeline(width))
+}
+
+#[inline]
+pub fn timeline_mark(tag: u8, stream: &Stream) {
+    SAMPLE.with(|s| {
+        let mut slot = s.borrow_mut();
+        let Some(sample) = slot.as_mut() else { return };
+        let host = sample.start.elapsed().as_micros() as u64;
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: current engine context; TimedEvent owns the timed handle.
+        if unsafe { cuEventCreate(&mut handle, 0) } != 0 { *slot = None; return; }
+        let event = TimedEvent(handle);
+        // SAFETY: stream and event belong to the same current context.
+        if unsafe { cuEventRecord(handle, stream.0) } != 0 { *slot = None; return; }
+        sample.events.push((tag, host, event));
+    });
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        timeline_mark(15, &Stream::main());
+        let Some(sample) = SAMPLE.with(|s| s.take()) else { return };
+        // SAFETY: all events remain live through this single diagnostic fence.
+        if unsafe { cuCtxSynchronize() } != 0 { return; }
+        let mut rows = Vec::with_capacity(sample.events.len());
+        for (tag, host, event) in &sample.events {
+            let mut ms = 0f32;
+            // SAFETY: both events were recorded on this context and completed.
+            if unsafe { cuEventElapsedTime(&mut ms, sample.events[0].2.0, event.0) } != 0 { return; }
+            rows.push((*tag, *host, (ms * 1000.).round() as i64));
+        }
+        eprintln!("ADA_TIMELINE {} {:?}", self.0, rows);
     }
 }

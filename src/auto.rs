@@ -4,7 +4,20 @@
 //! up to what is available, and the CPU expert workers use the cores that are present. This module only supplies
 //! the defaults those paths start from and tells the user what was found.
 
+use std::ffi::OsStr;
 use std::process::Command;
+
+/// Settings for the opt-in deterministic test mode: plain GPU-only decode. It is intentionally not a default.
+const DETERMINISTIC: &[(&str, &str)] = &[
+    ("ADA_DECODE_SCHED", "0"),
+    ("ADA_CPU_EXPERTS", "0"),
+    ("ADA_MTP", "0"),
+    ("ADA_HYBRID", "0"),
+];
+
+fn deterministic_flag(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
 
 /// The settings every published measurement used. An ADA_* variable set in the environment wins.
 const DEFAULTS: &[(&str, &str)] = &[
@@ -20,6 +33,17 @@ const DEFAULTS: &[(&str, &str)] = &[
 
 /// Fills in the defaults. Call first thing in main, before any thread starts or any setting is read.
 pub fn apply_defaults() {
+    // P64: opt-in reproducible plain baseline. Overrides only in this explicit test mode; defaults stay unchanged.
+    if deterministic_flag(std::env::var_os("ADA_DETERMINISTIC").as_deref()) {
+        for (k, v) in DETERMINISTIC {
+            std::env::set_var(k, v);
+        }
+        eprintln!("deterministic test mode: GPU-only plain decode (MTP and CPU expert offload disabled)");
+    }
+    // DFlash reads each layer input before the mixer. A deferred residual would be stale.
+    if std::env::var_os("ADA_EXPERIMENTAL_DFLASH").is_some() && std::env::var_os("ADA_COMBINE_RMS").is_none() {
+        std::env::set_var("ADA_COMBINE_RMS","0");
+    }
     for (k, v) in DEFAULTS {
         if std::env::var_os(k).is_none() {
             std::env::set_var(k, v);
@@ -71,5 +95,18 @@ pub fn report(model: &crate::gguf::Model, context: usize) {
     eprintln!("  settings {} · context {context}", settings.join(" "));
     if context <= 32768 {
         eprintln!("  (for long prompts: ADA_CONTEXT=131072 or 262144; above 32K tiered MTP is selected automatically when eligible)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_flag_is_explicit() {
+        assert!(deterministic_flag(Some(OsStr::new("1"))));
+        assert!(!deterministic_flag(Some(OsStr::new("0"))));
+        assert!(!deterministic_flag(Some(OsStr::new("true"))));
+        assert!(!deterministic_flag(None));
     }
 }

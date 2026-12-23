@@ -6,10 +6,13 @@
 //   - a prompt block stages every earlier position of a layer in FP16 before its attention.
 // Host row per (cell, key head): 256 int8 then 8 FP16 scales, KV_ROW bytes.
 
+#ifdef ADA_HOST_BITS
+#include "kv_compact.cuh"
+#else
 #define KV_ROW 272
 
 // One warp: 256 floats -> one q8 row.
-__device__ __forceinline__ void q8_put_row(const float * __restrict__ x, unsigned char * __restrict__ row, int lane) {
+__device__ __forceinline__ void host_put(const float * __restrict__ x, unsigned char * __restrict__ row, int lane, int /*isv*/) {
     const float4 a = ((const float4 *) x)[2 * lane], b = ((const float4 *) x)[2 * lane + 1];
     float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
                     fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
@@ -26,7 +29,7 @@ __device__ __forceinline__ void q8_put_row(const float * __restrict__ x, unsigne
 }
 
 // One warp: one q8 row -> 256 halves.
-__device__ __forceinline__ void q8_get_row(const unsigned char * __restrict__ row, __half * __restrict__ out, int lane) {
+__device__ __forceinline__ void host_get(const unsigned char * __restrict__ row, __half * __restrict__ out, int lane, int /*isv*/) {
     const uint2 v = ((const uint2 *) row)[lane];
     const float d = __half2float(((const __half *) (row + 256))[lane / 4]);
     auto h = [&](unsigned w, int k) -> float { return (float) (signed char) ((w >> (8 * k)) & 255) * d; };
@@ -37,6 +40,8 @@ __device__ __forceinline__ void q8_get_row(const unsigned char * __restrict__ ro
     o.w = pack_half2(h(v.y, 2), h(v.y, 3));
     ((uint4 *) out)[lane] = o;
 }
+
+#endif
 
 // New keys and values of positions pos .. pos + n - 1 (f32, [t][2][256]) into the GPU ring (FP16) and, when host_k is
 // set, into the host tier. One warp per (token, head, key or value).
@@ -63,7 +68,7 @@ extern "C" __global__ void kv_put(const float * __restrict__ k, const float * __
         uint4 o;
         o.x = pack_half2(a.x, a.y); o.y = pack_half2(a.z, a.w); o.z = pack_half2(b.x, b.y); o.w = pack_half2(b.z, b.w);
         ((uint4 *) dst)[lane] = o;
-        if (host_k) q8_put_row(src, (isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, lane);
+        if (host_k) host_put(src, (isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, lane, isv);
     }
 }
 
@@ -77,7 +82,7 @@ extern "C" __global__ void kv_ring_to_host(const __half * __restrict__ ring_k, c
         const __half * src = (isv ? ring_v : ring_k) + ((size_t) cell * 2 + head) * 256;
         for (int i = lane; i < 256; i += 32) row[wi][i] = __half2float(src[i]);
         __syncwarp();
-        q8_put_row(row[wi], (isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, lane);
+        host_put(row[wi], (isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, lane, isv);
         __syncwarp();
     }
 }
@@ -144,7 +149,7 @@ extern "C" __global__ void kv_gather(const int * __restrict__ list, int p, int n
         } else if (kind == FAR_HIT) {
             ((uint4 *) dst)[lane] = ((const uint4 *) slot_row)[lane];
         } else {
-            q8_get_row((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane);
+            host_get((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane, isv);
             if (kind == FAR_FILL) ((uint4 *) slot_row)[lane] = ((const uint4 *) dst)[lane];
         }
     }
@@ -174,7 +179,7 @@ extern "C" __global__ void kv_stage(const __half * __restrict__ ring_k, const __
         } else {
             const unsigned j = cell / QSA_POOL;
             if (!mask || (mask[j >> 5] & (1u << (j & 31))))
-                q8_get_row((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane);
+                host_get((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW, dst, lane, isv);
         }
     }
 }

@@ -1771,3 +1771,13 @@ extern "C" __global__ void mix_up_n(const float * __restrict__ lo_part, const in
         }
     }
 }
+
+// The verifier stores one contiguous checkpoint per accepted prefix.
+// Each state has a whole number of 256-thread blocks of 16-byte vectors.
+// A CTA cannot straddle two layers. Integer copies preserve all float bits.
+extern "C" __global__ void restore_delta_slab(const uint4 * __restrict__ src,
+                                              uint4 *const * __restrict__ dst, int vectors) {
+    const int first = blockIdx.x * blockDim.x;
+    const int layer = first / vectors;
+    dst[layer][first - layer * vectors + threadIdx.x] = src[first + threadIdx.x];
+}

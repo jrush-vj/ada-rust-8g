@@ -2,7 +2,8 @@
 # ada-rust-8g installer: checks this machine, builds ada for its GPU and installs the `ada` command.
 #
 #   curl -fsSL https://raw.githubusercontent.com/jrush-vj/ada-rust-8g/main/install.sh | bash
-#   bash install.sh --service /path/to/model-00001-of-00002.gguf   # also run it as a systemd user service
+#   bash install.sh --service /path/to/model-00001-of-00002.gguf [--ple /path/to/PLE.gguf]
+#     (--ple pairs a model published without per_layer_token_embd.weight with its standalone PLE GGUF)
 #
 # Environment: ADA_SRC (where the source goes, default ~/.local/share/ada-rust-8g),
 #              PREFIX (where `ada` goes, default ~/.local/bin), CUDA_PATH, ADA_CUDA_ARCH (e.g. sm_89).
@@ -12,11 +13,19 @@ REPO="https://github.com/jrush-vj/ada-rust-8g.git"
 SRC="${ADA_SRC:-$HOME/.local/share/ada-rust-8g}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 SERVICE_MODEL=""
-[ "${1:-}" = "--service" ] && SERVICE_MODEL="${2:?give the model file after --service}"
+SERVICE_PLE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --service) SERVICE_MODEL="${2:?give the model file after --service}"; shift 2 ;;
+        --ple) SERVICE_PLE="${2:?give the standalone PLE table file after --ple}"; shift 2 ;;
+        *) echo "install.sh: unknown option $1 (usage: install.sh [--service MODEL.gguf [--ple PLE.gguf]])" >&2; exit 2 ;;
+    esac
+done
+[ -z "$SERVICE_PLE" ] || [ -n "$SERVICE_MODEL" ] || { echo "install.sh: --ple pairs with --service MODEL.gguf" >&2; exit 2; }
 
-ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+ok()   { printf '  \033[32mâœ“\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
-die()  { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+die()  { printf '  \033[31mâœ—\033[0m %s\n' "$*" >&2; exit 1; }
 
 echo "ada-rust-8g: checking this machine"
 
@@ -70,13 +79,16 @@ case ":$PATH:" in *":$PREFIX:"*) ;; *) warn "$PREFIX is not on your PATH: add it
 
 if [ -n "$SERVICE_MODEL" ]; then
     [ -f "$SERVICE_MODEL" ] || die "model file not found: $SERVICE_MODEL"
+    [ -z "$SERVICE_PLE" ] || [ -f "$SERVICE_PLE" ] || die "PLE table not found: $SERVICE_PLE"
+    EXEC_START="\"$PREFIX/ada\" serve \"$SERVICE_MODEL\" 127.0.0.1:8095"
+    [ -z "$SERVICE_PLE" ] || EXEC_START="$EXEC_START --ple \"$SERVICE_PLE\""
     mkdir -p "$HOME/.config/systemd/user"
     cat > "$HOME/.config/systemd/user/ada.service" <<EOF
 [Unit]
 Description=ada-rust-8g OpenAI-compatible server
 
 [Service]
-ExecStart=$PREFIX/ada serve $SERVICE_MODEL 127.0.0.1:8095
+ExecStart=$EXEC_START
 Restart=on-failure
 LimitMEMLOCK=infinity
 

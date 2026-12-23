@@ -1,147 +1,8 @@
-<div align="center">
+# Ada | Qwen4 IQ4_XS on an 8 GB laptop GPU
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.svg">
-  <img alt="ada-rust-8g: a 35B mixture-of-experts LLM on an 8 GB laptop GPU" src="docs/img/banner-light.svg" width="100%">
-</picture>
+I built Ada for **Qwen4-35B-A3B UD-IQ4_XS** on my Lenovo LOQ 15IRX9 homelab. Its Rust runtime and CUDA kernels are tuned for an RTX 4060 Laptop with 8 GB VRAM, an Intel Core i7-13650HX, 24 GB RAM and NVMe storage under Linux.
 
-![Rust](https://img.shields.io/badge/Rust-engine-b7410e?logo=rust&logoColor=white)
-![CUDA](https://img.shields.io/badge/CUDA-kernels-76b900?logo=nvidia&logoColor=white)
-![VRAM](https://img.shields.io/badge/VRAM-8%20GB-257de0)
-![Model](https://img.shields.io/badge/Qwen4--35B--A3B-GGUF-f47230)
-![Context](https://img.shields.io/badge/context-256K-00b894)
-![License](https://img.shields.io/badge/license-MIT-6a4ce2)
-
-</div>
-
-Run **Qwen4-35B-A3B** on an 8 GB NVIDIA GPU with Rust and CUDA. Open the original GGUF directly. For a split download, keep all shards together and pass the first file to Ada.
-
-[Install](#install) · [Run](#run) · [Model compatibility](#model-compatibility)
-
-## Model compatibility
-
-These four Qwen4 models ran directly from their published GGUF shards. Ada reads native expert blocks where supported and repacks some low-bit experts in GPU memory at runtime. You don't need a conversion tool or a second copy of the model.
-
-| Tested GGUF | File to open |
-|---|---|
-| UD-IQ4_XS | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` |
-| UD-Q4_K_XL | `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` |
-| Unbound IQ4_XS | `Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf` |
-| GSQ RCO | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` |
-
-Ada targets the `qwen4exp` architecture. Models with per-layer embedding (PLE) layers require `per_layer_token_embd.weight`. The Fable 5 Coding Distilled Q4_K_M file we checked lacked that tensor. Ada now reports the missing table at load time. If you see that error, obtain a complete export from the model publisher.
-
-## P40 benchmark results
-
-Measured on an RTX 4060 Laptop GPU with 8 GB VRAM and a 55 W cap, an i7-13650HX and 24 GB of system RAM.
-
-### Retrieval over 120,137 input tokens
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/retrieval-dark.svg">
-  <img alt="P33 versus P40 auto. Median decode rose from 47.5 to 59.1 tokens/s." src="docs/img/retrieval-light.svg" width="100%">
-</picture>
-
-On UD-IQ4_XS, automatic prompt drafting improved median decode by **24.4%**. The model returned the same 83-token answer and found all five hidden values in every run. The shorter decode saved about 0.34 seconds. Most of this request was spent reading the input.
-
-| Build | Prefill tok/s | Decode tok/s | First token | Decode range |
-|---|---:|---:|---:|---:|
-| P33 control | 1,539.4 | 47.5 | 78.0 s | 47.1–48.4 |
-| P40 auto | 1,543.6 | 59.1 | 77.8 s | 57.7–59.4 |
-
-Five pairs ran in alternating order on fresh servers with a frozen expert profile, greedy decoding, a 131,072-token context and a 160-token reply limit. Prefill here divides input tokens by time to first token. Streaming decode excludes the first token. The result applies to answers that reuse spans of the input.
-
-On a separate 60,053-token coding prompt, P40 generated 545 tokens at **59.0 and 60.7 tok/s** with adaptive draft depth. Both solutions passed the arithmetic evaluator tests.
-
-### Coding across four original GGUFs
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/coding-dark.svg">
-  <img alt="IQ4_XS 64.1 tok/s and 95 passes, Unbound 63.0 and 95, XL 52.1 and 94, GSQ 50.3 and 91." src="docs/img/coding-light.svg" width="100%">
-</picture>
-
-The four-model baseline used P33, one greedy attempt per task, MTP requested, a 32K context and a 768-token generation limit. We selected 100 problems from [HumanEval](https://github.com/openai/human-eval) from the original dataset ordering with Python's `random.Random(340).sample(tasks, 100)`. The prompt requested a complete function in a fenced Python block. An isolated process ran the supplied assertions. Decode is total completion tokens divided by total engine prediction time. This subset measures short Python tasks. P40's automatic long-prompt path is inactive at 32K.
-
-### Near the 256K context limit
-
-| Model (P33) | Input tokens | Prefill tok/s | Decode tok/s | Values found |
-|---|---:|---:|---:|---:|
-| UD-IQ4_XS | 246,879 | 1,452.8 | 44.3 | 5/5 |
-| Unbound IQ4_XS | 246,879 | 1,433.7 | 39.0 | 5/5 |
-| GSQ RCO | 248,842 | 1,522.9 | 43.8 | 5/5 |
-
-Each row is one retrieval run with a 262,144-token context. Leave room for the reply when sizing your input.
-
-## Why it fits in 8 GB
-
-- **Three memory tiers.** Dense weights and the hottest experts live in VRAM, up to 17.4 GB of IQ4_XS experts stay pinned in RAM as space permits, and the 11.5 GB per-layer embedding table is read from NVMe on demand.
-- **Hybrid CPU + GPU expert checks.** While the GPU verifies drafted tokens, experts it doesn't hold are computed on the CPU (AVX2) straight from pinned RAM. RAM bandwidth and PCIe work at the same time.
-- **Experts pinned by usage.** Experts are profiled and pinned by how often they're used, read with direct I/O, and loaded into a warm cache at start: 120K prompts went from 41.6 to 3 GiB of SSD reads.
-- **Two-tier KV cache + block selection.** The last 32K positions are kept in FP16 on the GPU, older ones in 8 bits in RAM, and the model's own block indexer (QSA) picks which old blocks to attend to, so 256K context fits.
-- **Native quant kernels.** IQ4_XS, Q4_K/Q5_K/Q6_K, IQ2/IQ3 and Q4_0 are read in the file's own block format, with no conversion step and tensor-core prefill.
-- **The engine is its own.** It has its own GGUF reader, tokenizer, DeltaNet/attention kernels, MTP drafter and OpenAI-compatible server.
-
-## Historical comparison with Vibed Strata and llama.cpp
-
-These earlier measurements predate P40. Same laptop, same prompts, 55 W GPU cap. Each engine runs its own MTP speculative decoding. llama.cpp uses a tuned `llama-server` setup: experts on the CPU (`--n-cpu-moe 40`), flash attention, q8 KV cache.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-dark.svg">
-  <img alt="Decode tok/s: ada-rust-8g vs Vibed Strata vs llama.cpp on three Qwen4 models" src="docs/img/decode-light.svg">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-dark.svg">
-  <img alt="Prefill tok/s: ada-rust-8g vs Vibed Strata vs llama.cpp" src="docs/img/prefill-light.svg">
-</picture>
-
-| Stage | Model | ada-rust-8g | Vibed Strata | llama.cpp |
-|---|---|---:|---:|---:|
-| Decode, 3 prompts | UD-IQ4_XS | **59.7 / 67.5 / 68.6** | – | 25.0 / 32.4 / 36.1 |
-| Decode, 3 prompts | UD-Q4_K_XL | **48.4 / 55.1 / 57.6** | 43.0 / 48.2 / 53.0 | 24.1 / 29.2 / 36.2 |
-| Decode, 3 prompts | Unbound IQ4_XS | **56.6 / 69.5 / 64.7** | 49.1 / 61.1 / 61.4 | 25.1 / 25.9 / 28.8 |
-| Prefill, 15K | UD-IQ4_XS | **1,607** | – | 361 |
-| Prefill, 15K | UD-Q4_K_XL | **1,379** | 563 | 303 |
-| Prefill, 15K | Unbound IQ4_XS | **1,573** | 1,209 | 391 |
-| Prefill, 64K | UD-Q4_K_XL | **1,369** | 188 | – |
-| Prefill, 128K | UD-Q4_K_XL | **1,349** | 163 | – |
-| 5 needles at 64K / 128K | UD-Q4_K_XL | 5/5 · 5/5 | 5/5 · 5/5 | – |
-| SSD read for 128K | UD-Q4_K_XL | **108 GiB** | 152 GiB | – |
-
-– = not measured. A 128K-token prompt on Q4_K_XL takes ada **~1.5 minutes** and Vibed **~13 minutes**.
-
-## Earlier long-context baseline (UD-IQ4_XS)
-
-| Context | Prompt tokens | Prefill tok/s | Decode tok/s | Needles found | SSD read |
-|---:|---:|---:|---:|:---:|---:|
-| 64K | 64,064 | 1,676 | 37.9 | 5/5 | 1 GiB |
-| 128K | 126,289 | 1,587 | 37.6 | 5/5 | 3 GiB |
-| 256K | 248,842 | 1,430 | 35.1 | 5/5 | 61 GiB |
-
-## One week of work
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/progress-prefill-dark.svg">
-  <img alt="Prefill over the project: 47 to 1,616 tok/s" src="docs/img/progress-prefill-light.svg">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/progress-decode-dark.svg">
-  <img alt="Decode over the project: 34 to 63 tok/s" src="docs/img/progress-decode-light.svg">
-</picture>
-
-## Output and verification
-
-Ada checks speculative proposals with the main model. Hybrid CPU/GPU arithmetic can change the winning token when logits are close, even in greedy mode. Use `qwen4-ada` for a plain decoding reference. Matching retrieval answers establish agreement on those prompts only.
-
-## Test machine
-
-| Part | Spec |
-|---|---|
-| GPU | RTX 4060 Laptop, **8 GB**, capped at 55 W |
-| CPU | i7-13650HX (AVX2), 13 threads for CPU experts |
-| RAM | 24 GB DDR5 |
-| Disk | NVMe SSD (expert overflow, embedding table) |
+Ada reads the original GGUF shards directly. Keep both files in the same directory and point Ada at the first one. The stock IQ4_XS release includes its embedding table in the second shard. There is no conversion step. Use a compatible Qwen4 architecture. A GGUF filename alone does not guarantee compatibility.
 
 ## Install
 
@@ -149,35 +10,128 @@ Ada checks speculative proposals with the main model. Hybrid CPU/GPU arithmetic 
 curl -fsSL https://raw.githubusercontent.com/jrush-vj/ada-rust-8g/main/install.sh | bash
 ```
 
-The installer checks the driver, GPU, AVX2, CUDA and Rust (it installs Rust for your user if it's missing), builds ada for *your* GPU, and puts `ada` in `~/.local/bin`. Add `--service /path/to/model.gguf` to also run it as a systemd user service.
+The installer checks the driver, GPU, AVX2, CUDA and Rust (installing Rust for your user if missing), builds ada for your GPU, and puts `ada` in `~/.local/bin`. Add `--service /path/to/model.gguf` to also run it as a systemd user service.
 
 | Needs | |
 |---|---|
 | OS | Linux x86_64 |
-| GPU | NVIDIA, compute 8.0+ (RTX 30 series or newer), 8 GB VRAM recommended |
+| GPU | NVIDIA compute 8.0+ (RTX 30 series or newer), 8 GB VRAM recommended |
 | CPU | AVX2 |
-| RAM | 24 GB recommended for Qwen4-35B-A3B IQ4_XS (less works, with experts streaming from disk) |
-| Software | NVIDIA driver, CUDA toolkit (`nvcc`) |
+| RAM | 24 GB recommended for Qwen4-35B-A3B IQ4_XS (less works with experts streaming from disk) |
+| Terminal tools | Python 3.9+ with curses for the TUI. Direct serving needs no Python. |
+| Software | NVIDIA driver and CUDA toolkit (`nvcc`) |
 
-## Run
-
-```sh
-ada doctor Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf          # what ada found on this machine and will use
-ada serve  Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf 127.0.0.1:8095
-```
-
-Any OpenAI-compatible client works against `http://127.0.0.1:8095/v1` (model `qwen4-ada-mtp`, or `qwen4-ada` for plain decoding).
-
-No tuning needed. The expert cache sizes itself to free VRAM, experts are pinned in RAM up to what's available, and CPU expert workers use the cores present. For long prompts, set `ADA_CONTEXT=131072` (or `262144`).
-
-### Enable automatic prompt drafting
+## Quick start
 
 ```sh
-ADA_CONTEXT=131072 ADA_MTP=1 ADA_PROMPT_DRAFT=auto \
-  ada serve Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf 127.0.0.1:8095
+MODEL=/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+ada doctor "$MODEL"
+ada tui "$MODEL" --context 65536
 ```
 
-Use `qwen4-ada-mtp`, `temperature: 0` and `max_tokens: 160` for the retrieval configuration. With the default cost controller, `auto` considers prompt spans beyond the GPU window for inputs of at least 65,536 tokens and reply budgets of at most 256 tokens. Set `ADA_PROMPT_DRAFT=0` to disable it. Tiered MTP depends on model support, available memory and the expected cost of verification. Check the startup log to see which path was selected.
+The terminal manager binds to loopback. Use `ada tui "$MODEL" --rounds 1` for a quick four-profile screen, then repeat with more rounds to check consistency. Stop an existing server before starting a new one on the same GPU.
+
+| Key | Action |
+|---|---|
+| C / P | Cycle the context capacity or inference profile while idle |
+| D | Check hardware and model settings |
+| B | Compare local profiles. Press X to cancel. |
+| A | Select the recommended profile after tuning. Press S to serve it. |
+| S | Start serving. Watch live prefill and decode in the activity view. |
+| X / Q | Stop the managed process or quit and stop it |
+
+### Find a profile for your machine
+
+```sh
+ada tune "$MODEL" --context 65536 --rounds 3 --tokens 256 --json results.json
+# Use a prompt representative of your own workload
+ada tune "$MODEL" --context 131072 --prompt-file task.txt --tokens 768 --rounds 5
+```
+
+Use an idle GPU and a clean shell without experimental ADA overrides. The tuner uses your current system power settings. It does not change clock limits or manage cooling. The tuner runs a fresh local server per trial, reverses order each round and compares automatic MTP, plain decoding, the compact prompt arena and a two-draft cap. Unsupported profiles are skipped. Each trial reports actual token counts, time to first streamed content, prefill and decode rates, and wall time excluding server startup.
+
+The recommendation uses median estimated completion time for your requested output length (first content latency plus remaining tokens at the measured decode rate). It favors auto within 2% of the fastest estimate. Copy the printed command to use that profile. Results are specific to the tested prompt and hardware. Early stops, output differences and heat can change the ranking. Review quality separately. Nothing is applied permanently.
+
+Context sets a capacity. The built-in coding prompt is short. Supply a long UTF-8 prompt to measure long-context behavior and leave room for the answer. Use a new path for each JSON report.
+
+### Serve without the TUI
+
+```sh
+ADA_CONTEXT=65536 ada serve "$MODEL" 127.0.0.1:8096
+```
+
+Point an OpenAI-compatible client at `http://127.0.0.1:8096/v1`. Use `qwen4-ada-mtp` when advertised by `/v1/models`, or `qwen4-ada` for plain decoding. The optional installer service uses port 8095.
+
+The terminal shows cached and fresh prompt tokens, prefill progress at block boundaries, decode throughput and a final summary. Redirected stderr uses separate log lines. Set `ADA_LIVE_STATS=0` to silence request telemetry. Keep the unauthenticated server on loopback.
+
+## Benchmarks: stock UD-IQ4_XS only
+
+All numbers below are for stock **Qwen4-35B-A3B UD-IQ4_XS** shards (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` + shard 2) on the test machine in the table under **Test machine**. Timed measurements used the temporary guarded **1500 MHz GPU ceiling** and Intel `max_perf_pct=65` benchmark profile. They are not production defaults and are not a claim about a different model, clock or thermal profile. Prefill is input tokens divided by time to first token; decode is completion tokens divided by engine generation time after the first token (streaming measurement).
+
+### Default path (no opt-in experiment flags)
+
+Single fresh-process screen runs on commit `5f16320` (binary `77fd6ec9…`), context capacities 32768/65536/131072, greedy decoding, MTP default. `n=1` per row: treat these as baseline references, not a confidence interval.
+
+| Workload | Actual input / output | Finish | Prefill tok/s | Decode tok/s | TTFT | Wall | Quality |
+|---|---:|---|---:|---:|---:|---:|---|
+| Short coding control, 32K context | 82 / 1024 | length | 100.5 (startup-dominated) | 61.8 | 0.816 s | 17.378 s | 1024-token code output, no grade in this screen |
+| 60K coding, 64K context | 60,053 / 545 | stop | 1,454.5 | 50.1 | 41.288 s | 52.187 s | arithmetic evaluator pass (isolated sandbox) |
+| 120K non-copy generation, 128K context | 120,246 / 768 | length | 1,369.6 | 49.9 | 87.798 s | 103.182 s | 768-token output, no stop |
+| 60K five-needle retrieval, 64K context | 60,190 / 83 | stop | 1,453.3 | 36.8 | 41.432 s | 43.684 s | 5/5 needles |
+| 120K five-needle retrieval, 128K context | 120,137 / 83 | stop | 1,384.4 | 37.4 | 86.778 s | 88.993 s | 5/5 needles |
+
+The retrieval rows are single-run screens on the corrected replay build (`9c15eb2`/`7fc8092`); they are not paired performance claims. All context sizes include room for the output; actual occupied context is the measured input plus output, not the allocated capacity. A 256K context is supported by configuration (`ADA_CONTEXT=262144`), but no 256K speed result is published under the current benchmark protocol.
+
+### Opt-in prompt arena experiment (`ADA_PROMPT_ARENA=1`, not default)
+
+Ten alternating paired runs across two independent sessions on IQ4_XS, 64K context, 60,053-token long coding prompt, automatic MTP tiered mode, guarded 1500 MHz profile. Both arms passed the isolated evaluator in 10/10 runs; output length was 532 tokens with arena vs 545 without (both natural `stop`), and the decode interval includes zero, so no decode claim is made. Arena reduces temporary prompt batch bytes from 2,068 to 2,012 MiB at a larger 6,144-token prompt block (5,120 without); expert slots were unchanged (5,947). Decode/total wall differences are not a promise for shorter outputs or warm requests. Deterministic matched-block tests at 32K/64K/128K on IQ4_XS produced identical text hashes and retrieval/pass results with arena on/off, with prompt-batch savings of 192/309/427 MiB.
+
+| Metric (10 pairs, two sessions) | Arena off median | Arena on median | Paired median change | 95% paired bootstrap CI |
+|---|---:|---:|---:|---:|
+| TTFT | 41.250 s | 40.487 s | **−1.88%** | **[−1.97%, −1.77%]** |
+| Cold prefill | 1,455.8 tok/s | 1,483.2 tok/s | **+1.92%** | **[+1.81%, +2.01%]** |
+| Wall completion | 51.485 s | 50.303 s | **−2.38%** | **[−2.68%, −0.59%]** |
+| Decode | 53.3 tok/s | 54.4 tok/s | +2.16% | [−4.77%, +3.06%] (inconclusive) |
+
+Reproduce with the local guarded profile (private benchmark harness is not included in Git): pass `ADA_PROMPT_ARENA=1` for the arena arm and `ADA_PROMPT_ARENA=0` for the control, `ADA_CONTEXT=65536`, greedy `temperature: 0`, model `qwen4-ada-mtp`, under the 1500 MHz/CPU-65 guard. For the deterministic exactness control use `ADA_DETERMINISTIC=1` with mode plain and `ADA_BLOCK=4096`.
+
+### CPU expert submission experiment
+
+At commit `91e7863`, ten alternating pairs in two sessions used the same binary, an 82-token coding prompt, 32K allocated context, 1,024 generated tokens and a draft limit of three. Only `ADA_HYBRID_EARLY_SUBMIT` varied. The intervals below bootstrap the median paired percentage change. Both arms produced varying text, with matching hashes in one pair.
+
+| Metric | Off | On | Paired change (95% interval) |
+|---|---:|---:|---:|
+| Verification time per check | 33.19 ms | 32.59 ms | −2.01% [−2.77%, −1.22%] |
+| Decode | 63.4 tok/s | 64.15 tok/s | +1.02% [−0.31%, +2.46%] |
+| Wall time | 16.909 s | 16.730 s | −0.96% [−2.28%, +0.35%] |
+
+Earlier submission shortened individual checks in this workload. The end-to-end result remains inconclusive. Early submission stays off by default.
+
+## Output, verification and reproducibility limits
+
+- Ada verifies speculative proposals with the main model. Hybrid CPU/GPU arithmetic can change a winning token when logits are close, even at greedy temperature; the default hybrid path is not bitwise-reproducible across different cache residency states, while `ADA_HYBRID=0` provides the exact GPU-union reference path. Matching retrieval answers and passing tests establish agreement on those prompts only. MTP output can differ from plain output on near-ties; no claim is made that MTP never changes output.
+- The arena result above is an opt-in experiment, not a default change. The default path remains unchanged unless explicitly enabled. Other experimental flags (prefetch budget, verification budget, tiered policy, DFlash draft, compressed KV) are not promoted here and should remain off for normal serving.
+- Retrieval needles are checked by an exact parser; generated coding programs are graded only inside the isolated sandbox (`bwrap`), never executed on the host.
+- Build/commit IDs: baseline P81 screen `5f16320`, corrected replay/arena candidate `7fc8092`; uncommitted research scripts and raw logs live in the private research workspace, not in this repository.
+
+## Test machine
+
+| Part | Spec |
+|---|---|
+| GPU | NVIDIA GeForce RTX 4060 Laptop, **8 GB** VRAM, SM89; timed runs use temporary 1500 MHz ceiling |
+| CPU | Intel i7-13650HX (AVX2), 13 worker threads for CPU experts; benchmark `max_perf_pct=65` |
+| RAM | 24 GB DDR5 |
+| Disk | NVMe SSD (model shards, expert overflow, embedding table) |
+| Software | Rust 1.100.1, CUDA 13.5, NVIDIA driver 620.85.02, Linux x86_64 |
+
+## Why it fits in 8 GB
+
+- **Three memory tiers.** Dense weights and hot experts live in VRAM; IQ4_XS experts stay pinned in RAM as space permits; the per-layer embedding table is read from NVMe on demand.
+- **Hybrid CPU + GPU expert checks.** While the GPU verifies drafted tokens, missed experts are computed on the CPU (AVX2) from pinned RAM; RAM bandwidth and PCIe can overlap. The exact replay reference path is `ADA_HYBRID=0`.
+- **Experts pinned by usage.** Experts are profiled, pinned by use, read with direct I/O, and loaded into a warm cache at start.
+- **Two-tier KV cache + block selection.** Recent positions stay in FP16 on the GPU, older positions in the host tier, and the model's block indexer (QSA) selects old blocks so long contexts fit. Context capacity is a capability, not a speed claim.
+- **Native quant kernels.** Ada reads IQ4_XS experts in their native block layout.
+- **Own engine.** Its own GGUF reader, tokenizer, DeltaNet/attention kernels, MTP drafter and OpenAI-compatible server.
 
 ## Credits
 

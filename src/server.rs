@@ -159,6 +159,7 @@ fn stop_across_tokens() {
 
 fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
     let v: Value = serde_json::from_slice(body)?;
+    let _live = crate::run::Serving::begin();
     let (ids, spans) = chat_tokens(engine, vision, tokenizer, &messages(&v)?)?;
     if ids.len() + 1 >= engine.context {
         return Err(format!("the prompt is {} tokens; the context holds {}", ids.len(), engine.context).into());
@@ -239,7 +240,7 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
 
 pub fn serve(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, address: &str) -> Res<()> {
     let listener = TcpListener::bind(address)?;
-    eprintln!("listening on http://{address}");
+    eprintln!("listening on http://{}", listener.local_addr()?);
     for stream in listener.incoming() {
         if let Err(e) = stream.map_err(Into::into).and_then(|s| handle(engine, vision, tokenizer, s)) {
             eprintln!("request failed: {e}");

@@ -210,8 +210,9 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     // P24: a saved prompt prefix (exact repeat or extension) beats conversation and system-prompt restoration.
     let prefix_match = if snapshots && images.is_empty() { engine.prefix_match(prompt) } else { None };
     let mut prefix_logits = None;
-    if prefix_match.is_some() {
+    if let Some(m) = prefix_match {
         prefix_logits = Some(engine.restore_prefix()?);
+        eprintln!("prefix reuse: {m} prompt tokens restored");
     } else {
         // How much of the prompt the saved system-prompt state already holds: when it holds more than the engine (an
         // empty engine after a start or a reset continues every prompt), restoring it beats continuing.
@@ -244,6 +245,10 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     let from = engine.tokens.len();
     let mut logits = vec![0f32; engine.vocab];
     let mut sampler = Sampler::new();
+    live(|m| {
+        m.total = prompt.len() - from;
+        m.show(format!("prefill  0/{} tokens  |  {} cached  |  context {}", m.total, from, engine.context));
+    });
     let mut stats = Stats { prompt: prompt.len() - from, ..Stats::default() };
     let start = Instant::now();
     // ADA_KPROF_PROMPT=1: kernel times of the prompt, per token
@@ -316,7 +321,8 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     let counters = |e: &Engine| {
         let c = &e.cache;
         [c.hits, c.misses, c.evictions, c.transfer_bytes, c.union_experts, c.unions,
-         c.decode_splits, c.decode_cpu, c.decode_cpu_ns]
+         c.decode_splits, c.decode_cpu, c.decode_cpu_ns,
+         c.pf_requested, c.pf_transferred, c.pf_used, c.pf_wasted, c.pf_bytes, c.pf_budget_cut]
     };
     let initial = counters(engine);
     let greedy = o.temperature <= 0.0 && crate::flags::is("ADA_GPU_GREEDY", "1");
@@ -325,6 +331,11 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     let max_tokens = o.max_tokens.min(engine.context.saturating_sub(prompt.len()));
     let copy = engine.verifier.is_some() && engine.mtp.is_none() && o.temperature <= 0.;
     let use_mtp = (engine.mtp.is_some() || copy) && o.mtp;
+    live(|m| {
+        m.last = Instant::now();
+        m.show(format!("prefill  {} tokens  {:.1} tok/s  |  decode  {}", stats.prompt,
+            stats.prompt as f64 / stats.prompt_seconds.max(1e-9), if use_mtp { "speculative" } else { "plain" }));
+    });
     if use_mtp {
         // MTP: draft up to ADA_MTP_DRAFTS (default 3) tokens after `next`, read them all with it in one pass of the
         // main model, keep the drafts the main model itself picks, and carry on from its own choice after the last kept
@@ -338,6 +349,12 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
         let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();
+        // Use only the committed context and the request limit. Arm zero
+        // keeps MTP history valid for subsequent turns and cache reuse.
+        let dispatch = crate::flags::is("ADA_TIERED_POLICY", "1")
+            && engine.tokens.len() > engine.window && !crate::flags::has("ADA_SPEC_MIN");
+        let budget = greedy && cost && !lookup && !copy && !crate::flags::has("ADA_EXPERIMENTAL_DFLASH")
+            && (dispatch || crate::flags::is("ADA_VERIFY_BUDGET", "1"));
         // P15: verified prompt continuations for long greedy MTP requests.
         // Preserve the normal depth controller for all other steps.
         let mut prompt_draft = (greedy && !copy && cost && !lookup && engine.tokens.len() > engine.window
@@ -367,6 +384,7 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
         let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
         'gen: while stats.generated < max_tokens {
+        live(|m| m.decode(stats.generated, start));
             stats.generated += 1;
             if next == engine.eos() {
                 stats.eos = true;
@@ -389,6 +407,8 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
                 else { vec![] };
             let from_prompt = prompt_draft.is_some() && !candidates.is_empty();
             let arm = if from_prompt { crate::spec::LOOKUP }
+                else if budget && dispatch && max_tokens <= 256 { 0 }
+                else if budget { controller.budget(dispatch) }
                 else if cost { controller.choose(!candidates.is_empty()) }
                 else if lookup { if candidates.is_empty() { 0 } else { crate::spec::LOOKUP } }
                 else { want };
@@ -516,6 +536,7 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     }
     let mut selected = None;
     while !use_mtp && stats.generated < max_tokens {
+        live(|m| m.decode(stats.generated, start));
         let t = selected.take().unwrap_or_else(|| sampler.pick(&logits, o));
         stats.generated += 1;
         if t == engine.eos() {
@@ -531,6 +552,12 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    live(|m| {
+        m.show(format!("done  |  prefill {} @ {:.1} tok/s  |  decode {} @ {:.1} tok/s  |  {:.2}s",
+            stats.prompt, stats.prompt as f64 / stats.prompt_seconds.max(1e-9),
+            stats.generated, stats.generated as f64 / stats.seconds.max(1e-9), m.start.elapsed().as_secs_f64()));
+        m.complete = true;
+    });
     if trace {
         eprintln!("ADA_TOKENS {}", serde_json::json!({"offset_us":token_us}));
         let mut delta = counters(engine);
@@ -541,7 +568,9 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
             "slots":engine.cache.slots(), "extra":engine.cache.extra(), "usable":engine.cache.usable(),
             "pipelined_layers":delta[6], "cpu_ranks":delta[7], "cpu_rank_ns":delta[8],
             "cpu_ema_ns":engine.cache.sched_cpu_ema_ns, "layer_ema_ns":engine.cache.sched_layer_ema_ns,
-            "cpu_samples":engine.cache.sched_cpu_samples, "layer_samples":engine.cache.sched_layer_samples
+            "cpu_samples":engine.cache.sched_cpu_samples, "layer_samples":engine.cache.sched_layer_samples,
+            "pf_requested":delta[9], "pf_transferred":delta[10], "pf_used":delta[11], "pf_wasted":delta[12],
+            "pf_bytes":delta[13], "pf_budget_cut":delta[14], "pf_pending":engine.cache.pending_prefetch()
         }));
     }
     if timing {
@@ -691,6 +720,13 @@ fn feed_blocks(engine: &mut Engine, prompt: &[u32], logits: &mut [f32]) -> Res<(
         } else {
             engine.prefill_block(block, last.then_some(&mut logits[..]))?;
         }
+        live(|m| {
+            m.done += block.len();
+            if m.due() {
+                m.show(format!("prefill  {}/{} tokens  {:.1} tok/s", m.done, m.total,
+                    m.done as f64 / m.start.elapsed().as_secs_f64()));
+            }
+        });
     }
     engine.end_prompt();
     Ok(())
@@ -741,8 +777,84 @@ pub fn check_scores(path: &str, dir: &str, file: &str) -> Res<()> {
     Ok(())
 }
 
+type ReplayEntry = (usize, Vec<f32>, Vec<u32>);
+
+fn replay_pass(engine: &mut Engine<'_>, snapshot: &crate::engine::Snapshot, greedy: bool, min_p: Option<Option<f32>>, suffix_shift: u32) -> Res<Vec<ReplayEntry>> {
+    let n = engine.vocab;
+    engine.restore(snapshot)?;
+    let mut out = Vec::new();
+    let mut scores = Vec::new();
+    for (i, kept) in [1usize, 2, 3, 1, 3, 1, 2, 1, 1, 1].into_iter().enumerate() {
+        let pos = engine.tokens.len();
+        engine.mtp_ring(pos, 0, 4, false)?;
+        let mut tokens = [512 + i as u32, 123, 456, 789];
+        let drafts = if engine.mtp.is_some() { engine.mtp_drafts_mode(tokens[0], 3, greedy, min_p)? } else { vec![] };
+        if suffix_shift != 0 {
+            for t in &mut tokens[kept..] { *t += suffix_shift; }
+        }
+        engine.mtp_check(&tokens, &mut scores, None)?;
+        let prefix = scores[..kept * n].to_vec();
+        if !prefix.iter().all(|v| v.is_finite()) {
+            return Err("nonfinite verification scores".into());
+        }
+        out.push((kept, prefix, drafts.clone()));
+        engine.mtp_back(kept, 4)?;
+        if engine.mtp.is_none() { continue; }
+        let hk = engine.verifier.as_ref().unwrap().hk.ptr;
+        for (j, &t) in tokens[1..kept].iter().enumerate() {
+            engine.mtp_fill(t, hk + (j * 8192 * 4) as u64, pos + 1 + j)?;
+        }
+        engine.mtp_set_h(hk + ((kept - 1) * 8192 * 4) as u64)?;
+    }
+    Ok(out)
+}
+
+fn compare_replay(reference: &[ReplayEntry], other: &[ReplayEntry], label: &str) -> Res<()> {
+    if reference.len() != other.len() {
+        return Err(format!("{label}: pass length differs {} vs {}", reference.len(), other.len()).into());
+    }
+    for (i, ((kept, expected, expected_drafts), (kept2, got, got_drafts))) in reference.iter().zip(other).enumerate() {
+        if kept != kept2 || expected.len() != got.len() {
+            return Err(format!("{label}: shape differs at step {i}").into());
+        }
+        let errors = expected.iter().zip(got).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        if errors == 0 {
+            println!("  {label} step {i} pos-kept {kept}: logits changed 0/{}; drafts {got_drafts:?} vs expected {expected_drafts:?}", expected.len());
+        } else {
+            let (mut max_abs, mut sum_abs, mut nonfinite) = (0f32, 0f64, 0usize);
+            for (a, b) in expected.iter().zip(got) {
+                if !a.is_finite() || !b.is_finite() { nonfinite += 1; }
+                let d = (a - b).abs();
+                if d.is_finite() { max_abs = max_abs.max(d); sum_abs += d as f64; }
+            }
+            let top = |v: &[f32]| -> Vec<usize> {
+                let mut ix: Vec<usize> = (0..v.len()).collect();
+                ix.sort_by(|&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
+                ix.truncate(5);
+                ix
+            };
+            let (te, tg) = (top(expected), top(got));
+            let overlap = te.iter().filter(|x| tg.contains(x)).count();
+            let margin = |v: &[f32], t: &[usize]| -> Option<(usize, f32, f32)> {
+                if t.len() >= 2 { Some((t[0], v[t[0]], v[t[0]] - v[t[1]])) } else { None }
+            };
+            println!("  {label} step {i} pos-kept {kept}: logits changed {errors}/{} max_abs {max_abs:.6e} mean_abs {:.6e} nonfinite {nonfinite} top1_equal {} top5_overlap {overlap}/5 top1/margin expected {:?} got {:?}; drafts {got_drafts:?} vs expected {expected_drafts:?}",
+                expected.len(), sum_abs / expected.len() as f64, te.first() == tg.first(), margin(expected, &te), margin(got, &tg));
+        }
+        if errors != 0 {
+            return Err(format!("{label}: replay differed at kept {kept} ({errors} logits)").into());
+        }
+        if got_drafts != expected_drafts {
+            return Err(format!("{label}: drafts differed at kept {kept} ({got_drafts:?} vs {expected_drafts:?})").into());
+        }
+    }
+    Ok(())
+}
+
 /// Run two continuations with identical committed tokens and different rejected
 /// suffixes. Keep kernel shapes fixed so any change in logits is observable.
+/// Test policies are always matched on both sides; production confidence gating is
+/// tested explicitly (strict early stop, ungated GPU vs host argmax, greedy/non-greedy).
 pub fn check_replay(path: &str) -> Res<()> {
     let gpu = Gpu::new()?;
     let model = Model::open(path)?;
@@ -765,6 +877,12 @@ pub fn check_replay(path: &str) -> Res<()> {
         }
     }
     println!("GPU tie, signed zero, NaN and infinity cases passed: {ids:?}");
+    println!("replay flags: ADA_DRAFT_MIN_P={} ADA_HYBRID={} ADA_HYBRID_PCIE={} ADA_HYBRID_STABLE={} ADA_LEND_CHECK={}",
+        crate::flags::var("ADA_DRAFT_MIN_P").unwrap_or("default(0.5)"),
+        crate::flags::var("ADA_HYBRID").unwrap_or("default(on)"),
+        crate::flags::var("ADA_HYBRID_PCIE").unwrap_or("default(0.15)"),
+        crate::flags::var("ADA_HYBRID_STABLE").unwrap_or("default(0)"),
+        crate::flags::var("ADA_LEND_CHECK").unwrap_or("default"));
     let start = engine.window - 2;
     if start + 32 > context() {
         return Err("use ADA_CONTEXT=8192 ADA_BLOCK=1024 ADA_WINDOW=2560".into());
@@ -775,42 +893,43 @@ pub fn check_replay(path: &str) -> Res<()> {
     let mut logits = vec![0.; n];
     feed(&mut engine, &prompt, &mut logits)?;
     let snapshot = engine.snapshot()?;
-    let mut reference = Vec::new();
-    let mut scores = Vec::new();
-    for pass in 0..2 {
+    if engine.mtp.is_some() {
         engine.restore(&snapshot)?;
-        for (i, kept) in [1, 2, 3, 1, 3, 1, 2, 1, 1, 1].into_iter().enumerate() {
-            let pos = engine.tokens.len();
-            engine.mtp_ring(pos, 0, 4, false)?;
-            let mut tokens = [512 + i as u32, 123, 456, 789];
-            let drafts = if engine.mtp.is_some() { engine.mtp_drafts(tokens[0], 3, pass == 1)? } else { vec![] };
-            if pass == 1 {
-                for t in &mut tokens[kept..] { *t += 2000; }
-            }
-            engine.mtp_check(&tokens, &mut scores, None)?;
-            let prefix = &scores[..kept*n];
-            if !prefix.iter().all(|v| v.is_finite()) {
-                return Err("nonfinite verification scores".into());
-            }
-            if pass == 0 {
-                reference.push((drafts, prefix.to_vec()));
-            } else {
-                let (expected, baseline) = &reference[i];
-                let errors = prefix.iter().zip(baseline).filter(|(x,y)| x.to_bits() != y.to_bits()).count();
-                println!("pos {pos} keep {kept}, changed logits {errors}/{}, drafts {drafts:?} vs {expected:?}", prefix.len());
-                if errors != 0 || drafts != *expected {
-                    return Err("replay differed after rejected suffix or argmax change".into());
-                }
-            }
-            engine.mtp_back(kept, 4)?;
-            if engine.mtp.is_none() { continue; }
-            let hk = engine.verifier.as_ref().unwrap().hk.ptr;
-            for (j, &t) in tokens[1..kept].iter().enumerate() {
-                engine.mtp_fill(t, hk + (j*8192*4) as u64, pos + 1 + j)?;
-            }
-            engine.mtp_set_h(hk + ((kept-1)*8192*4) as u64)?;
+        let gpu_args = engine.mtp_drafts_mode(512, 3, true, Some(None))?;
+        engine.restore(&snapshot)?;
+        let host_args = engine.mtp_drafts_mode(512, 3, false, None)?;
+        println!("argmax control (gating off both sides): greedy GPU {gpu_args:?}, host select {host_args:?}");
+        if gpu_args != host_args {
+            return Err(format!("GPU/host draft argmax mismatch: {gpu_args:?} vs {host_args:?}").into());
+        }
+        engine.restore(&snapshot)?;
+        let ungated = engine.mtp_drafts_mode(512, 3, true, Some(None))?;
+        engine.restore(&snapshot)?;
+        let strict = engine.mtp_drafts_mode(512, 3, true, Some(Some(0.9999)))?;
+        println!("confidence gating control: ungated {ungated:?}, strict(0.9999) {strict:?}");
+        if strict.len() > 1 || !ungated.starts_with(&strict) {
+            return Err(format!("confidence gating did not stop after first draft/prefix: ungated {ungated:?}, strict {strict:?}").into());
         }
     }
+    let cases: [(&str, bool, Option<Option<f32>>); 3] = [
+        ("greedy_configured", true, None),
+        ("greedy_ungated", true, Some(None)),
+        ("non_greedy", false, None),
+    ];
+    for (name, greedy, min_p) in cases {
+        println!("case {name}:");
+        let r1 = replay_pass(&mut engine, &snapshot, greedy, min_p, 0)?;
+        let r2 = replay_pass(&mut engine, &snapshot, greedy, min_p, 0)?;
+        compare_replay(&r1, &r2, &format!("{name}/same-suffix-repeat"))?;
+        let r3 = replay_pass(&mut engine, &snapshot, greedy, min_p, 2000)?;
+        compare_replay(&r1, &r3, &format!("{name}/changed-rejected-suffix"))?;
+        if let Some((_, _, drafts)) = r1.iter().find(|(k, _, _)| *k == 3) {
+            println!("  {name} full-acceptance kept3 control passed; drafts {drafts:?}");
+        } else {
+            return Err(format!("{name}: full-acceptance kept3 control missing").into());
+        }
+    }
+    println!("replay controls passed (matched policies, rollback, argmax, gating, full acceptance)");
     Ok(())
 }
 
@@ -1315,6 +1434,69 @@ mod tests {
             buf.rotate_left(len / 3);
             assert_eq!(short.pick_candidates(best, &o), want, "case {case}");
             assert_eq!(short.seed, full.seed);
+        }
+    }
+
+    #[test]
+    fn replay_compare_requires_exact_logits_and_drafts() {
+        let base: Vec<ReplayEntry> = vec![(1, vec![1.0, -0.0, 3.5], vec![9, 10, 11]), (3, vec![0.5; 6], vec![7])];
+        assert!(compare_replay(&base, &base.clone(), "same").is_ok());
+        let mut logits = base.clone();
+        logits[0].1[1] = 0.0; // +0.0 vs -0.0 differs by bits
+        assert!(compare_replay(&base, &logits, "signed-zero").is_err());
+        let mut drafts = base.clone();
+        drafts[0].2.truncate(2); // strict: never truncate to the shorter list
+        assert!(compare_replay(&base, &drafts, "short-drafts").is_err());
+        let mut extra = base.clone();
+        extra[1].2.push(8);
+        assert!(compare_replay(&base, &extra, "extra-draft").is_err());
+    }
+}
+
+// Per-request telemetry. Only the HTTP handler installs a scope, never CLI runs or warm-up.
+thread_local! {
+    static LIVE: std::cell::RefCell<Option<Meter>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) struct Serving;
+struct Meter {
+    start: Instant, last: Instant, total: usize, done: usize, tty: bool, complete: bool,
+}
+fn live(f: impl FnOnce(&mut Meter)) {
+    LIVE.with(|s| { if let Some(m) = s.borrow_mut().as_mut() { f(m); } });
+}
+impl Serving {
+    pub(crate) fn begin() -> Self {
+        use std::io::IsTerminal;
+        if !crate::flags::is("ADA_LIVE_STATS", "0") {
+            let now = Instant::now();
+            LIVE.with(|s| s.replace(Some(Meter {
+                start: now, last: now, total: 0, done: 0, tty: std::io::stderr().is_terminal(), complete: false,
+            })));
+        }
+        Self
+    }
+}
+impl Drop for Serving {
+    fn drop(&mut self) {
+        if let Some(m) = LIVE.with(|s| s.take()) {
+            if m.tty { eprintln!(); }
+            if !m.complete { eprintln!("ada | request interrupted"); }
+        }
+    }
+}
+impl Meter {
+    fn due(&mut self) -> bool {
+        if self.last.elapsed().as_millis() < if self.tty { 500 } else { 1000 } { return false; }
+        self.last = Instant::now();
+        true
+    }
+    fn show(&self, text: String) {
+        if self.tty { eprint!("\r\x1b[2Kada | {text}"); } else { eprintln!("ada | {text}"); }
+    }
+    fn decode(&mut self, n: usize, start: Instant) {
+        if n > 0 && self.due() {
+            self.show(format!("decode  {n} tokens  {:.1} tok/s  |  {:.1}s",
+                n as f64 / start.elapsed().as_secs_f64(), start.elapsed().as_secs_f64()));
         }
     }
 }

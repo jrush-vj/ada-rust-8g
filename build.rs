@@ -73,13 +73,32 @@ fn cuda_arch() -> String {
     }
 }
 
+#[path="src/kv_codec.rs"]
+mod codec;
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cuda = cuda_root();
     let arch = cuda_arch();
 
     // GPU kernels, built for this machine's GPU and loaded at run time through the driver API.
-    run(Command::new(format!("{cuda}/bin/nvcc"))
+    println!("cargo:rerun-if-changed=src/kv_codec.rs");
+    let mut nvcc=Command::new(format!("{cuda}/bin/nvcc"));
+    let kv3=env::var_os("CARGO_FEATURE_KV3").is_some();
+    let kv4=env::var_os("CARGO_FEATURE_KV4").is_some();
+    if kv3 || kv4 {
+        let bits=if kv3 {3} else {4};
+        let (keys,vals):(&[f32],&[f32])=if kv3 {(&codec::C2,&codec::C3)}else{(&codec::C3,&codec::C4)};
+        let mut tables=format!("#define KV_SIGNS {}u\n",codec::MASK);
+        let projection=codec::projection();
+        for (name,data) in [("keys",keys),("vals",vals),("proj",projection.as_slice())] {
+            let init=data.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(",");
+            tables.push_str(&format!("static __device__ const float kv_{name}[] = {{{init}}};\n"));
+        }
+        std::fs::write(out.join("kv_tables.cuh"),tables).unwrap();
+        nvcc.arg(format!("-DADA_HOST_BITS={bits}")).arg("-I").arg(&out);
+    }
+    run(nvcc
         .args(["-O3", "--use_fast_math", "-fatbin", "-I", "kernels"])
         .arg(format!("-arch={arch}"))
         .arg("kernels/expert.cu")

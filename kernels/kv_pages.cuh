@@ -102,7 +102,7 @@ extern "C" __global__ void kvp_fill(const int * __restrict__ fills, int window, 
     for (int w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; w < count * QSA_POOL * 4; w += stride) {
         const int r = w / (QSA_POOL * 4), m = (w / 4) % QSA_POOL, head = (w / 2) % 2, isv = w % 2;
         const int b = fills[1 + 2 * r], s = fills[2 + 2 * r], cell = QSA_POOL * b + m;
-        q8_get_row((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW,
-                   (isv ? ring_v : ring_k) + ((size_t) (window + QSA_POOL * s + m) * 2 + head) * 256, lane);
+        host_get((isv ? host_v : host_k) + ((size_t) cell * 2 + head) * KV_ROW,
+                   (isv ? ring_v : ring_k) + ((size_t) (window + QSA_POOL * s + m) * 2 + head) * 256, lane, isv);
     }
 }

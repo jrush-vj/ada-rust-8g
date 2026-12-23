@@ -97,6 +97,37 @@ pub struct Batch {
     ctx: usize,
 }
 
+fn prompt_arena(block: usize, stage: usize) -> (usize, usize) {
+    let parts = block * 8 * 2048 * 4;
+    let history = (block + 9) * WIDE * 4;
+    ((parts + history).max(stage * 2048), parts)
+}
+
+#[test]
+fn prompt_arena_covers_history_and_tiered_attention() {
+    for block in [256, 2048, 4096, 8192] {
+        for stage in [0, 65536, 131072, 262144] {
+            let (size, offset) = prompt_arena(block, stage);
+            assert_eq!(offset % 256, 0);
+            assert!(offset >= block * 16384 * 4);
+            assert!(size >= offset + (block + 9) * 8192 * 4);
+            assert!(size >= stage * 2048);
+            // Every compact view (parts, gate, history, h, stage) must fit and stay 256-byte aligned.
+            assert_eq!(size % 256, 0);
+            for (name, start, end) in [
+                ("parts", 0usize, offset),
+                ("gate", offset, offset + block * WIDE * 4),
+                ("history", offset, offset + (block + 9) * WIDE * 4),
+                ("h", offset, offset + block * 4096 * 4),
+                ("stage", 0usize, stage * 2048),
+            ] {
+                assert_eq!(start % 256, 0, "{name} start alignment block {block} stage {stage}");
+                assert!(start <= end && end <= size, "{name} outside compact batch: {start}..{end} > {size}");
+            }
+        }
+    }
+}
+
 impl Batch {
     /// Bytes the buffers take for a given context.
     pub fn size(context: usize, block: usize, stage: usize) -> usize {
@@ -124,7 +155,16 @@ impl Batch {
         // Each token's 8 expert outputs. Never live at the same time as the experts' gate and up outputs (the fallback
         // kernels'), nor as a mixer's normed copy (the one-token-at-a-time path and the per-layer embeddings), which
         // therefore share its memory.
-        let parts = alloc(block * (8 * 2048) * 4)?;
+        // Prompt-only arena. Attention staging ends before either mixer
+        // scratch or expert outputs are needed. The mixer gate is consumed
+        // before convolution history or expert activations are written.
+        // Keep verifier batches and their asynchronous CPU path separate.
+        let compact = block >= 256 && crate::flags::is("ADA_PROMPT_ARENA", "1");
+        let layout = prompt_arena(block, stage);
+        let parts = alloc(if compact { layout.0 } else { block * 8 * 2048 * 4 })?;
+        let scratch = parts.ptr + layout.1 as u64;
+        let stage_base = parts.ptr;
+        let parts = if compact { Mem::view(parts.ptr, layout.1) } else { parts };
         let half = (block * 4096 * 4) as u64;
         // a few tokens never expand a matrix (`mm` reads each weight once for all of them)
         let big = if block > 8 { 1 } else { 0 };
@@ -135,13 +175,13 @@ impl Batch {
             res: alloc(block * (WIDE) * 4)?,
             xn: Mem::view(parts.ptr, block * WIDE * 4),
             lo: alloc(block * (260) * 4)?,
-            gate: alloc(block * (WIDE) * 4)?,
+            gate: if compact { Mem::view(scratch, block * WIDE * 4) } else { alloc(block * WIDE * 4)? },
             mixed: alloc(block * (D) * 4)?,
             block: alloc(block * (D) * 4)?,
             wide: alloc(block * (WIDE) * 4)?,
             big: alloc(block * (12288) * 4)?,
             // the convolutions' history: 3 earlier rows for DeltaNet, 9 for the per-layer embeddings
-            history: alloc((block + 9) * 8192 * 4)?,
+            history: if compact { Mem::view(scratch, (block + 9) * WIDE * 4) } else { alloc((block + 9) * WIDE * 4)? },
             four: alloc(block * (4096) * 4)?,
             norm: alloc(block * (4096) * 4)?,
             gates: alloc(block * (64) * 4)?,
@@ -150,7 +190,7 @@ impl Batch {
             g: Mem::view(parts.ptr, block * (8 * 512) * 4),
             u: Mem::view(parts.ptr + half, block * (8 * 512) * 4),
             // (at least the few-token expert union's 32 entries x 4 tokens)
-            h: alloc((block * (8 * 512)).max(32 * 4 * 512) * 4)?,
+            h: if compact { Mem::view(scratch, block * 4096 * 4) } else { alloc((block * 4096).max(32 * 4 * 512) * 4)? },
             moe: alloc(block * (D) * 4)?,
             sg: alloc(block * (512) * 4)?,
             su: alloc(block * (512) * 4)?,
@@ -163,7 +203,7 @@ impl Batch {
             jobs: alloc(Jobs::new(block).bytes)?,
             parts,
             qsa: alloc(Qsa::new(block, context).bytes)?,
-            stage: alloc(stage * 512 * 2 * 2)?,
+            stage: if compact { Mem::view(stage_base, stage * 2048) } else { alloc(stage * 2048)? },
             rstd: alloc(block * HC * 4)?,
             checkpoints: None,
             cap: block,
@@ -830,7 +870,8 @@ impl Engine<'_> {
         // ADA_HYBRID=1: missed experts of a check run on the CPU, which needs the input too (engine/hybrid.rs)
         // (a 1-token check too when the union kernels have a 1-token shape: plain steps of MTP decoding, ADA_PLAIN_CHECK)
         let hybrid = self.mtp_check && self.layers[il].expert_two.as_ref().is_some_and(|s| (2..=4).contains(&n) || (n == 1 && s.len() == 4))
-            && !crate::flags::has("ADA_TWO_OFF") && crate::engine::hybrid::on();
+            && !crate::flags::has("ADA_TWO_OFF") && crate::engine::hybrid::on()
+            && !crate::flags::is("ADA_HYBRID_CONTROLLED", "1");
         // the doorbell (engine/hybrid.rs doorbell) in place of the copier's reads
         let bell = hybrid && ahead == 0 && crate::engine::hybrid::doorbell();
         if bell {
@@ -1045,22 +1086,25 @@ impl Engine<'_> {
     /// ranks best, fetched behind this layer's misses (the next layer's `begin` waits for them).
     pub(crate) fn check_prefetch(&mut self, il: usize, n: usize, ahead: usize) -> Res<()> {
         if ahead > 0 {
-            // the guesses in rank order across the tokens (best ranks first), uncached ones only
-            let guess = GUESS.with(|g| g.borrow().as_ref().map(|p| p.floats(n * 256).to_vec())).unwrap_or_default();
-            let tops: Vec<[usize; 8]> = guess.chunks_exact(256).map(|row| crate::moe::route(row).0).collect();
-            let mut want: Vec<usize> = Vec::with_capacity(ahead);
-            'rank: for k in 0..8 {
-                for top in &tops {
-                    let e = top[k];
-                    if !want.contains(&e) && !self.cache.is_cached(il + 1, e) {
-                        want.push(e);
-                        if want.len() >= ahead { break 'rank; }
-                    }
-                }
+            if n == 0 || n > 4 {
+                return Err("check_prefetch supports 1 to 4 rows".into());
             }
+            // the guesses in rank order across the tokens (best ranks first), uncached ones only
+            let mut tops = [[0; 8]; 4];
+            GUESS.with(|g| {
+                let pinned = g.borrow();
+                let rows = pinned.as_ref().expect("router copy queued").floats(n * 256);
+                for (top, row) in tops.iter_mut().zip(rows.chunks_exact(256)) {
+                    *top = crate::moe::route(row).0;
+                }
+            });
+            let (ids, len) = check_candidates(&tops[..n], ahead,
+                crate::flags::is("ADA_CHECK_CONSENSUS", "1"), |e| self.cache.is_cached(il + 1, e));
+            let want = &ids[..len];
             if !want.is_empty() {
                 let next = &self.layers[il + 1];
-                self.cache.prefetch_after_misses(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], &want)?;
+                let budget = crate::flags::var("ADA_PF_BUDGET_KB").and_then(|v| v.parse::<u64>().ok()).map(|kb| kb << 10);
+                self.cache.prefetch_after_misses(self.gpu, self.model, il + 1, [&next.experts[0], &next.experts[1], &next.experts[2]], want, budget)?;
             }
         }
         Ok(())
@@ -1281,6 +1325,7 @@ impl Engine<'_> {
             && crate::flags::is("ADA_COMBINE_RMS", "1");
         let mut pending = false;
         for il in 0..LAYERS {
+            self.df_capture(il,pos,n,b.res.ptr)?;
             crate::cuda::gap_mark(1);
             if self.layers[il].ple.is_some() {
                 self.ple_block(b, il, pos, n)?;
@@ -1317,13 +1362,17 @@ impl Engine<'_> {
         // started during the previous block when this one was known, else now
         let mut clock = std::time::Instant::now();
         let ahead = self.ple_ahead.lock().unwrap().take();
-        let emb = match ahead {
-            Some((p, k, rx)) if p == pos && k == n => rx.recv().map_err(|_| "per-layer embedding job failed")?,
+        let (rows, emb) = match ahead {
+            Some((p, k, rows, rx)) if p == pos && k == n => (rows, rx.recv().map_err(|_| "per-layer embedding job failed")?),
             _ => {
                 let rows: Vec<usize> = (0..n).flat_map(|t| self.ple_rows(&self.tokens[..pos + t + 1])).collect();
-                self.ple_job(rows)?()
+                let emb = self.ple_job(rows.clone())?();
+                (rows, emb)
             }
         };
+        if let Some(dir) = crate::flags::var("ADA_PLE_DUMP") {
+            self.dump_ple(dir, &rows, &emb, pos, n);
+        }
         lap(4, &mut clock);
         assert_eq!(emb.len(), n * D, "per-layer embedding width");
         // the next block's, in the background
@@ -1386,12 +1435,12 @@ impl Engine<'_> {
     /// Starts reading the per-layer embeddings of positions pos .. pos + n (history holds at least those tokens).
     fn start_ple(&self, history: &[u32], pos: usize, n: usize) -> Res<()> {
         let rows: Vec<usize> = (0..n).flat_map(|t| self.ple_rows(&history[..pos + t + 1])).collect();
-        let job = self.ple_job(rows)?;
+        let job = self.ple_job(rows.clone())?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(job());
         });
-        *self.ple_ahead.lock().unwrap() = Some((pos, n, rx));
+        *self.ple_ahead.lock().unwrap() = Some((pos, n, rows, rx));
         Ok(())
     }
 
@@ -1421,4 +1470,37 @@ impl Engine<'_> {
             }
         }
     }
+}
+
+// Preserve rank interleaving. Consensus spends bandwidth only on experts
+// predicted by multiple rows. Neither mode changes actual router choices.
+fn check_candidates(tops: &[[usize; 8]], budget: usize, consensus: bool,
+                    mut cached: impl FnMut(usize) -> bool) -> ([usize; 32], usize) {
+    let mut out = [0; 32];
+    let mut len = 0;
+    let mut votes = [0u8; 256];
+    if consensus {
+        for &id in tops.iter().flatten() { votes[id] += 1; }
+    }
+    for rank in 0..8 {
+        for row in tops {
+            if len == budget.min(out.len()) { return (out, len); }
+            let id = row[rank];
+            if (!consensus || votes[id] >= 2) && !out[..len].contains(&id) && !cached(id) {
+                out[len] = id;
+                len += 1;
+            }
+        }
+    }
+    (out, len)
+}
+
+#[test]
+fn prefetch_order_and_consensus() {
+    let rows = [[9, 1, 2, 3, 4, 5, 6, 7], [8, 2, 1, 3, 10, 11, 12, 13]];
+    let (ids, n) = check_candidates(&rows, 4, false, |id| id == 1);
+    assert_eq!(&ids[..n], &[9, 8, 2, 3]);
+    let (ids, n) = check_candidates(&rows, 4, true, |id| id == 1);
+    assert_eq!(&ids[..n], &[2, 3]);
+    assert_eq!(check_candidates(&rows, 0, true, |_| false).1, 0);
 }

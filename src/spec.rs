@@ -31,6 +31,39 @@ pub struct Controller {
 }
 
 impl Controller {
+    // Pool evidence by draft position across depths. A depth-one check
+    // says nothing about the second draft. Keep timings depth-specific.
+    fn budget_rate(&self, depth: usize) -> f64 {
+        let mut tokens = 1.0;
+        let mut ceiling = 1.0_f64;
+        for j in 0..depth {
+            let mut weight = 0;
+            let mut kept = 0.0;
+            for arm in &self.arms[j+1..=3] {
+                let w = arm.trials.min(8);
+                weight += w;
+                kept += arm.prefix[j] * w as f64;
+            }
+            ceiling = ceiling.min(kept / weight.max(1) as f64);
+            tokens += ceiling;
+        }
+        tokens / self.arms[depth].ms.max(0.001)
+    }
+
+    pub fn budget(&mut self, allow_plain: bool) -> usize {
+        let lo = if allow_plain { 0 } else { min_drafts() };
+        if let Some(d) = (lo..=3).find(|&d| self.arms[d].trials < 3) {
+            return d;
+        }
+        if self.steps % 32 == 0 { return lo + (self.steps / 32) % (4 - lo); }
+        self.current = self.current.clamp(lo, 3);
+        let best = (lo..=3).max_by(|&a,&b| self.budget_rate(a).total_cmp(&self.budget_rate(b))).unwrap();
+        if self.budget_rate(best) > 1.05 * self.budget_rate(self.current) {
+            self.current = best;
+        }
+        self.current
+    }
+
     pub fn choose(&mut self, lookup: bool) -> usize {
         self.choose_from(lookup, min_drafts())
     }
@@ -279,4 +312,18 @@ mod tests {
         assert_eq!(l.predict(&h,4,1,9), [5]);
         assert!(l.predict(&h,7,3,9).is_empty());
     }
+}
+
+#[test]
+fn budget_ignores_unattempted_positions_and_reacts_to_cost() {
+    let mut c = Controller::default();
+    for _ in 0..4 {
+        for d in 0..=3 { c.observe(d, d, [10., 11., 12., 13.][d], 0, 0); }
+    }
+    assert!((c.budget_rate(3) - 4./13.).abs() < 1e-9);
+    assert_eq!(c.budget(true), 3);
+    for _ in 0..9 {
+        for d in 1..=3 { c.observe(d, 0, 40., 0, 0); }
+    }
+    assert_eq!(c.budget(true), 0);
 }

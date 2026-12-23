@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Instant;
 
-const USAGE: &str = "ada run MODEL \"prompt\" [-n N] [--temp T] [--raw]   generate text
-ada serve MODEL [ADDRESS]     OpenAI-compatible server (default 127.0.0.1:8096)\nada check-replay MODEL       force MTP rejections around the KV ring boundary\nada check-prefill MODEL TEXT  block prompt processing against one token at a time\nada verify-model MODEL DIR     every layer against llama.cpp (captured from llama.cpp)
+const USAGE: &str = "ada run MODEL \"prompt\" [-n N] [--temp T] [--raw] [--ple FILE]   generate text
+ada tui MODEL                interactive server manager\nada tune MODEL               compare local inference profiles (--help for options)\nada serve MODEL [ADDRESS] [--ple FILE]   OpenAI-compatible server (default 127.0.0.1:8096)\n--ple FILE (or ADA_PLE=FILE) pairs a model published without its per-layer embedding table with the standalone\nPLE GGUF (Qwen4-35B-A3B-PLE-Q8_0.gguf); a model that already carries the table rejects it. Applies to every command.\nada check-replay MODEL       force MTP rejections around the KV ring boundary\nada check-prefill MODEL TEXT  block prompt processing against one token at a time\nada verify-model MODEL DIR     every layer against llama.cpp (captured from llama.cpp)
 ada doctor MODEL.gguf           the hardware found and the settings ada will use
+ada inspect-draft DRAFT.gguf    check Qwen4 DFlash 2 tensor shapes and memory requirements
 ada inspect MODEL.gguf          what is in a model (give the first file of a split one)
 ada check-quant MODEL.gguf     decode every tensor and compare with ggml, bit for bit
 ada load MODEL.gguf            time loading the weights from disk into GPU memory
@@ -21,6 +22,21 @@ ada verify[-packed] MODEL      check the expert kernels against ggml, layer by l
 ada verify-moe MODEL DIR       run the whole MoE block on inputs captured from llama.cpp (captured from llama.cpp)
 ada profile MODEL              time single expert kernels
 ada bench[-packed] MODEL       time the expert part of one decoded token";
+
+/// The positional arguments after the command and model, skipping `--ple FILE`.
+fn positionals(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--ple" {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].as_str());
+        i += 1;
+    }
+    out
+}
 
 #[cfg(feature = "ggml-check")]
 extern "C" {
@@ -202,7 +218,8 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let flag = |name: &str, default: f32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
             let o = run::Options { max_tokens: flag("-n", 200.0) as usize, temperature: flag("--temp", 0.0), top_p: flag("--top-p", 0.95), mtp: true };
             let pictures: Vec<String> = args.windows(2).filter(|w| w[0] == "--image").map(|w| w[1].clone()).collect();
-            run::run_prompt(need()?, args.get(2).ok_or("give a prompt")?, &o, args.iter().any(|a| a == "--raw"), &pictures)
+            let prompt = positionals(&args).into_iter().next().ok_or("give a prompt")?;
+            run::run_prompt(need()?, prompt, &o, args.iter().any(|a| a == "--raw"), &pictures)
         }
         "serve" => {
             let gpu = Gpu::new()?;
@@ -212,6 +229,8 @@ pub fn run(args: Vec<String>) -> Res<()> {
             let mut engine = crate::engine::Engine::load(&gpu, &model, run::context(), run::cache_bytes())?;
             // the system-prompt state an earlier run saved, if it still fits this model, binary and settings
             engine.load_snapshot();
+            // P77: opt-in, explicitly isolated single-user persisted prefix; no disk cache unless ADA_PREFIX_FILE is set
+            engine.load_persisted_prefix();
             // the first request's one-time costs, paid before the server answers (ADA_NO_WARMUP=1 skips)
             // P9/P10 measured the mixed IQ4_XS/Q4_K model with a host KV tier and no drafter.
             // Keep short-context, tiered MTP and other formats opt-in.
@@ -252,7 +271,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
                 Some(p) => Some(crate::vision::Vision::open(&p)?),
                 None => None,
             };
-            crate::server::serve(&mut engine, vision.as_ref(), &tokenizer, args.get(2).map_or("127.0.0.1:8096", String::as_str))
+            crate::server::serve(&mut engine, vision.as_ref(), &tokenizer, positionals(&args).first().copied().unwrap_or("127.0.0.1:8096"))
         }
         "check-stage45" => crate::weights::check_stage45(need()?),
         "check-compact" => crate::weights::check_compact(need()?),
@@ -269,6 +288,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         "check-replay" => run::check_replay(need()?),
         "check-prefill" => run::check_prefill(need()?, args.get(2).ok_or("give a prompt")?),
         "verify-model" => run::verify(need()?, args.get(2).ok_or("give the capture directory")?),
+        "inspect-draft" => crate::dflash::inspect(need()?),
         "inspect" => inspect(need()?),
         "doctor" => {
             crate::auto::report(&Model::open(need()?)?, run::context());

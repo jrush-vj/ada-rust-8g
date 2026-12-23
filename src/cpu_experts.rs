@@ -379,7 +379,7 @@ unsafe impl Sync for Job {}
 
 impl Job {
     /// # Safety
-    /// `x` must hold n x D floats and `out` room for n x D, both valid until `Pool::run` returns.
+    /// `x` must hold n x D floats and `out` room for n x D, both valid until the job completes (including the scoped join on error).
     pub unsafe fn new(n: usize, x: *const f32, out: *mut f32, experts: Vec<ExpertJob>) -> Job {
         assert!((1..=MAX_T).contains(&n));
         let active = experts.iter().map(|e| {
@@ -458,7 +458,7 @@ impl Job {
     /// Down rows r0.. of every expert, weighted and summed per token, into out.
     unsafe fn unit2(&self, r0: usize) {
         let r1 = (r0 + ROWS2).min(D);
-        let mut acc = vec![[0f32; MAX_T]; r1 - r0];
+        let mut acc = [[0f32; MAX_T]; ROWS2];
         let h = self.hp as *const f32;
         let mut d = [0f32; MAX_T];
         for (ei, e) in self.experts.iter().enumerate() {
@@ -567,6 +567,13 @@ impl Pool {
             shared.threads.lock().unwrap().push(handle.thread().clone());
         }
         Pool { shared, workers: cpus.len() }
+    }
+
+    /// Join on scope exit, including GPU launch errors before the normal join.
+    pub(crate) fn start_scoped(&self, job: Arc<Job>) -> Pending {
+        let pending = Pending(job);
+        self.submit_any(pending.0.clone());
+        pending
     }
 
     /// Hands `job` to the workers and returns at once (it must signal its end, see `Job::signal`).
@@ -743,4 +750,30 @@ pub fn bench(path: &str) -> crate::cuda::Res<()> {
         }
     }
     Ok(())
+}
+
+#[must_use]
+pub(crate) struct Pending(Arc<Job>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.work();
+        while !self.0.finished() { std::hint::spin_loop(); }
+    }
+}
+
+#[test]
+fn early_return_finishes_pending_output() {
+    fn fail_after_submit(job: Arc<Job>) -> Result<(), ()> {
+        let _pending = Pending(job);
+        Err(())?;
+        Ok(())
+    }
+    let x = vec![0.; D];
+    let mut y = vec![f32::NAN; D];
+    // SAFETY: both vectors outlive the join. No experts means an all-zero sum.
+    let job = Arc::new(unsafe { Job::new(1, x.as_ptr(), y.as_mut_ptr(), vec![]) });
+    assert!(fail_after_submit(job.clone()).is_err());
+    assert!(job.finished());
+    assert!(y.iter().all(|&v| v == 0.));
 }

@@ -44,6 +44,21 @@ pub struct Model {
     pub tensors: HashMap<String, Tensor>,
     /// Names in file order, which is the order that reads the disk sequentially.
     pub order: Vec<String>,
+    /// The file `per_layer_token_embd.weight` was attached from, for a model published without one (`--ple`).
+    pub external_ple: Option<PathBuf>,
+}
+
+/// The per-layer embedding table requested for models that were published without one: `--ple FILE`, or `ADA_PLE`.
+/// A model that carries its own table rejects the request instead of silently ignoring it.
+static PLE_REQUEST: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Names the standalone per-layer embedding GGUF that every model opened after this should load its table from.
+pub fn request_ple(path: Option<PathBuf>) {
+    *PLE_REQUEST.write().unwrap() = path;
+}
+
+fn requested_ple() -> Option<PathBuf> {
+    PLE_REQUEST.read().unwrap().clone()
 }
 
 struct Reader<'a> {
@@ -117,7 +132,14 @@ fn shards(first: &Path) -> Vec<PathBuf> {
 impl Model {
     /// Opens a model from its first file; the other shards of a split model are found by name.
     pub fn open(first: impl AsRef<Path>) -> Res<Model> {
-        let mut model = Model { paths: shards(first.as_ref()), maps: Vec::new(), meta: HashMap::new(), tensors: HashMap::new(), order: Vec::new() };
+        let mut model = Model {
+            paths: shards(first.as_ref()),
+            maps: Vec::new(),
+            meta: HashMap::new(),
+            tensors: HashMap::new(),
+            order: Vec::new(),
+            external_ple: None,
+        };
         for file in 0..model.paths.len() {
             let path = model.paths[file].clone();
             // SAFETY: model files are not modified while the engine runs.
@@ -125,7 +147,90 @@ impl Model {
             model.parse(file, &map).map_err(|e| format!("{}: {e}", path.display()))?;
             model.maps.push(map);
         }
+        if let Some(ple) = requested_ple() {
+            if model.tensors.contains_key("per_layer_token_embd.weight") {
+                return Err(format!(
+                    "{} already contains per_layer_token_embd.weight (an embedded per-layer embedding table); drop --ple",
+                    model.paths[0].display()
+                )
+                .into());
+            }
+            if model.tensors.keys().any(|key| key.ends_with(".ple_key.weight")) {
+                model.attach_ple(&ple)?;
+            }
+        }
         Ok(model)
+    }
+
+    /// Checks that `per_layer_token_embd.weight`, embedded or attached, fits the model's per-layer hash and branches:
+    /// each token reads `heads` rows of `width` values (`heads * width` = the first PLE branch's input width), and the
+    /// largest row the hash can name (`need_rows`) must exist.
+    pub fn check_ple_table(&self, heads: usize, branch_in: usize, need_rows: usize) -> Res<()> {
+        let Some(t) = self.tensors.get("per_layer_token_embd.weight") else { return Ok(()) };
+        let (values, _) = t.kind.block();
+        if t.shape.len() != 2 || t.shape[0] % values != 0 {
+            return Err(format!("per-layer embedding table has shape {:?}; expected one width by many rows", t.shape).into());
+        }
+        if t.shape[0].checked_mul(heads) != Some(branch_in) {
+            return Err(format!(
+                "per-layer embedding table has {} values per row but this model's {heads} per-layer hash heads need {branch_in} per token",
+                t.shape[0]
+            )
+            .into());
+        }
+        if need_rows > t.shape[1] {
+            return Err(format!("per-layer embedding table has {} rows, this model's hash reaches row {need_rows}", t.shape[1]).into());
+        }
+        Ok(())
+    }
+
+    /// Loads `per_layer_token_embd.weight` from its own GGUF file, for a model whose publisher omitted the 21.8 GB
+    /// table (Fable-5). The table keeps its own mapping and file index, so reads, direct I/O and identity checks work
+    /// exactly as for an embedded table; nothing is copied, merged or rewritten.
+    pub fn attach_ple(&mut self, path: &Path) -> Res<()> {
+        if self.tensors.contains_key("per_layer_token_embd.weight") {
+            return Err(format!(
+                "{} already contains its per-layer embedding table; an external table is only for models published without one",
+                self.paths[0].display()
+            )
+            .into());
+        }
+        if !self.tensors.keys().any(|key| key.ends_with(".ple_key.weight")) {
+            return Err(format!("{} has no per-layer embedding layers; --ple does not apply", self.paths[0].display()).into());
+        }
+        let file = self.maps.len();
+        // SAFETY: the table file is not modified while the engine runs.
+        let map = unsafe { Mmap::map(&File::open(path).map_err(|e| format!("{}: {e}", path.display()))?)? };
+        // Parse into a scratch model first, so a bad file leaves this one untouched.
+        let mut scratch = Model {
+            paths: vec![path.to_path_buf()],
+            maps: Vec::new(),
+            meta: HashMap::new(),
+            tensors: HashMap::new(),
+            order: Vec::new(),
+            external_ple: None,
+        };
+        scratch.parse(0, &map).map_err(|e| format!("{}: {e}", path.display()))?;
+        let Some(mut t) = scratch.tensors.remove("per_layer_token_embd.weight") else {
+            return Err(format!(
+                "{}: no per_layer_token_embd.weight tensor (pass the publisher's standalone PLE GGUF, not a model file)",
+                path.display()
+            )
+            .into());
+        };
+        if t.shape.len() != 2 {
+            return Err(format!("{}: per_layer_token_embd.weight has {} dimensions, expected 2", path.display(), t.shape.len()).into());
+        }
+        if let Some((other, _)) = scratch.tensors.iter().next() {
+            return Err(format!("{}: is not a standalone PLE table (it also holds {other})", path.display()).into());
+        }
+        // The table is read row by row; it is not part of the model's weight loading order.
+        t.file = file;
+        self.tensors.insert("per_layer_token_embd.weight".into(), t);
+        self.paths.push(path.to_path_buf());
+        self.maps.push(map);
+        self.external_ple = Some(path.to_path_buf());
+        Ok(())
     }
 
     fn parse(&mut self, file: usize, map: &[u8]) -> Res<()> {
@@ -138,6 +243,8 @@ impl Model {
             return Err(format!("GGUF version {version} is not supported").into());
         }
         let (n_tensors, n_kv) = (r.u64()?, r.u64()?);
+        // Each file states its own alignment: an attached table need not share the model's.
+        let mut alignment = None;
         for _ in 0..n_kv {
             let key = r.str()?.to_string();
             let kind = r.u32()?;
@@ -158,13 +265,17 @@ impl Model {
             } else {
                 r.scalar(kind)?
             };
+            if key == "general.alignment" {
+                if let Value::U(a) = &value {
+                    if a.is_power_of_two() {
+                        alignment = Some(*a as usize);
+                    }
+                }
+            }
             // The first shard's metadata is the model's.
             self.meta.entry(key).or_insert(value);
         }
-        let alignment = match self.meta.get("general.alignment") {
-            Some(Value::U(a)) if a.is_power_of_two() => *a as usize,
-            _ => 32,
-        };
+        let alignment = alignment.unwrap_or(32);
         let mut found = Vec::new();
         for _ in 0..n_tensors {
             let name = r.str()?.to_string();
@@ -275,5 +386,292 @@ impl Model {
             }
             _ => Err(format!("metadata {key} (integer array) missing").into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// PLE_REQUEST is process-wide; the tests that open models take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// A minimal GGUF v3 file: string metadata and tensors of raw bytes (type id, shape, payload). Tensor payloads
+    /// are 32-byte aligned, as the reader expects.
+    fn gguf_file(meta: &[(&str, &str)], tensors: &[(&str, &[usize], u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (k, v) in meta {
+            string(&mut out, k);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            string(&mut out, v);
+        }
+        let mut offset = 0usize;
+        for (name, shape, id, data) in tensors {
+            string(&mut out, name);
+            out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for d in *shape {
+                out.extend_from_slice(&(*d as u64).to_le_bytes());
+            }
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset = (offset + data.len()).next_multiple_of(32);
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for (_, _, _, data) in tensors {
+            let at = out.len();
+            out.extend_from_slice(data);
+            while out.len() - at < data.len().next_multiple_of(32) {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let p = std::env::temp_dir().join(format!("ada-ple-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        fn put(&self, n: &str, b: &[u8]) -> PathBuf {
+            let p = self.0.join(n);
+            std::fs::write(&p, b).unwrap();
+            p
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `rows` Q8_0 rows of 32 values; row r has scale 1.0 and byte values r, r+1, ... (as i8).
+    fn q8_rows(rows: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for r in 0..rows {
+            out.extend_from_slice(&0x3c00u16.to_le_bytes()); // f16 1.0
+            for j in 0..32u32 {
+                out.push((r as u32 + j) as u8);
+            }
+        }
+        out
+    }
+
+    fn model_file(meta: &[(&str, &str)], with_table: bool) -> Vec<u8> {
+        let f32s = vec![0u8; 128];
+        let table = q8_rows(4);
+        let mut ts: Vec<(&str, &[usize], u32, &[u8])> = vec![("blk.1.ple_key.weight", &[32], 0, &f32s)];
+        if with_table {
+            ts.push(("per_layer_token_embd.weight", &[32, 4], 8, &table));
+        }
+        gguf_file(meta, &ts)
+    }
+
+    #[test]
+    fn external_table_matches_embedded_bytes_and_rows() {
+        let _g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        request_ple(None);
+        let dir = Dir::new("external");
+        let meta = [("general.architecture", "qwen4exp"), ("general.name", "test-model")];
+        let model = dir.put("model.gguf", &model_file(&meta, false));
+        let table_bytes = q8_rows(4);
+        let table = dir.put("ple.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &table_bytes)]));
+        let embedded = dir.put("merged.gguf", &model_file(&meta, true));
+
+        let mut m = Model::open(&model).unwrap();
+        assert!(m.external_ple.is_none() && !m.tensors.contains_key("per_layer_token_embd.weight"));
+        m.attach_ple(&table).unwrap();
+        assert_eq!(m.external_ple.as_deref(), Some(table.as_path()));
+        assert_eq!(m.paths.len(), 2);
+        let t = m.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!((t.shape.clone(), t.kind, t.bytes), (vec![32, 4], Kind::Q8_0, 4 * 34));
+        assert_eq!(m.data(t), &table_bytes[..], "attached bytes are the file's bytes");
+        assert!(!m.order.iter().any(|n| n == "per_layer_token_embd.weight"), "not part of weight loading order");
+        for row in [0usize, 1, 3] {
+            let mut out = [0f32; 32];
+            crate::quant::decode(t.kind, &m.data(t)[row * 34..(row + 1) * 34], &mut out);
+            for (j, v) in out.iter().enumerate() {
+                assert_eq!(*v, (row as i32 + j as i32 - if row as i32 + j as i32 > 127 { 256 } else { 0 }) as f32);
+            }
+        }
+        m.check_ple_table(2, 64, 4).unwrap();
+        assert!(m.check_ple_table(2, 32, 4).is_err(), "wrong branch width");
+        assert!(m.check_ple_table(2, 64, 5).is_err(), "hash reaches past the rows");
+        assert!(m.attach_ple(&table).is_err(), "already attached");
+        drop(m);
+
+        // Same bytes through the embedded path: identical tensor bytes and decoded rows.
+        let e = Model::open(&embedded).unwrap();
+        let te = e.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(e.data(te), &table_bytes[..]);
+        assert!(e.external_ple.is_none());
+        assert_eq!(te.offset % 32, 0);
+    }
+
+    #[test]
+    fn request_is_applied_on_open_and_conflicts_are_rejected() {
+        let _g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new("request");
+        let meta = [("general.architecture", "qwen4exp")];
+        let model = dir.put("model.gguf", &model_file(&meta, false));
+        let table = dir.put("ple.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &q8_rows(4))]));
+        let embedded = dir.put("merged.gguf", &model_file(&meta, true));
+        let plain = dir.put("plain.gguf", &gguf_file(&meta, &[("blk.0.attn_norm.weight", &[32], 0, &[0u8; 128])]));
+
+        request_ple(None);
+        assert!(Model::open(&model).unwrap().external_ple.is_none());
+        request_ple(Some(table.clone()));
+        let attached = Model::open(&model).unwrap();
+        assert_eq!(attached.external_ple.as_deref(), Some(table.as_path()));
+        let err = Model::open(&embedded).err().unwrap().to_string();
+        assert!(err.contains("drop --ple"), "{err}");
+        // A model with no per-layer embedding layers ignores the request.
+        let p = Model::open(&plain).unwrap();
+        assert!(p.external_ple.is_none() && !p.tensors.contains_key("per_layer_token_embd.weight"));
+        request_ple(None);
+    }
+
+    #[test]
+    fn wrong_truncated_and_missing_tables_are_rejected() {
+        let _g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        request_ple(None);
+        let dir = Dir::new("reject");
+        let meta = [("general.architecture", "qwen4exp")];
+        let model = dir.put("model.gguf", &model_file(&meta, false));
+        let mut m = Model::open(&model).unwrap();
+
+        let missing = dir.0.join("nope.gguf");
+        assert!(m.attach_ple(&missing).is_err(), "missing file");
+
+        let wrong = dir.put("wrong.gguf", &gguf_file(&[], &[("token_embd.weight", &[32], 0, &[0u8; 128])]));
+        let err = m.attach_ple(&wrong).unwrap_err().to_string();
+        assert!(err.contains("no per_layer_token_embd.weight"), "{err}");
+
+        let full = gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &q8_rows(4))]);
+        let truncated = dir.put("truncated.gguf", &full[..full.len() - 100]);
+        assert!(m.attach_ple(&truncated).is_err(), "truncated table");
+
+        let short = dir.put("short.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 40], 8, &q8_rows(4))]));
+        let err = m.attach_ple(&short).unwrap_err().to_string();
+        assert!(err.contains("runs past the end"), "{err}");
+
+        let badid = dir.put("badid.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 99, &q8_rows(4))]));
+        let err = m.attach_ple(&badid).unwrap_err().to_string();
+        assert!(err.contains("unsupported tensor type"), "{err}");
+
+        let misaligned = dir.put("rows.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[30, 4], 8, &q8_rows(4))]));
+        let err = m.attach_ple(&misaligned).unwrap_err().to_string();
+        assert!(err.contains("not a multiple of 32"), "{err}");
+
+        let one_d = dir.put("oned.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32], 8, &q8_rows(1))]));
+        let err = m.attach_ple(&one_d).unwrap_err().to_string();
+        assert!(err.contains("expected 2"), "{err}");
+
+        let dup = gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &q8_rows(4)), ("per_layer_token_embd.weight", &[32, 4], 8, &q8_rows(4))]);
+        let dup_path = dir.put("dup.gguf", &dup);
+        let err = m.attach_ple(&dup_path).unwrap_err().to_string();
+        assert!(err.contains("listed twice"), "{err}");
+
+        // Nothing above left a partial tensor or mapping behind that a later valid attach trips over.
+        assert!(m.external_ple.is_none() || m.tensors.contains_key("per_layer_token_embd.weight"));
+        let no_ple_model = dir.put("plain.gguf", &gguf_file(&meta, &[("blk.0.attn_norm.weight", &[32], 0, &[0u8; 128])]));
+        let mut p = Model::open(&no_ple_model).unwrap();
+        let good = dir.put("good.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &q8_rows(4))]));
+        let err = p.attach_ple(&good).unwrap_err().to_string();
+        assert!(err.contains("no per-layer embedding layers"), "{err}");
+    }
+
+    #[test]
+    fn split_model_reads_embedded_table_from_second_shard() {
+        let _g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        request_ple(None);
+        let dir = Dir::new("split");
+        let meta = [("general.architecture", "qwen4exp")];
+        let f32s = vec![0u8; 128];
+        let table_bytes = q8_rows(4);
+        let first = gguf_file(&meta, &[("blk.1.ple_key.weight", &[32], 0, &f32s)]);
+        // A dummy tensor first, so the table sits at a nonzero offset inside shard 2.
+        let second = gguf_file(&[], &[("blk.0.dummy.weight", &[32], 0, &f32s), ("per_layer_token_embd.weight", &[32, 4], 8, &table_bytes)]);
+        dir.put("m-00001-of-00002.gguf", &first);
+        dir.put("m-00002-of-00002.gguf", &second);
+        let m = Model::open(dir.0.join("m-00001-of-00002.gguf")).unwrap();
+        let t = m.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(t.file, 1);
+        assert!(t.offset > 0 && t.offset % 32 == 0);
+        assert_eq!(m.data(t), &table_bytes[..]);
+        // An attached external table over the same model bytes decodes the same rows.
+        let bare = dir.put("bare.gguf", &model_file(&meta, false));
+        let mut x = Model::open(&bare).unwrap();
+        let table = dir.put("ple.gguf", &gguf_file(&[], &[("per_layer_token_embd.weight", &[32, 4], 8, &table_bytes)]));
+        x.attach_ple(&table).unwrap();
+        assert_eq!(x.data(x.tensor("per_layer_token_embd.weight").unwrap()), m.data(t));
+        assert!(Model::open(dir.0.join("m-00001-of-00002.gguf")).unwrap().attach_ple(&table).is_err(), "embedded plus external is rejected");
+    }
+
+    /// Q8_0 rows with chosen f16 scales and signed bytes, two blocks per row.
+    fn q8_rows_scaled(rows: &[(u16, [i8; 32], [i8; 32])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (scale, a, b) in rows {
+            for q in [a, b] {
+                out.extend_from_slice(&scale.to_le_bytes());
+                out.extend(q.iter().map(|&v| v as u8));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn known_q8_0_blocks_decode_at_first_last_and_offsets() {
+        let _g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        request_ple(None);
+        let dir = Dir::new("q8");
+        let meta = [("general.architecture", "qwen4exp")];
+        let model = dir.put("model.gguf", &model_file(&meta, false));
+        let n = 128usize;
+        let rows: Vec<(u16, [i8; 32], [i8; 32])> = (0..n)
+            .map(|r| {
+                let s = if r % 2 == 0 { 0x3800u16 } else { 0xb400 }; // f16 0.5 / -0.25
+                let a = std::array::from_fn(|j| (r as i32 - 64 + j as i32) as i8);
+                let b = std::array::from_fn(|j| (127 - (r as i32 % 7) - j as i32) as i8);
+                (s, a, b)
+            })
+            .collect();
+        let table_bytes = q8_rows_scaled(&rows);
+        // Metadata shifts the table's data start away from the header end, as in the real files.
+        let table = dir.put("ple.gguf", &gguf_file(&[("general.name", "a longer standalone table name")], &[("per_layer_token_embd.weight", &[64, n], 8, &table_bytes)]));
+        let mut m = Model::open(&model).unwrap();
+        m.attach_ple(&table).unwrap();
+        let t = m.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!((t.shape.clone(), t.kind, t.bytes), (vec![64, n], Kind::Q8_0, n * 68));
+        assert!(t.offset > 0 && t.offset % 32 == 0);
+        assert_eq!(m.data(t), &table_bytes[..]);
+        for row in [0usize, 1, 31, 63, 64, 100, n - 1] {
+            let mut out = [0f32; 64];
+            crate::quant::decode(Kind::Q8_0, &m.data(t)[row * 68..(row + 1) * 68], &mut out);
+            let (scale, a, b) = &rows[row];
+            let s = if *scale == 0x3800 { 0.5f32 } else { -0.25f32 };
+            for j in 0..32 {
+                assert_eq!(out[j], s * a[j] as f32, "row {row} block 0 value {j}");
+                assert_eq!(out[32 + j], s * b[j] as f32, "row {row} block 1 value {j}");
+            }
+        }
+        // The last row is inside the file and one row past the end is not addressable.
+        assert!(t.offset + t.bytes <= std::fs::metadata(&table).unwrap().len() as usize);
+        assert!(m.check_ple_table(16, 1024, n).is_ok());
+        assert!(m.check_ple_table(16, 1024, n + 1).is_err(), "hash reaches one row past the end");
     }
 }

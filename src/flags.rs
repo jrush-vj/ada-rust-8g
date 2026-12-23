@@ -21,9 +21,10 @@ pub fn has(name: &str) -> bool {
 }
 
 /// Settings that only report or skip start-up work and never change what is computed: left out of `ada_settings`.
-const DIAGNOSTIC: &[&str] = &["ADA_KPROF", "ADA_KPROF_PROMPT", "ADA_PROFILE", "ADA_MTP_STATS", "ADA_LAUNCHES",
+const DIAGNOSTIC: &[&str] = &["ADA_LIVE_STATS", "ADA_VERIFY_TRACE", "ADA_KPROF", "ADA_KPROF_PROMPT", "ADA_PROFILE", "ADA_MTP_STATS", "ADA_LAUNCHES",
     "ADA_CPU_TIME", "ADA_PLE_TIME", "ADA_ACTIVITY", "ADA_NO_WARMUP", "ADA_NO_SNAPSHOT_FILE", "ADA_MAIN_CPU", "ADA_COPY_THREADS", "ADA_AUDIT",
-    "ADA_LC_DUMP", "ADA_LC_DUMP_TOKENS", "ADA_GAPS", "ADA_FREEZE_PROFILE"];
+    "ADA_LC_DUMP", "ADA_LC_DUMP_TOKENS", "ADA_GAPS", "ADA_FREEZE_PROFILE", "ADA_PLE_DUMP", "ADA_PLE_DUMP_MAX",
+    "ADA_PREFIX_FILE", "ADA_DFLASH_STATS"];
 
 /// Every ADA_* setting that can change what is computed, sorted by name (what a saved file's identity records).
 pub fn ada_settings() -> Vec<(&'static str, &'static str)> {

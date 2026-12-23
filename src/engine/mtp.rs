@@ -52,12 +52,13 @@ pub(crate) struct Verifier {
     mixedk: Mem,
     pub(crate) states: Option<Mem>,
     undo: Option<Mem>,
+    delta_rows: Option<Mem>,
 }
 
 impl Verifier {
     pub(crate) const STATE_BYTES: usize = (CHECK - 1) * (LAYERS - LAYERS / 4) * 32 * 128 * 128 * 4;
 
-    pub fn new(context: usize, window: usize, vocab: usize, draft: bool) -> Res<Self> {
+    pub fn new(context: usize, window: usize, vocab: usize, draft: bool, layers: &[Layer]) -> Res<Self> {
         // P28: tiered MTP borrows the 180 MiB rollback checkpoints from the tail of the expert cache during checks
         // (prompt prefill gets the VRAM back, decode keeps effectively the same usable slots). Short-context MTP keeps
         // dedicated checkpoints. ADA_LEND_CHECK=1/0 overrides.
@@ -67,6 +68,22 @@ impl Verifier {
             Err(_) => draft && window < context,
         };
         Ok(Self {
+            // Fixed device allocations, in the same order as the checkpoint writer.
+            delta_rows: if crate::flags::is("ADA_SLAB_RESTORE", "1") {
+                let mut rows = Vec::new();
+                for layer in layers {
+                    if let Mix::Delta { state, .. } = &layer.mix {
+                        if state.bytes < 32 * 128 * 128 * 4 || state.ptr % 16 != 0 {
+                            return Err("unexpected DeltaNet state layout".into());
+                        }
+                        rows.push(state.ptr);
+                    }
+                }
+                if rows.len() != LAYERS - LAYERS / 4 { return Err("unexpected DeltaNet count".into()); }
+                let table = Mem::new(rows.len() * 8)?;
+                table.write(0, &rows)?;
+                Some(table)
+            } else { None },
             hk: zeroed(CHECK * WIDE)?,
             logitsk: zeroed(CHECK * vocab)?,
             mixedk: zeroed(CHECK * D)?,
@@ -133,7 +150,7 @@ impl Mtp {
 
 impl Engine<'_> {
     /// Token `token`'s embedding row into `dst` (D floats), queued behind earlier work.
-    fn embedding_to(&mut self, token: u32, dst: u64) -> Res<()> {
+    pub(super) fn embedding_to(&mut self, token: u32, dst: u64) -> Res<()> {
         let t = self.model.tensor("token_embd.weight")?;
         let row = D / t.kind.block().0 * t.kind.block().1;
         let at = token as usize * row;
@@ -186,7 +203,21 @@ impl Engine<'_> {
     /// the previous draft. Fills the draft layer's cache at those positions (rewritten from the main model's h for the
     /// drafts that are kept). Stops early at the end token.
     pub fn mtp_drafts(&mut self, token: u32, k: usize, greedy: bool) -> Res<Vec<u32>> {
+        self.mtp_drafts_mode(token, k, greedy, None)
+    }
+
+    /// Diagnostic entry point for replay tests: `min_p_override` None uses the configured default,
+    /// Some(None) disables confidence gating, Some(Some(p)) forces threshold p. Production calls use mtp_drafts.
+    pub(crate) fn mtp_drafts_mode(&mut self, token: u32, k: usize, greedy: bool, min_p_override: Option<Option<f32>>) -> Res<Vec<u32>> {
         let p = self.tokens.len();
+        if greedy && self.draft.is_some() {
+            if let Some(ids)=self.df_propose(token,k)? {
+                if let Some(m)=self.mtp.as_mut(){m.drafted+=ids.len() as u64;}
+                return Ok(ids);
+            }
+        } else if self.draft.is_some() && crate::flags::is("ADA_DFLASH_STATS", "1") {
+            eprintln!("DF_FALLBACK asked={k} reason=non_greedy");
+        }
         let pos_next = self.pos_next;
         self.assign_positions(p, k)?;
         let mut drafts = Vec::with_capacity(k);
@@ -213,7 +244,7 @@ impl Engine<'_> {
             // ADA_DRAFT_MIN_P=p (Strata's --spec-min-p): a draft after the first is kept only while the drafter gives its
             // pick at least p; the window stops growing at the first unsure one. Greedy: the pick and its probability
             // are queued together and read after one wait.
-            let min_p = if i > 0 && greedy { draft_min_p() } else { None };
+            let min_p = if i > 0 && greedy { min_p_override.unwrap_or_else(draft_min_p) } else { None };
             let best = if greedy {
                 match min_p {
                     Some(min_p) => {
@@ -259,6 +290,7 @@ impl Engine<'_> {
         let n = tokens.len();
         assert!((1..=CHECK).contains(&n));
         if self.verifier.is_none() { return Err("verification is off".into()); }
+        let _timeline = crate::cuda::timeline_start(n);
         self.mtp_check = true;
         self.check_n = n;
         let done = self.prefill_block(tokens, None);
@@ -267,12 +299,21 @@ impl Engine<'_> {
         // the trailing drafts the check dropped get no scores
         let n = self.check_rows.clamp(1, n);
         let m = self.verifier.as_ref().expect("checked above");
+        let direct = crate::flags::is("ADA_VERIFY_DIRECT_HEAD", "1");
         for t in 0..n {
+            if direct {
+                // The verifier already owns both rows until selection completes.
+                self.mix_into(&self.head, m.hk.ptr + (t * WIDE * 4) as u64,
+                    m.mixedk.ptr + (t * D * 4) as u64)?;
+                continue;
+            }
             self.each("copy_f32", WIDE, &[Arg::Ptr(m.hk.ptr + (t * WIDE * 4) as u64), Arg::Ptr(self.s.res.ptr), Arg::I32(WIDE as i32)])?;
             self.mix(&self.head)?;
             self.each("copy_f32", D, &[Arg::Ptr(self.s.mixed.ptr), Arg::Ptr(m.mixedk.ptr + (t * D * 4) as u64), Arg::I32(D as i32)])?;
         }
+        crate::cuda::gap_mark(13);
         self.output.mul_many(m.mixedk.ptr, D, m.logitsk.ptr, n)?;
+        crate::cuda::gap_mark(14);
         if let Some(ids) = ids {
             return self.argmax(m.logitsk.ptr, &mut ids[..n]);
         }
@@ -320,12 +361,19 @@ impl Engine<'_> {
         self.mtp_ring(self.tokens.len() - n, kept, n, true)?;
         let one = 32 * 128 * 128;
         let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
-        let mut k = 0;
-        for il in 0..LAYERS {
-            if let Mix::Delta { state, .. } = &self.layers[il].mix {
-                let from = states + (((kept - 1) * slab + k * one) * 4) as u64;
-                self.each("copy_f32", one, &[Arg::Ptr(from), Arg::Ptr(state.ptr), Arg::I32(one as i32)])?;
-                k += 1;
+        if let Some(rows) = self.verifier.as_ref().and_then(|v| v.delta_rows.as_ref()) {
+            let src = states + ((kept - 1) * slab * 4) as u64;
+            debug_assert_eq!(src % 16, 0);
+            self.run("restore_delta_slab", slab / (4 * 256), 256, &[
+                Arg::Ptr(src), Arg::Ptr(rows.ptr), Arg::I32((one / 4) as i32)])?;
+        } else {
+            let mut k = 0;
+            for il in 0..LAYERS {
+                if let Mix::Delta { state, .. } = &self.layers[il].mix {
+                    let from = states + (((kept - 1) * slab + k * one) * 4) as u64;
+                    self.each("copy_f32", one, &[Arg::Ptr(from), Arg::Ptr(state.ptr), Arg::I32(one as i32)])?;
+                    k += 1;
+                }
             }
         }
         let keep = self.tokens.len() - (n - kept);
@@ -402,4 +450,28 @@ fn draft_min_p() -> Option<f32> {
         let p = match crate::flags::var("ADA_DRAFT_MIN_P") { Some(v) => v.parse().ok(), None => Some(0.5) };
         p.filter(|p: &f32| *p > 0.0 && *p < 1.0)
     })
+}
+
+#[test]
+#[ignore = "requires an idle CUDA device"]
+fn delta_slab_matches_individual_copies() -> Res<()> {
+    let gpu = Gpu::new()?;
+    let kernel = gpu.kernel("restore_delta_slab")?;
+    let one = 32 * 128 * 128;
+    let layers = LAYERS - LAYERS / 4;
+    let src = Mem::new(layers * one * 4)?;
+    let outputs = (0..layers).map(|_| Mem::new(one * 4)).collect::<Res<Vec<_>>>()?;
+    let ptrs = Mem::new(layers * 8)?;
+    ptrs.write(0, &outputs.iter().map(|x| x.ptr).collect::<Vec<_>>())?;
+    let pattern = |i: usize| (i as u32).wrapping_mul(0x9e3779b9);
+    let data: Vec<_> = (0..layers * one).map(pattern).collect();
+    src.write(0, &data)?;
+    kernel.launch((layers * one / 1024) as u32, 256, &[
+        Arg::Ptr(src.ptr), Arg::Ptr(ptrs.ptr), Arg::I32((one / 4) as i32)])?;
+    let mut actual = vec![0u32; one];
+    for (i, output) in outputs.iter().enumerate() {
+        output.read(&mut actual)?;
+        assert!(actual == data[i*one..(i+1)*one], "bad state at layer index {i}");
+    }
+    Ok(())
 }

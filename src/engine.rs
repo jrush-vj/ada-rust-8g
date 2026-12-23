@@ -9,6 +9,7 @@ use crate::quant::{self, Kind};
 use crate::weights::Matrix;
 use std::collections::HashMap;
 
+mod draft;
 pub(crate) mod mtp;
 pub(crate) mod kv_pages;
 pub(crate) mod hybrid;
@@ -101,8 +102,8 @@ pub(crate) fn union_blocks(gu: &crate::cuda::Kernel, count: usize) -> (u32, u32)
     (((count * 512 / rb).div_ceil(8) as u32).clamp(1, 96), (2048 / rb).div_ceil(8) as u32)
 }
 
-/// Bytes per (position, key head) in the host tier: 256 int8 and 8 FP16 scales.
-pub(crate) const KV_ROW: usize = 272;
+/// Packed bytes per head. If both experimental features are selected, kv3 takes precedence.
+pub(crate) const KV_ROW: usize = if cfg!(feature="kv3") {128} else if cfg!(feature="kv4") {160} else {272};
 
 /// Positions kept on the GPU in FP16 when the context is longer: ADA_WINDOW (default 32768; at least a prompt block, and
 /// more than the 2051 positions a query sees before QSA starts selecting).
@@ -269,7 +270,7 @@ pub struct Engine<'g> {
     /// Direct reads of the per-layer embedding rows with a row cache (None: through the file mapping)
     ple_io: Option<std::sync::Arc<crate::ple_io::PleReader>>,
     /// The next token's per-layer embedding rows, read from the file on another thread while layer 0 computes.
-    ple_next: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
+    ple_next: std::sync::Mutex<Option<(usize, Vec<usize>, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     /// The state after a system prompt, kept to start later conversations that begin with it.
     pub saved: Option<Snapshot>,
     /// P24: the state after the last long prompt (at most one snapshot, bounded by the GPU window) and its next-token
@@ -287,11 +288,12 @@ pub struct Engine<'g> {
     pub(crate) feed_block: usize,
     /// Attention ring rows from here on are lent to the expert cache (`window` when none are).
     kv_lent_from: usize,
-    pub(crate) ple_ahead: std::sync::Mutex<Option<(usize, usize, std::sync::mpsc::Receiver<Vec<f32>>)>>,
+    pub(crate) ple_ahead: std::sync::Mutex<Option<(usize, usize, Vec<usize>, std::sync::mpsc::Receiver<Vec<f32>>)>>,
     pub(crate) ple_pinned: Option<Pinned>,
     pub(crate) embd_pinned: Option<Pinned>,
     /// MTP drafting (ADA_MTP=1), and while one of its checks runs: where the DeltaNet states after its first token go,
     /// and that prompt blocks keep both hidden states instead of filling the draft layer's cache.
+    draft: Option<draft::Draft>,
     pub(crate) mtp: Option<mtp::Mtp>,
     pub(crate) verifier: Option<mtp::Verifier>,
     pub(crate) save_states: std::cell::Cell<u64>,
@@ -471,7 +473,21 @@ fn saved_path(model: &Model, what: &str) -> std::path::PathBuf {
     home.join(".cache/ada").join(format!("{name}.{what}"))
 }
 
+/// Explicit isolated file for one persisted in-memory prompt prefix (ADA_PREFIX_FILE). Off unless set; never a shared
+/// server cache. Disabled together with the other snapshot/prefix switches.
+fn prefix_path() -> Option<std::path::PathBuf> {
+    if crate::flags::has("ADA_NO_SNAPSHOT") || crate::flags::has("ADA_NO_SNAPSHOT_FILE") || crate::flags::is("ADA_PREFIX_REUSE", "0") {
+        return None;
+    }
+    let p = std::env::var_os("ADA_PREFIX_FILE")?;
+    if p.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(p))
+}
+
 const SNAPSHOT_MAGIC: &[u8; 8] = b"ADASNAP\0";
+const PREFIX_MAGIC: &[u8; 8] = b"ADAPREF\0";
 
 fn vector(model: &Model, name: &str) -> Res<Mem> {
     let t = model.tensor(name)?;
@@ -542,7 +558,8 @@ const STAGE_BYTES: usize = 4096 * 110;
 pub const CANDIDATES: usize = 4096;
 
 const KERNELS: &[&str] = &[
-    "select_tiles", "select_ids", "select_candidates", "select_top_prob",
+    "df_capture", "df_gemv_packed", "df_rope", "df_attention", "df_add", "df_conv", "df_top", "df_select",
+    "restore_delta_slab", "select_tiles", "select_ids", "select_candidates", "select_top_prob",
     "vis_layernorm", "vis_bias", "vis_residual", "vis_gelu", "vis_rope", "rope_mb",
     "f32_to_f16", "f16_to_f32", "attn_scores_h", "attn_apply_h", "qsa_pool", "qsa_ring", "qsa_scores", "qsa_relu_sum", "qsa_select", "qsa_scan_select", "qsa_cells", "qsa_mask", "qsa_attn", "kv_put", "kv_ring_to_host", "kv_gather", "kv_mark", "kv_stage", "qsa_cells_list", "attn_decode", "attn_combine", "far_plan", "kvp_plan", "kvp_fill", "delta_rows_b", "rms_h", "hc_mixed_r", "hc_spread", "l2_prefetch", "mtp_concat", "mtp_wsum", "mix_down_n", "mix_up_n", "mix_up_compact_n", "mix_up_six_n", "mix_down_n2", "delta_rows_c", "shared_in_n", "rms_gate_b", "conv_l2_b", "mix_up_compact_lanes", "mix_up_six_lanes",
     "route_topk_b", "group_b",
@@ -572,8 +589,9 @@ impl<'g> Engine<'g> {
         }
         let mut largest = 0;
         let window = if model.tensors.contains_key("blk.3.indexer.q_proj.weight") { window_for(context) } else { context };
+        if window < context && KV_ROW != 272 { eprintln!("experimental lossy host KV enabled ({KV_ROW} bytes per head)"); }
         if window < context {
-            eprintln!("context {context}: the last {window} positions on the GPU in FP16, all of them in 8 bits in page-locked RAM ({:.1} GB)", (context * 2 * KV_ROW * 2 * LAYERS / 4) as f64 / 1e9);
+            eprintln!("context {context}: the last {window} positions on the GPU in FP16, all of them in {KV_ROW} bytes/head in page-locked RAM ({:.1} GB)", (context * 2 * KV_ROW * 2 * LAYERS / 4) as f64 / 1e9);
         }
         let matrix = |name: &str| -> Res<Matrix> { Matrix::load(gpu, model, model.tensor(name)?) };
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
@@ -586,7 +604,9 @@ impl<'g> Engine<'g> {
         if !model.tensors.contains_key("per_layer_token_embd.weight")
             && model.tensors.keys().any(|key| key.ends_with(".ple_key.weight"))
         {
-            return Err("model has PLE layers but lacks per_layer_token_embd.weight; use a complete GGUF".into());
+            return Err("model has PLE layers but lacks per_layer_token_embd.weight: this model was published without its \
+                per-layer embedding table; pass the standalone table with --ple Qwen4-35B-A3B-PLE-Q8_0.gguf (or ADA_PLE)"
+                .into());
         }
         let mut layers = Vec::new();
         for il in 0..LAYERS {
@@ -807,7 +827,7 @@ impl<'g> Engine<'g> {
             eprintln!("P26_TRACE after_mtp mtp={} free_vram_mib={} avail_ram_mib={}", mtp.is_some(), gpu.free_memory()? >> 20, available_ram() >> 20);
         }
         let mut verifier = if copy || mtp.is_some() {
-            Some(mtp::Verifier::new(context, window, vocab, mtp.is_some())?)
+            Some(mtp::Verifier::new(context, window, vocab, mtp.is_some(), &layers)?)
         } else { None };
         if crate::flags::has("ADA_P26_TRACE") {
             eprintln!("P26_TRACE after_verifier verifier={} free_vram_mib={} avail_ram_mib={}", verifier.is_some(), gpu.free_memory()? >> 20, available_ram() >> 20);
@@ -870,7 +890,32 @@ impl<'g> Engine<'g> {
             heads_per_gram: model.int("qwen4exp.ple.heads_per_ngram")? as usize,
             eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
         };
+        // The per-layer embedding table, embedded or attached with --ple, must match this model's branches and hash.
+        {
+            let grams = ple_hash.ngram.saturating_sub(1) * ple_hash.heads_per_gram;
+            if ple_hash.sizes.len() != grams || ple_hash.offsets.len() != grams || ple_hash.multipliers.len() < ple_hash.ngram {
+                return Err("per-layer embedding metadata arrays disagree with ngram_size/heads_per_ngram".into());
+            }
+            let layer = list("qwen4exp.ple.layers").ok().and_then(|v| v.first().copied()).unwrap_or(1) as usize;
+            let key = model.tensor(&format!("blk.{layer}.ple_key.weight"))?;
+            let need = ple_hash.sizes.iter().zip(&ple_hash.offsets).map(|(&s, &o)| (s + o) as usize).max().unwrap_or(0);
+            model.check_ple_table(grams, key.shape[0], need)?;
+            if let (Some(t), Some(source)) = (model.tensors.get("per_layer_token_embd.weight"), &model.external_ple) {
+                eprintln!(
+                    "per-layer embeddings: {} attached ({} rows of {} values, {:?}, {:.2} GB)",
+                    source.display(), t.shape[1], t.shape[0], t.kind, t.bytes as f64 / 1e9
+                );
+            }
+        }
         let blas = crate::blas::Blas::new()?;
+        let draft = if let Some(path) = crate::flags::var("ADA_EXPERIMENTAL_DFLASH") {
+            if context > window || mtp.is_none() || verifier.is_none() || crate::flags::is("ADA_COMBINE_RMS","1") {
+                return Err("experimental DFlash requires resident KV, MTP verifier and unfused residuals".into());
+            }
+            if gpu.free_memory()? < 2400 << 20 {return Err("insufficient DFlash headroom".into());}
+            eprintln!("experimental DFlash proposals, greedy only, maximum 3 drafts");
+            Some(draft::Draft::load(path,&k,vocab)?)
+        } else { None };
         // ADA_VRAM_MARGIN_MIB: the VRAM left out of the cache for what is allocated after it (default 350)
         let margin = crate::flags::var("ADA_VRAM_MARGIN_MIB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(350) << 20;
         // P26: an automatic tiered-MTP draft is only useful if the remaining VRAM still fits a sane prompt block.
@@ -959,7 +1004,7 @@ impl<'g> Engine<'g> {
             }
         }
         let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prefix: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
+        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prefix: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, draft, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -1014,6 +1059,7 @@ impl<'g> Engine<'g> {
 
     /// Forgets the conversation.
     pub fn reset(&mut self) -> Res<()> {
+        self.df_reset();
         self.end_prompt();
         for l in &self.layers {
             match &l.mix {
@@ -1153,6 +1199,80 @@ impl<'g> Engine<'g> {
         true
     }
 
+    /// Largest valid prefix file for this engine at the largest prefix length the in-memory cache accepts.
+    fn prefix_max_bytes(&self) -> Option<usize> {
+        let snap = self.snapshot_parts(self.window);
+        let parts = snap.len().checked_add(4)?;
+        let snap_bytes = snap.iter().try_fold(0usize, |a, p| a.checked_add(p.1))?;
+        let header = 40usize.checked_add(8usize.checked_mul(parts.checked_add(4)?)?)?;
+        let data = 4usize.checked_mul(self.window)?
+            .checked_add(12usize.checked_mul(self.context)?)?
+            .checked_add(4usize.checked_mul(self.vocab)?)?
+            .checked_add(snap_bytes)?;
+        header.checked_add(data)?.checked_add(8usize.checked_mul(parts.checked_add(2)?)?)
+    }
+
+    /// P77: load one explicitly configured, owner-only persisted prefix into the in-memory one-slot cache. Nothing is
+    /// restored until the first exact/extending prompt matches every token; any miss or rejection leaves normal
+    /// prompt handling untouched.
+    pub fn load_persisted_prefix(&mut self) -> bool {
+        let Some(path) = prefix_path() else { return false };
+        let Some(max) = self.prefix_max_bytes() else { return false };
+        let id = crate::saved::identity(&self.model.paths);
+        let Some(l) = crate::saved::read_private_bounded(&path, PREFIX_MAGIC, id, max) else {
+            if path.is_file() {
+                eprintln!("persisted prefix file ignored (identity, version, permissions, length or checksum mismatch)");
+            }
+            return false;
+        };
+        let &[n, pos_next, m, logits_len] = &l.words[..] else { return false };
+        let (Ok(n), Ok(m), Ok(logits_len)) = (usize::try_from(n), usize::try_from(m), usize::try_from(logits_len)) else { return false };
+        let Ok(pos_next) = i32::try_from(pos_next as i64) else { return false };
+        if n == 0 || n > self.window || m != n || pos_next < 0 || pos_next > self.context as i32 || logits_len != self.vocab || l.parts.len() < 4 {
+            return false;
+        }
+        let Some(tok_len) = 4usize.checked_mul(n) else { return false };
+        let Some(mpos_len) = 12usize.checked_mul(m) else { return false };
+        let Some(logit_len) = 4usize.checked_mul(logits_len) else { return false };
+        if l.parts[0].1 != tok_len || l.parts[1].1 != mpos_len || l.parts[2].1 != logit_len {
+            return false;
+        }
+        let want: Vec<usize> = self.snapshot_parts(n).iter().map(|p| p.1).collect();
+        if l.parts[3..].iter().map(|p| p.1).ne(want.iter().copied()) {
+            return false;
+        }
+        let bytes = &l.bytes;
+        let at = |(o, len): (usize, usize)| bytes.get(o..o.checked_add(len)?);
+        let Some(tok) = at(l.parts[0]) else { return false };
+        let Some(mp) = at(l.parts[1]) else { return false };
+        let Some(lg) = at(l.parts[2]) else { return false };
+        let tokens: Vec<u32> = tok.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let flat: Vec<i32> = mp.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+        let mpos: Vec<[i32; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let logits: Vec<f32> = lg.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let ranges = l.parts[3..].to_vec();
+        let mb = l.bytes.len() >> 20;
+        self.prefix = Some((Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, mpos, pos_next }, logits));
+        eprintln!("loaded persisted prefix ({n} tokens, {mb} MB)");
+        true
+    }
+
+    /// P77: write the one in-memory prefix (state and next-token logits) to the explicitly configured private file.
+    fn save_persisted_prefix(&self, s: &Snapshot, logits: &[f32]) {
+        let Some(path) = prefix_path() else { return };
+        let id = crate::saved::identity(&self.model.paths);
+        let words = [s.tokens.len() as u64, s.pos_next as i64 as u64, s.mpos.len() as u64, logits.len() as u64];
+        let tokens: Vec<u8> = s.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let mpos: Vec<u8> = s.mpos.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let logit_bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut parts: Vec<&[u8]> = vec![&tokens, &mpos, &logit_bytes];
+        parts.extend(s.ranges.iter().map(|&(o, n)| &s.data[o..o + n]));
+        match crate::saved::write_private(&path, PREFIX_MAGIC, id, &words, &parts) {
+            Ok(()) => eprintln!("saved persisted prefix ({} tokens, {} MB)", words[0], s.data.len() >> 20),
+            Err(e) => eprintln!("could not save persisted prefix: {e}"),
+        }
+    }
+
     /// P24: save the prompt-end state for repeated or extended prompts. Bounded to one snapshot within the GPU
     /// window; skipped when RAM headroom is small or for short prompts where snapshotting costs more than it saves.
     pub fn save_prefix(&mut self, logits: &[f32]) {
@@ -1165,6 +1285,7 @@ impl<'g> Engine<'g> {
         let bytes: usize = self.snapshot_parts(n).iter().map(|p| p.1).sum();
         if available_ram() < bytes.saturating_add(768 << 20) { return; }
         if let Ok(s) = self.snapshot() {
+            self.save_persisted_prefix(&s, logits);
             self.prefix = Some((s, logits.to_vec()));
         }
     }
@@ -1187,6 +1308,7 @@ impl<'g> Engine<'g> {
 
     /// Puts back the state of a `snapshot`.
     pub fn restore(&mut self, s: &Snapshot) -> Res<()> {
+        self.df_reset();
         self.end_prompt();
         self.kv_need(s.tokens.len())?;
         self.forget_far()?;
@@ -1262,23 +1384,27 @@ impl<'g> Engine<'g> {
 
     /// res (hc-wide) -> mixed (one stream) and the scatter weights in `inject`.
     fn mix(&self, m: &Mixer) -> Res<()> {
+        self.mix_into(m, self.s.res.ptr, self.s.mixed.ptr)
+    }
+
+    fn mix_into(&self, m: &Mixer, residual: u64, mixed: u64) -> Res<()> {
         let s = &self.s;
         // The layers' mixers (8-bit, 260 x 8192 down with inject rows, 8192 x 256 up) in two fused kernels.
         if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
-            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(s.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
-            return self.run("mix_up", 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.inject.ptr)]);
+            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(residual), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
+            return self.run("mix_up", 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(mixed), Arg::Ptr(s.inject.ptr)]);
         }
         // UD-IQ4_XS: an 8-bit down matrix and a Q6_K up matrix, still in two fused kernels.
         if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
-            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(s.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
+            self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(residual), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
             let up = if compact { "mix_up_compact" } else { "mix_up_six" };
-            return self.run(up, 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.inject.ptr)]);
+            return self.run(up, 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(mixed), Arg::Ptr(s.inject.ptr)]);
         }
-        self.norm(s.res.ptr, m.norm.ptr, s.xn.ptr, WIDE, D, WIDE)?;
+        self.norm(residual, m.norm.ptr, s.xn.ptr, WIDE, D, WIDE)?;
         m.down.mul(s.xn.ptr, s.lo.ptr)?;
         self.run("hc_lo", 1, 288, &[Arg::Ptr(s.lo.ptr), Arg::I32(256), Arg::I32(HC as i32), Arg::Ptr(s.inject.ptr)])?;
         m.up.mul(s.lo.ptr, s.gate.ptr)?;
-        self.each("hc_mixed", D, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(s.gate.ptr), Arg::Ptr(s.mixed.ptr), Arg::I32(D as i32), Arg::I32(HC as i32)])
+        self.each("hc_mixed", D, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(s.gate.ptr), Arg::Ptr(mixed), Arg::I32(D as i32), Arg::I32(HC as i32)])
     }
 
     fn combine(&self) -> Res<()> {
@@ -1348,11 +1474,11 @@ impl<'g> Engine<'g> {
         if self.layers.iter().any(|l| l.ple.is_some()) {
             let rows = self.ple_hash.rows(&self.tokens);
             let (tx, rx) = std::sync::mpsc::channel();
-            let job = self.ple_job(rows)?;
+            let job = self.ple_job(rows.clone())?;
             rayon::spawn(move || {
                 let _ = tx.send(job());
             });
-            *self.ple_next.lock().unwrap() = Some((self.tokens.len(), rx));
+            *self.ple_next.lock().unwrap() = Some((self.tokens.len(), rows, rx));
         }
         Ok(())
     }
@@ -1398,10 +1524,17 @@ impl<'g> Engine<'g> {
         let started = std::time::Instant::now();
         // read ahead by `embed` for this token, or now
         let pending = self.ple_next.lock().unwrap().take();
-        let emb = match pending {
-            Some((at, rx)) if at == self.tokens.len() => rx.recv().map_err(|_| "per-layer embedding job failed")?,
-            _ => self.ple_job(self.ple_hash.rows(&self.tokens))?(),
+        let (rows, emb) = match pending {
+            Some((at, rows, rx)) if at == self.tokens.len() => (rows, rx.recv().map_err(|_| "per-layer embedding job failed")?),
+            _ => {
+                let rows = self.ple_hash.rows(&self.tokens);
+                let emb = self.ple_job(rows.clone())?();
+                (rows, emb)
+            }
         };
+        if let Some(dir) = crate::flags::var("ADA_PLE_DUMP") {
+            self.dump_ple(dir, &rows, &emb, self.tokens.len() - 1, 1);
+        }
         if crate::flags::has("ADA_PLE_TIME") {
             eprintln!("ple rows: waited {:.0} us", started.elapsed().as_secs_f64() * 1e6);
         }
@@ -1417,6 +1550,43 @@ impl<'g> Engine<'g> {
         self.norm(s.big.ptr, p.norm_conv.ptr, slot(0), WIDE, D, WIDE)?;
         self.each("conv4", WIDE, &[Arg::Ptr(slot(9)), Arg::Ptr(slot(6)), Arg::Ptr(slot(3)), Arg::Ptr(slot(0)), Arg::Ptr(p.conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(WIDE as i32)])?;
         self.each("add2", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.big.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(WIDE as i32)])
+    }
+
+    /// ADA_PLE_DUMP=DIR (P43): the first ADA_PLE_DUMP_MAX (default 3) per-layer embedding lookups of a process,
+    /// with the token history they were computed from and the values read, as JSON lines in DIR/ple_dump.jsonl.
+    /// A check reads the same rows again from the GGUF with an independent decoder. `pos..pos+n` are the positions
+    /// of the `n` tokens in `rows`/`emb` (16 rows and D values each), with `self.tokens` holding the history.
+    pub(crate) fn dump_ple(&self, dir: &str, rows: &[usize], emb: &[f32], pos: usize, n: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let max: usize = crate::flags::var("ADA_PLE_DUMP_MAX").and_then(|v| v.parse().ok()).unwrap_or(3);
+        let first = COUNT.fetch_add(n, Ordering::Relaxed);
+        if n == 0 || rows.is_empty() || first >= max {
+            return;
+        }
+        let (per, dim) = (rows.len() / n, emb.len() / rows.len());
+        let mut out = String::new();
+        for t in 0..n {
+            let k = first + t;
+            if k >= max || pos + t + 1 > self.tokens.len() || (t + 1) * per > rows.len() || (t + 1) * per * dim > emb.len() {
+                continue;
+            }
+            let hist = &self.tokens[..pos + t + 1];
+            let tail = &hist[hist.len().saturating_sub(16)..];
+            let record = serde_json::json!({
+                "n": k,
+                "history_len": hist.len(),
+                "history": tail,
+                "rows": &rows[t * per..(t + 1) * per],
+                "emb": emb[t * per * dim..(t + 1) * per * dim].iter().map(|v| format!("{:08x}", v.to_bits())).collect::<Vec<_>>(),
+            });
+            out.push_str(&record.to_string());
+            out.push('\n');
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(dir).join("ple_dump.jsonl")) {
+            use std::io::Write;
+            let _ = f.write_all(out.as_bytes());
+        }
     }
 
     /// The layer's DeltaNet or attention: mixed -> block.
@@ -2047,6 +2217,7 @@ impl<'g> Engine<'g> {
 
     /// Runs layer `il` on the residual. `ffn` can be false for the last layer of a prompt token that needs no output.
     pub fn layer(&mut self, il: usize, ffn: bool) -> Res<()> {
+        if self.draft.is_some() { self.df_capture(il,self.tokens.len().saturating_sub(1),1,self.s.res.ptr)?; }
         let dump = self.dump_pos();
         if dump == Some(self.prompt_end) {
             self.dump_state(il, self.prompt_end)?;
@@ -2218,5 +2389,51 @@ impl<'g> Engine<'g> {
             None => self.gpu.sync()?,
         }
         self.after_token()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PleHash;
+
+    /// n-gram hash rows as the reference (llama.cpp qwen4exp) computes them: each longer gram XORs one more
+    /// multiplier, heads of a gram share its mixed value, and EOS or a missing predecessor resets the window.
+    fn hash(ngram: usize, per: usize) -> PleHash {
+        let sizes: Vec<u64> = (0..(ngram - 1) * per).map(|h| 1_000_003 + 7 * h as u64).collect();
+        let offsets: Vec<u64> = (0..(ngram - 1) * per).map(|h| 5_000_000 + 11 * h as u64).collect();
+        PleHash { multipliers: (0..ngram).map(|j| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(j as u64 + 1)).collect(), sizes, offsets,
+            ngram, heads_per_gram: per, eos: 248_044 }
+    }
+
+    #[test]
+    fn ple_rows_follow_the_reference_hash() {
+        let h = hash(3, 8);
+        let mixed = |window: &[u64]| window.iter().enumerate().fold(0u64, |m, (j, t)| m ^ t.wrapping_mul(h.multipliers[j]));
+        let expect = |window: &[u64]| -> Vec<usize> {
+            let mut out = Vec::new();
+            for gram in 2..=3 {
+                let m = mixed(&window[..gram]);
+                for g in 0..8 {
+                    let i = (gram - 2) * 8 + g;
+                    out.push((m % h.sizes[i] + h.offsets[i]) as usize);
+                }
+            }
+            out
+        };
+        let eos = 248_044u64;
+        assert_eq!(h.rows(&[42]), expect(&[42, eos, eos]));
+        assert_eq!(h.rows(&[7, 42]), expect(&[42, 7, eos]));
+        assert_eq!(h.rows(&[9, 7, 42]), expect(&[42, 7, 9]));
+        assert_eq!(h.rows(&[9, 7, 42, 100]), expect(&[100, 42, 7]));
+        // an EOS two back cuts the 3-gram but the 2-gram still sees the EOS as predecessor
+        assert_eq!(h.rows(&[9, 248_044, 42]), expect(&[42, eos, eos]));
+        // an EOS just before the token is only a predecessor value
+        assert_eq!(h.rows(&[9, 248_044]), expect(&[248_044, 9, eos]));
+        // the token itself being EOS still looks back
+        assert_eq!(h.rows(&[9, 7, 248_044]), expect(&[248_044, 7, 9]));
+        // every row lies in its head range
+        for (i, &r) in h.rows(&[9, 7, 42]).iter().enumerate() {
+            assert!(r as u64 >= h.offsets[i] && (r as u64) < h.offsets[i] + h.sizes[i]);
+        }
     }
 }

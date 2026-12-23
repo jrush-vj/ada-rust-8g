@@ -183,22 +183,30 @@ impl Engine<'_> {
             }
         }
         // the union of the tokens' experts in routing order, each token's weight (0: not chosen)
-        let mut ids: Vec<usize> = Vec::with_capacity(32);
-        let mut w: Vec<[f32; 4]> = Vec::with_capacity(32);
-        for (t, r) in routes.iter().enumerate().take(n) {
-            for (k, &e) in r.iter().enumerate() {
-                match ids.iter().position(|&x| x == e) {
-                    // (a tail-skipped expert stands in as the token's best one at weight 0: add, do not replace)
-                    Some(i) => w[i][t] += scores[t * 8 + k],
-                    None => {
-                        let mut v = [0f32; 4];
-                        v[t] = scores[t * 8 + k];
-                        ids.push(e);
-                        w.push(v);
+        let (stack, heap);
+        let (ids, w): (&[usize], &[[f32; 4]]) = if crate::flags::is("ADA_STACK_UNION", "1") {
+            stack = stack_union(n, routes, scores);
+            (&stack.0[..stack.2], &stack.1[..stack.2])
+        } else {
+            let mut ids: Vec<usize> = Vec::with_capacity(32);
+            let mut w: Vec<[f32; 4]> = Vec::with_capacity(32);
+            for (t, r) in routes.iter().enumerate().take(n) {
+                for (k, &e) in r.iter().enumerate() {
+                    match ids.iter().position(|&x| x == e) {
+                        // (a tail-skipped expert stands in as the token's best one at weight 0: add, do not replace)
+                        Some(i) => w[i][t] += scores[t * 8 + k],
+                        None => {
+                            let mut v = [0f32; 4];
+                            v[t] = scores[t * 8 + k];
+                            ids.push(e);
+                            w.push(v);
+                        }
                     }
                 }
             }
-        }
+            heap = (ids, w);
+            (&heap.0, &heap.1)
+        };
         self.cache.begin();
         let l = &self.layers[il];
         let tensors = [&l.experts[0], &l.experts[1], &l.experts[2]];
@@ -221,7 +229,21 @@ impl Engine<'_> {
             missed.retain(|i| !top.contains(i));
             missed.extend(top);
         }
-        let (cpu, pcie) = missed.split_at(missed.len() - share);
+        // ADA_HYBRID_STABLE=1 (diagnostic): assign CPU vs PCIe per (layer, expert) independently of
+        // which other tokens are in the union, so a rejected suffix cannot move a retained token between
+        // arithmetic paths. The default keeps the measured routing-order split.
+        let stable = crate::flags::is("ADA_HYBRID_STABLE", "1");
+        let mut stable_cpu = Vec::new();
+        let mut stable_pcie = Vec::new();
+        if stable {
+            let frac = pcie_share() as f64;
+            for &i in &missed {
+                let h = (ids[i] as u32).wrapping_mul(2654435761) ^ (il as u32).wrapping_mul(2246822519);
+                let h = h.wrapping_mul(668265263) >> 8;
+                if (h as f64) / ((1u32 << 24) as f64) < frac { stable_pcie.push(i); } else { stable_cpu.push(i); }
+            }
+        }
+        let (cpu, pcie): (&[usize], &[usize]) = if stable { (&stable_cpu, &stable_pcie) } else { missed.split_at(missed.len() - share) };
         // their slots now, their copies after the hits' first kernel is queued (the host's copy calls stay off the GPU's path)
         let mut copies = Vec::new();
         if !pcie.is_empty() {
@@ -244,6 +266,15 @@ impl Engine<'_> {
         STATS[5].fetch_add(1, Relaxed);
         crate::prefill::SMALL_MISSES.fetch_add(3 * missed.len() as u64, Relaxed);
         crate::prefill::SMALL_HITS.fetch_add(3 * hits as u64, Relaxed);
+        // ADA_HYBRID_EARLY_SUBMIT=1 (opt-in): start CPU experts as soon as the routed input has landed, before launching
+        // the GPU tables/gate/down work, so workers overlap host launch time; the main thread still joins before add.
+        let early_job = if crate::flags::is("ADA_HYBRID_EARLY_SUBMIT", "1") && !async_mode() && !jobs.is_empty() {
+            Some(with(self.gpu, |h| {
+                // SAFETY: x and out live in the thread-local Hybrid state for the whole check; input is landed.
+                let job = Arc::new(unsafe { Job::new(n, h.x.as_ptr() as *const f32, h.out.as_mut_ptr() as *mut f32, std::mem::take(&mut jobs)) });
+                Ok((h.out_dev, h.add, h.pool.start_scoped(job)))
+            })?)
+        } else { None };
         // the GPU's part: hits first, then (after their copies) the PCIe share; down over all of them into b.moe
         let e = gpu.len();
         if e > 0 {
@@ -299,7 +330,7 @@ impl Engine<'_> {
         // next-layer guesses (ADA_CHECK_AHEAD) go on the link now, while the CPU works
         self.check_prefetch(il, n, ahead)?;
         STATS[4].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        if jobs.is_empty() {
+        if jobs.is_empty() && early_job.is_none() {
             return Ok(());
         }
         // the CPU's part, with this thread working too; then added to the GPU's (or taking its place)
@@ -322,13 +353,18 @@ impl Engine<'_> {
                 self.each("copy_f32", n * D, &[Arg::Ptr(out_dev), Arg::Ptr(b.moe), Arg::I32((n * D) as i32)])
             };
         }
-        let (out_dev, add) = with(gpu_ref, |h| {
-            // SAFETY: x holds this check's n input rows (landed before routing), out has room for n rows; both outlive
-            // the run, which returns when every row is written.
-            let job = unsafe { Job::new(n, h.x.as_ptr() as *const f32, h.out.as_mut_ptr() as *mut f32, jobs) };
-            h.pool.run(Arc::new(job));
-            Ok((h.out_dev, h.add))
-        })?;
+        let (out_dev, add) = if let Some((out_dev, add, job)) = early_job {
+            drop(job); // join before the GPU consumes the pinned output
+            (out_dev, add)
+        } else {
+            with(gpu_ref, |h| {
+                // SAFETY: x holds this check's n input rows (landed before routing), out has room for n rows; both outlive
+                // the job, and the pool join below waits for every output row.
+                let job = unsafe { Job::new(n, h.x.as_ptr() as *const f32, h.out.as_mut_ptr() as *mut f32, jobs) };
+                h.pool.run(Arc::new(job));
+                Ok((h.out_dev, h.add))
+            })?
+        };
         STATS[3].fetch_add(cpu_start.elapsed().as_nanos() as u64, Relaxed);
         crate::cuda::gap_mark(5);
         if e > 0 {
@@ -377,4 +413,40 @@ pub(crate) fn report(steps: f64) -> Option<String> {
     Some(
     format!("CPU experts per step: {:.1} on the CPU, {:.1} over PCIe, {:.1} VRAM hits; main thread {:.2} ms computing, {:.2} ms planning+launching ({:.0} layers)",
         v[0] / steps, v[1] / steps, v[2] / steps, v[3] / 1e6 / steps, v[4] / 1e6 / steps, v[5] / steps))
+}
+
+// CHECK <= 4, eight selections per row, 256 possible expert IDs.
+fn stack_union(n: usize, routes: &[[usize; 8]], scores: &[f32]) -> ([usize; 32], [[f32; 4]; 32], usize) {
+    let mut index = [u8::MAX; 256];
+    let mut ids = [0; 32];
+    let mut weights = [[0.0; 4]; 32];
+    let mut len = 0;
+    for (t, row) in routes.iter().take(n).enumerate() {
+        for (k, &e) in row.iter().enumerate() {
+            let i = index[e];
+            if i == u8::MAX {
+                index[e] = len as u8;
+                ids[len] = e;
+                weights[len][t] = scores[t * 8 + k];
+                len += 1;
+            } else {
+                weights[i as usize][t] += scores[t * 8 + k];
+            }
+        }
+    }
+    (ids, weights, len)
+}
+
+#[test]
+fn stack_union_order_and_duplicates() {
+    let rows = std::array::from_fn::<_, 4, _>(|t| std::array::from_fn(|k| 255 - t * 8 - k));
+    let (ids, w, len) = stack_union(4, &rows, &[1.; 32]);
+    assert_eq!(len, 32);
+    assert_eq!(ids, std::array::from_fn(|i| 255 - i));
+    assert_eq!(w[31], [0., 0., 0., 1.]);
+    let (ids, w, len) = stack_union(2, &[[255; 8], [0, 255, 0, 0, 0, 0, 0, 0]], &[1.; 16]);
+    assert_eq!(len, 2);
+    assert_eq!(&ids[..2], &[255, 0]);
+    assert_eq!(w[0], [8., 1., 0., 0.]);
+    assert_eq!(w[1], [0., 7., 0., 0.]);
 }
