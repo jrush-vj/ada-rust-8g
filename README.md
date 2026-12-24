@@ -11,7 +11,7 @@
 [![Benchmarks](docs/img/badges/benchmarks.svg)](#benchmarks)
 [![Issues](docs/img/badges/issues.svg)](https://github.com/jrush-vj/ada-rust-8g/issues)
 
-![Rust](docs/img/badges/rust.svg)
+[![Rust](docs/img/badges/rust.svg)](https://www.rust-lang.org/)
 ![NVIDIA](docs/img/badges/nvidia.svg)
 ![Model](docs/img/badges/model.svg)
 ![VRAM](docs/img/badges/vram.svg)
@@ -121,6 +121,12 @@ One run per workload on the corrected replay build. The 256K setting is a capaci
 
 ## Phase results
 
+![IQ4_XS decode in tokens per second by phase, with control and candidate values](docs/img/iq4-phase-decode.png)
+
+![IQ4_XS prefill in tokens per second by phase, with control and candidate values](docs/img/iq4-phase-prefill.png)
+
+The charts plot selected before-and-after measurements. Workload and settings vary across phases. The chart labels show each pair in control/candidate order.
+
 Selected IQ4_XS milestones on the Lenovo LOQ. Each row compares runs within its own experiment. Clock settings, prompts, generation lengths and builds changed between phases. Read across a row for the effect of a change. The rows are not a cumulative speedup curve.
 
 | Phases | Purpose | Measured result | Decision |
@@ -137,6 +143,14 @@ Selected IQ4_XS milestones on the Lenovo LOQ. Each row compares runs within its 
 | P90–P100 | Check replay correctness and overlap CPU work with GPU verification. | P98 initially measured +1.9% decode across five pairs using different builds. | Retest with a single binary before drawing conclusions. |
 | P101–P106 | Isolate early submission and reduce verifier copies and allocations. | P102 measured **-2.01% per check** across 10 pairs. Decode changed +1.02% with an interval spanning zero. | Faster individual checks did not establish faster requests. |
 | P107–P108 | Test the combined changes at long context. | Five 64K pairs gave **-0.19% paired median decode change**. All ten answers matched and passed. One 128K pair went from 46.1 to 47.1 tok/s. | Keep defaults. The 128K result needs replication. |
+
+### 64K multi-turn follow-up
+
+| Work | Outcome |
+|---|---|
+| Request diagnostics | Follow-ups reused zero prefix tokens at roughly 60.5?61.6K input tokens. The 32K snapshot window left prefill at about 80% of request wall time. |
+| Terminal and server telemetry | Added prompt occupancy, loading and ready states, and last-request timing. Checked streaming, non-streaming, and terminal cleanup. |
+| Conversation-aware expert retention | Five paired runs measured **-0.17% wall time** (95% CI -0.49% to +0.67%) and **+0.21% decode** (95% CI -1.84% to +1.75%). The experiment remains opt-in. |
 
 ### Measured effects
 
