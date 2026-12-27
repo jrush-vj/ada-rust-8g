@@ -125,7 +125,7 @@ fn hash(bytes: &[u8]) -> u64 {
 /// <|vision_start|> and <|vision_end|> (as llama.cpp's mtmd lays out Qwen3-VL pictures). Text only gives exactly
 /// `tokenizer.encode(&chat_prompt(..))`.
 pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, tokenizer: &Tokenizer, messages: &[(String, Vec<Part>)]) -> Res<(Vec<u32>, Vec<ImageSpan>)> {
-    let image_id = engine.model.int("qwen4exp.ple.image_token_id")? as u32;
+    let image_id = engine.model.int("qwen4exp.ple.image_token_id").ok().map(|v| v as u32);
     let (mut ids, mut spans) = (Vec::new(), Vec::new());
     let mut text = String::from(EFFORT_OFF);
     for (role, parts) in messages {
@@ -145,6 +145,7 @@ pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, 
                     text += t
                 }
                 Part::Image(bytes) => {
+                    let image_id = image_id.ok_or("this model reads text only")?;
                     let v = vision.ok_or("this server reads text only: start it with ADA_MMPROJ set to the mmproj file")?;
                     text += "<|vision_start|>";
                     ids.extend(tokenizer.encode(&text)?);

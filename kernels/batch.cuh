@@ -151,6 +151,19 @@ extern "C" __global__ void delta_gates_b(const float * __restrict__ ba, const fl
     }
 }
 
+// Qwen3.5/3.6 gates from separate beta and alpha projections (each 32 values a token).
+extern "C" __global__ void delta_gates35_b(const float * __restrict__ beta, const float * __restrict__ alpha,
+                                           const float * __restrict__ dt, const float * __restrict__ a,
+                                           float * __restrict__ gates, int count) {
+    GRID_1D(count * 32) {
+        const int t = i / 32, h = i % 32;
+        gates[t * 64 + h] = 1.0f / (1.0f + expf(-beta[t * 32 + h]));
+        const float z = alpha[t * 32 + h] + dt[h];
+        const float softplus = z > 20.0f ? z : log1pf(expf(z));
+        gates[t * 64 + 32 + h] = expf(softplus * a[h]);
+    }
+}
+
 // The same delta rule with a state row held by a pair of threads (64 columns each, in registers): one shuffle per sum
 // instead of five, 8192 threads in 64 blocks of 128 (a block: 64 rows of one head). The step is bound by memory
 // latency, not arithmetic, so each block copies the inputs of the next DELTA_AHEAD tokens into shared memory
@@ -366,6 +379,45 @@ extern "C" __global__ void conv_l2_b(const float * __restrict__ x, float * __res
         for (int m = 0; m < 4; ++m) {
             const int j = run * 128 + lane + 32 * m;
             ring[((pos + t) % slots) * 8192 + j] = x[t * 12288 + j];
+        }
+    }
+}
+
+// Qwen3.5/3.6 variant: the convolution inputs are contiguous at 8192 a token (the gate z lives elsewhere).
+extern "C" __global__ void conv_l2_35(const float * __restrict__ x, float * __restrict__ ring, const float * __restrict__ w,
+                                      float * __restrict__ out, int pos, int slots, int count, float eps) {
+    const int wid = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (wid >= count * 64) return;
+    const int t = wid / 64, run = wid % 64;
+    float v[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int j = run * 128 + lane + 32 * m;
+        const float4 k = ((const float4 *) w)[j];
+        float a[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int s = t + r - 3;
+            a[r] = s >= 0 ? x[s * 8192 + j] : ring[((pos + s + slots) % slots) * 8192 + j];
+        }
+        const float c = a[0] * k.x + a[1] * k.y + a[2] * k.z + a[3] * k.w;
+        v[m] = c / (1.0f + expf(-c));
+    }
+    if (run < 32) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) sum += v[m] * v[m];
+        const float k = rsqrtf(warp_sum(sum) + eps);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) v[m] *= k;
+    }
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) out[(size_t) t * 8192 + run * 128 + lane + 32 * m] = v[m];
+    if (t >= count - 4) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int j = run * 128 + lane + 32 * m;
+            ring[((pos + t) % slots) * 8192 + j] = x[t * 8192 + j];
         }
     }
 }

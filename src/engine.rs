@@ -22,16 +22,17 @@ pub(crate) const ROPE_BASE: f32 = 1e7;
 const ROPE_DIMS: i32 = 64;
 pub(crate) const LAYERS: usize = 40;
 
-/// One hyper-connection mixer: norm weight, down (+ inject) and up matrices.
+/// One mixer: norm weight, and for Qwen4's hyper-connections a down (+ inject) and up matrix.
 pub(crate) struct Mixer {
     pub norm: Mem,
-    pub down: Matrix,
-    pub up: Matrix,
+    pub down: Option<Matrix>,
+    pub up: Option<Matrix>,
 }
 
 pub(crate) enum Mix {
-    /// Gated DeltaNet with its convolution history and state.
-    Delta { qkvz: Matrix, beta_alpha: Matrix, dt: Mem, a: Mem, conv: Mem, norm: Mem, out: Matrix, history: Mem, state: Mem },
+    /// Gated DeltaNet with its convolution history and state. Qwen3.5/3.6 adds separate gate and alpha projections.
+    Delta { qkvz: Matrix, beta_alpha: Matrix, dt: Mem, a: Mem, conv: Mem, norm: Mem, out: Matrix, history: Mem, state: Mem,
+            z: Option<Matrix>, alpha: Option<Matrix> },
     /// Full attention with its key/value cache.
     /// Keys and values in FP16, the last `window` positions (a ring; see kernels/kv.cuh), and every position in 8 bits in
     /// `host` when the context is longer than the window; `qsa` when the layer selects blocks of earlier tokens (see
@@ -232,6 +233,8 @@ struct Scratch {
 pub struct Engine<'g> {
     pub(crate) gpu: &'g Gpu,
     pub model: &'g Model,
+    /// Standard residual stream (Qwen3.5/3.6) instead of Qwen4's hyper-connections.
+    pub(crate) plain: bool,
     pub(crate) layers: Vec<Layer>,
     pub(crate) batch: Option<Batch>,
     pub(crate) blas: crate::blas::Blas,
@@ -577,7 +580,8 @@ const KERNELS: &[&str] = &[
     "shared_in",
     "mix_down", "mix_up", "mix_up_six", "mix_up_compact",
     "attn_scores_old", "attn_apply_old",
-    "conv4_in", "delta_fused", "rms_gate", "combine_moe", "combine_moe_parts",
+    "conv4_in", "delta_fused", "rms_gate", "rms_silu", "add_res", "combine_plain", "combine_plain_parts", "combine_moe", "combine_moe_parts",
+    "rms_silu_b", "delta_gates35_b", "conv_l2_35",
     "dequant", "hc_lo_b", "hc_mixed_b", "hc_combine_b", "hc_combine_rms", "add_gated_b", "gate_mul_b", "copy_rows", "delta_gates_b", "conv_b", "conv_strided", "conv_save", "l2norm_b", "delta_step_b", "rope_b", "attn_softmax_b",
     "rms_w", "l2norm", "hc_lo", "hc_mixed", "hc_combine", "add_gated", "gate_mul", "conv4", "delta_gates", "delta_step",
     "rope", "attn_scores", "attn_softmax", "attn_apply", "copy_f32", "split_gate", "ple_gate", "add2", "sum8",
@@ -586,9 +590,10 @@ const KERNELS: &[&str] = &[
 impl<'g> Engine<'g> {
     pub fn load(gpu: &'g Gpu, model: &'g Model, context: usize, expert_cache: usize) -> Res<Engine<'g>> {
         let arch = model.str("general.architecture")?;
-        if arch != "qwen4exp" {
-            return Err(format!("this engine runs qwen4exp models, not {arch}").into());
+        if arch != "qwen4exp" && arch != "qwen35moe" {
+            return Err(format!("this engine runs qwen4exp and qwen35moe models, not {arch}").into());
         }
+        let plain = arch == "qwen35moe";
         let native = native_expert(model.tensor("blk.0.ffn_gate_exps.weight")?.kind);
         if native && !crate::flags::is("ADA_NATIVE_EXPERTS", "1") {
             return Err("set ADA_NATIVE_EXPERTS=1 for experimental IQ4_XS and K-quant experts".into());
@@ -601,13 +606,13 @@ impl<'g> Engine<'g> {
         }
         let matrix = |name: &str| -> Res<Matrix> { Matrix::load(gpu, model, model.tensor(name)?) };
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
-            Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: matrix(&format!("{prefix}_{down}.weight"))?, up: matrix(&format!("{prefix}_up.weight"))? })
+            Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: Some(matrix(&format!("{prefix}_{down}.weight"))?), up: Some(matrix(&format!("{prefix}_up.weight"))?) })
         };
         if crate::flags::has("ADA_P26_TRACE") {
             eprintln!("P26_TRACE init free_vram_mib={} avail_ram_mib={}", gpu.free_memory()? >> 20, available_ram() >> 20);
         }
         // A missing table would silently bypass the trained n-gram branch.
-        if !model.tensors.contains_key("per_layer_token_embd.weight")
+        if !plain && !model.tensors.contains_key("per_layer_token_embd.weight")
             && model.tensors.keys().any(|key| key.ends_with(".ple_key.weight"))
         {
             return Err("model has PLE layers but lacks per_layer_token_embd.weight: this model was published without its \
@@ -642,6 +647,20 @@ impl<'g> Engine<'g> {
                         None
                     },
                 }
+            } else if plain {
+                Mix::Delta {
+                    qkvz: matrix(&n("attn_qkv.weight"))?,
+                    beta_alpha: matrix(&n("ssm_beta.weight"))?,
+                    dt: vector(model, &n("ssm_dt.bias"))?,
+                    a: vector(model, &n("ssm_a"))?,
+                    conv: vector(model, &n("ssm_conv1d.weight"))?,
+                    norm: vector(model, &n("ssm_norm.weight"))?,
+                    out: matrix(&n("ssm_out.weight"))?,
+                    history: zeroed(CONV_RING * 8192)?,
+                    state: zeroed(32 * 128 * 128)?,
+                    z: Some(matrix(&n("attn_gate.weight"))?),
+                    alpha: Some(matrix(&n("ssm_alpha.weight"))?),
+                }
             } else {
                 Mix::Delta {
                     qkvz: matrix(&n("attn_qkv_gate.weight"))?,
@@ -653,6 +672,8 @@ impl<'g> Engine<'g> {
                     out: matrix(&n("ssm_out.weight"))?,
                     history: zeroed(CONV_RING * 8192)?,
                     state: zeroed(32 * 128 * 128)?,
+                    z: None,
+                    alpha: None,
                 }
             };
             let ple = if model.tensors.contains_key(&n("ple_key.weight")) {
@@ -684,11 +705,17 @@ impl<'g> Engine<'g> {
                 gpu.kernel(&format!("in_ada_{}", suffix(experts[1].kind)?))?,
                 gpu.kernel(&format!("down_ada_{}", suffix(experts[2].kind)?))?,
             ];
+            let (attn_mixer, ffn_mixer) = if plain {
+                (Mixer { norm: vector(model, &n("attn_norm.weight"))?, down: None, up: None },
+                 Mixer { norm: vector(model, &n("post_attention_norm.weight"))?, down: None, up: None })
+            } else {
+                (mixer(&n("hc_attn"), "down_inject")?, mixer(&n("hc_ffn"), "down_inject")?)
+            };
             layers.push(Layer {
-                attn_mixer: mixer(&n("hc_attn"), "down_inject")?,
+                attn_mixer,
                 mix,
                 ple,
-                ffn_mixer: mixer(&n("hc_ffn"), "down_inject")?,
+                ffn_mixer,
                 router: matrix(&n("ffn_gate_inp.weight"))?,
                 shared_pick: matrix(&n("ffn_gate_inp_shexp.weight"))?,
                 shared_gate: matrix(&n("ffn_gate_shexp.weight"))?,
@@ -761,7 +788,11 @@ impl<'g> Engine<'g> {
                 expert_run,
             });
         }
-        let head = mixer("output_hc", "down")?;
+        let head = if plain {
+            Mixer { norm: vector(model, "output_norm.weight")?, down: None, up: None }
+        } else {
+            mixer("output_hc", "down")?
+        };
         let output = matrix("output.weight")?;
         let vocab = output.rows;
         // the draft layer before the expert cache takes what VRAM is left
@@ -781,7 +812,10 @@ impl<'g> Engine<'g> {
         let delta_ttft = (prompt_est / prefill_tps) * (penalty / (1.0 - penalty)) + reload_s;
         let save_per_token = (1.0 / decode_tps) * (gain / (1.0 + gain));
         let breakeven = delta_ttft / save_per_token.max(1e-9);
-        let has_draft = model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight"));
+        let has_draft = !plain && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight"));
+        if plain && model.tensors.contains_key(&format!("blk.{LAYERS}.nextn.eh_proj.weight")) {
+            eprintln!("MTP draft layer not yet supported for {arch}: disabled");
+        }
         let support = window < context && context <= 131072
             && layers.iter().all(|l| l.experts.iter().all(|t| native_expert(t.kind)))
             && available_ram() >= experts_bytes.saturating_add(pin_reserve(context));
@@ -883,21 +917,27 @@ impl<'g> Engine<'g> {
         let eos = model.int("tokenizer.ggml.eos_token_id")? as u32;
         let list = |key: &str| -> Res<Vec<u64>> { Ok(model.ints(key)?.into_iter().map(|v| v as u64).collect()) };
         let mut ple_io = None;
-        if let Ok(t) = model.tensor("per_layer_token_embd.weight") {
-            model.advise_random(t);
-            let (values, bytes) = t.kind.block();
-            ple_io = crate::ple_io::PleReader::open(&model.paths[t.file], t.offset, t.shape[0] / values * bytes).map(std::sync::Arc::new);
+        if !plain {
+            if let Ok(t) = model.tensor("per_layer_token_embd.weight") {
+                model.advise_random(t);
+                let (values, bytes) = t.kind.block();
+                ple_io = crate::ple_io::PleReader::open(&model.paths[t.file], t.offset, t.shape[0] / values * bytes).map(std::sync::Arc::new);
+            }
         }
-        let ple_hash = PleHash {
-            multipliers: list("qwen4exp.ple.layer_multipliers")?,
-            sizes: list("qwen4exp.ple.head_vocab_sizes")?,
-            offsets: list("qwen4exp.ple.head_offsets")?,
-            ngram: model.int("qwen4exp.ple.ngram_size")? as usize,
-            heads_per_gram: model.int("qwen4exp.ple.heads_per_ngram")? as usize,
-            eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
+        let ple_hash = if plain {
+            PleHash { multipliers: Vec::new(), sizes: Vec::new(), offsets: Vec::new(), ngram: 0, heads_per_gram: 0, eos }
+        } else {
+            PleHash {
+                multipliers: list("qwen4exp.ple.layer_multipliers")?,
+                sizes: list("qwen4exp.ple.head_vocab_sizes")?,
+                offsets: list("qwen4exp.ple.head_offsets")?,
+                ngram: model.int("qwen4exp.ple.ngram_size")? as usize,
+                heads_per_gram: model.int("qwen4exp.ple.heads_per_ngram")? as usize,
+                eos: model.int("qwen4exp.ple.eos_token_id")? as u32,
+            }
         };
         // The per-layer embedding table, embedded or attached with --ple, must match this model's branches and hash.
-        {
+        if !plain {
             let grams = ple_hash.ngram.saturating_sub(1) * ple_hash.heads_per_gram;
             if ple_hash.sizes.len() != grams || ple_hash.offsets.len() != grams || ple_hash.multipliers.len() < ple_hash.ngram {
                 return Err("per-layer embedding metadata arrays disagree with ngram_size/heads_per_ngram".into());
@@ -1009,8 +1049,8 @@ impl<'g> Engine<'g> {
                 }
             }
         }
-        let gpu_route = cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
-        Ok(Engine { gpu, model, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prefix: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, draft, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
+        let gpu_route = !plain && cache.routing_tables().is_some() && layers.iter().all(|l| l.expert_mixed.is_some()) && crate::flags::has("ADA_GPU_ROUTE");
+        Ok(Engine { gpu, model, plain, layers, batch: None, blas, head, output, s, ring: Ring::new(1 << 20)?, pinned: Pinned::new(1 << 12)?, pinned_x: Pinned::new(D * 4)?, cpu_pool: cpu_threads().map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build()).transpose()?, copier: crate::cuda::Stream::side()?, l2_stream: crate::cuda::Stream::side()?, routed: crate::cuda::Event::new()?, landed: crate::cuda::Event::new()?, k, cache, context, window, vocab, tokens: Vec::new(), chosen: [0; 8], gpu_route, guess: None, guess_slots: 0, guess_right: 0, guess_right12: 0, eos, ple_hash, ple_io, ple_next: std::sync::Mutex::new(None), saved: None, prefix: None, prompt_end: 0, before_prompt: None, feeding: Vec::new(), feed_block: crate::prefill::block_size(), ple_ahead: std::sync::Mutex::new(None), ple_pinned: None, embd_pinned: None, draft, mtp, verifier, save_states: std::cell::Cell::new(0), mtp_check: false, check_n: 0, check_rows: 0, last_experts: true, mpos_host: Vec::new(), mpos: Mem::new(context * 3 * 4)?, pos_next: 0, images: Vec::new(), kv_lent_from: window })
     }
 
     pub fn eos(&self) -> u32 {
@@ -1621,26 +1661,35 @@ impl<'g> Engine<'g> {
 
     fn mix_into(&self, m: &Mixer, residual: u64, mixed: u64) -> Res<()> {
         let s = &self.s;
+        if m.down.is_none() {
+            return self.norm(residual, m.norm.ptr, mixed, D, D, D);
+        }
+        let (Some(down), Some(up)) = (&m.down, &m.up) else {
+            return Err("mixer has a down matrix but no up matrix".into());
+        };
         // The layers' mixers (8-bit, 260 x 8192 down with inject rows, 8192 x 256 up) in two fused kernels.
-        if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
+        if let (Some((dq, ds)), Some((uq, us)), true) = (down.q8(), up.q8(), down.rows == 260 && down.cols == WIDE && up.cols == 256 && fused_mixers()) {
             self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(residual), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
             return self.run("mix_up", 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(mixed), Arg::Ptr(s.inject.ptr)]);
         }
         // UD-IQ4_XS: an 8-bit down matrix and a Q6_K up matrix, still in two fused kernels.
-        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256 && fused_mixers()) {
+        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (down.q8(), up.six(), down.rows == 260 && down.cols == WIDE && up.cols == 256 && fused_mixers()) {
             self.run("mix_down", 4 * 33, 256, &[Arg::Ptr(residual), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(s.xn.ptr), Arg::Ptr(s.lo.ptr), Arg::I32(260), Arg::F32(EPS)])?;
             let up = if compact { "mix_up_compact" } else { "mix_up_six" };
             return self.run(up, 256, 256, &[Arg::Ptr(s.lo.ptr), Arg::Ptr(uq), Arg::Ptr(uh), Arg::Ptr(us), Arg::Ptr(s.xn.ptr), Arg::Ptr(mixed), Arg::Ptr(s.inject.ptr)]);
         }
         self.norm(residual, m.norm.ptr, s.xn.ptr, WIDE, D, WIDE)?;
-        m.down.mul(s.xn.ptr, s.lo.ptr)?;
+        down.mul(s.xn.ptr, s.lo.ptr)?;
         self.run("hc_lo", 1, 288, &[Arg::Ptr(s.lo.ptr), Arg::I32(256), Arg::I32(HC as i32), Arg::Ptr(s.inject.ptr)])?;
-        m.up.mul(s.lo.ptr, s.gate.ptr)?;
+        up.mul(s.lo.ptr, s.gate.ptr)?;
         self.each("hc_mixed", D, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(s.gate.ptr), Arg::Ptr(mixed), Arg::I32(D as i32), Arg::I32(HC as i32)])
     }
 
     fn combine(&self) -> Res<()> {
         let s = &self.s;
+        if self.plain {
+            return self.each("add_res", D, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.block.ptr), Arg::I32(D as i32)]);
+        }
         self.each("hc_combine", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(s.inject.ptr), Arg::I32(D as i32), Arg::I32(HC as i32)])
     }
 
@@ -1690,8 +1739,12 @@ impl<'g> Engine<'g> {
         let at = token as usize * row;
         let mut e = vec![0f32; D];
         quant::decode(t.kind, self.model.data(t).get(at..at + row).ok_or("token out of range")?, &mut e);
-        for stream in 0..HC {
-            self.s.res.write(stream * D * 4, &e)?;
+        if self.plain {
+            self.s.res.write(0, &e)?;
+        } else {
+            for stream in 0..HC {
+                self.s.res.write(stream * D * 4, &e)?;
+            }
         }
         self.tokens.push(token);
         let k = self.tokens.len() - 1;
@@ -1699,8 +1752,12 @@ impl<'g> Engine<'g> {
         if let Some(s) = self.image_at(k) {
             // a picture's token fed alone (normally pictures go through prompt blocks)
             let row = s.embd[(k - s.start) * D..][..D].to_vec();
-            for stream in 0..HC {
-                self.s.res.write(stream * D * 4, &row)?;
+            if self.plain {
+                self.s.res.write(0, &row)?;
+            } else {
+                for stream in 0..HC {
+                    self.s.res.write(stream * D * 4, &row)?;
+                }
             }
         }
         if self.layers.iter().any(|l| l.ple.is_some()) {
@@ -1827,14 +1884,26 @@ impl<'g> Engine<'g> {
         let s = &self.s;
         let at = |m: &Mem, floats: usize| m.ptr + (floats * 4) as u64;
         match mix {
-            Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
-                qkvz.mul(s.mixed.ptr, s.big.ptr)?;
-                beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
+            Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state, z, alpha } => {
+                let qwen35 = z.is_some();
+                if let (Some(zm), Some(am)) = (z, alpha) {
+                    qkvz.mul(s.mixed.ptr, s.big.ptr)?;
+                    zm.mul(s.mixed.ptr, at(&s.big, 8192))?;
+                    beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
+                    am.mul(s.mixed.ptr, at(&s.c, 32))?;
+                } else {
+                    qkvz.mul(s.mixed.ptr, s.big.ptr)?;
+                    beta_alpha.mul(s.mixed.ptr, s.c.ptr)?;
+                }
                 let slot = |back: usize| at(history, ((pos + CONV_RING - back) % CONV_RING) * 8192);
                 self.each("conv4_in", 8192, &[Arg::Ptr(slot(3)), Arg::Ptr(slot(2)), Arg::Ptr(slot(1)), Arg::Ptr(s.big.ptr), Arg::Ptr(slot(0)), Arg::Ptr(conv.ptr), Arg::Ptr(s.big2.ptr), Arg::I32(8192)])?;
                 // gates, q/k normalisation and the delta rule in one step
                 self.run("delta_fused", 512, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(s.big2.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(s.xn.ptr), Arg::F32(EPS)])?;
-                self.run("rms_gate", 32, 128, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::Ptr(s.gate.ptr), Arg::I32(128), Arg::I32(128), Arg::F32(EPS)])?;
+                if qwen35 {
+                    self.run("rms_silu", 32, 128, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::Ptr(s.gate.ptr), Arg::I32(128), Arg::I32(128), Arg::F32(EPS)])?;
+                } else {
+                    self.run("rms_gate", 32, 128, &[Arg::Ptr(s.xn.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(at(&s.big, 8192)), Arg::Ptr(s.gate.ptr), Arg::I32(128), Arg::I32(128), Arg::F32(EPS)])?;
+                }
                 out.mul(s.gate.ptr, s.block.ptr)
             }
             Mix::Attention { q, k, v, q_norm, k_norm, out, keys, values, host, qsa } => {
@@ -1943,12 +2012,20 @@ impl<'g> Engine<'g> {
             return Ok(());
         }
         let l = &self.layers[il + 1];
-        let mut list: Vec<&Matrix> = vec![&l.attn_mixer.down, &l.attn_mixer.up];
+        let mut list: Vec<&Matrix> = Vec::new();
+        for mix in [&l.attn_mixer, &l.ffn_mixer] {
+            if let Some(d) = &mix.down { list.push(d); }
+            if let Some(u) = &mix.up { list.push(u); }
+        }
         match &l.mix {
-            Mix::Delta { qkvz, beta_alpha, out, .. } => list.extend([qkvz, beta_alpha, out]),
+            Mix::Delta { qkvz, beta_alpha, out, z, alpha, .. } => {
+                list.extend([qkvz, beta_alpha, out]);
+                list.extend(z.iter());
+                list.extend(alpha.iter());
+            }
             Mix::Attention { q, k, v, out, .. } => list.extend([q, k, v, out]),
         }
-        list.extend([&l.ffn_mixer.down, &l.ffn_mixer.up, &l.router]);
+        list.push(&l.router);
         let mut left = budget;
         for m in list {
             for (ptr, bytes) in m.ranges() {
@@ -2233,11 +2310,17 @@ impl<'g> Engine<'g> {
         crate::cuda::add_time(1, landed.elapsed().as_nanos() as u64);
         if parts {
             // the 8 rows added in rank order: the same sum whichever experts were cached
+            if self.plain {
+                return self.each("combine_plain_parts", D, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.parts8.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.block.ptr), Arg::I32(i32::from(!skipped))]);
+            }
             return self.each("combine_moe_parts", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.parts8.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::I32(i32::from(!skipped))]);
         }
         let second = if ngroups > 1 { s.a2.ptr } else { 0 };
         let third = if on_cpu != 0 { s.a3.ptr } else { 0 };
         // routed + gated shared expert, added into the residual streams (and kept in `block` for verification)
+        if self.plain {
+            return self.each("combine_plain", D, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second), Arg::Ptr(third)]);
+        }
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(second), Arg::Ptr(third)])
     }
 
@@ -2415,6 +2498,9 @@ impl<'g> Engine<'g> {
         }
         gu.launch(expert_blocks().0, 256, &[Arg::Ptr(s.xt.ptr), Arg::I32(*blk as i32), Arg::Ptr(s.mixed.ptr), Arg::Ptr(s.experts_g.ptr)])?;
         down.launch(expert_blocks().1, 256, &[Arg::Ptr(s.xt.ptr + 48 * 8), Arg::I32(*blk_down as i32), Arg::Ptr(s.experts_g.ptr), Arg::Ptr(s.scores.ptr), Arg::Ptr(s.a.ptr)])?;
+        if self.plain {
+            return self.each("combine_plain", D, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0), Arg::Ptr(0)]);
+        }
         self.each("combine_moe", WIDE, &[Arg::Ptr(s.res.ptr), Arg::Ptr(s.a.ptr), Arg::Ptr(s.c.ptr), Arg::Ptr(s.d.ptr), Arg::Ptr(s.inject.ptr), Arg::Ptr(s.block.ptr), Arg::Ptr(0), Arg::Ptr(0)])
     }
 

@@ -420,15 +420,21 @@ impl Engine<'_> {
 
     /// b.res -> b.mixed, leaving the scatter weights at the end of each token's b.lo.
     fn mix_block(&self, b: &Batch, m: &Mixer, n: usize, combine: bool) -> Res<()> {
+        if m.down.is_none() {
+            return self.norm(b.res.ptr, m.norm.ptr, b.mixed.ptr, n * D, D, D);
+        }
+        let (Some(down), Some(up)) = (&m.down, &m.up) else {
+            return Err("mixer has a down matrix but no up matrix".into());
+        };
         // A few tokens (MTP checks): decoding's fused mixers for up to 4 tokens, each weight read once
-        if let (Some((dq, ds)), Some((uq, us)), true) = (m.down.q8(), m.up.q8(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
+        if let (Some((dq, ds)), Some((uq, us)), true) = (down.q8(), up.q8(), n <= 4 && down.rows == 260 && down.cols == WIDE && up.cols == 256) {
             if !crate::flags::has("ADA_MIXN_OFF") {
                 self.run("mix_down_n", 4 * 33, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(dq), Arg::Ptr(ds), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::I32(260), Arg::F32(EPS), Arg::I32(n as i32)])?;
                 return self.run("mix_up_n", 256, 256, &[Arg::Ptr(b.gate.ptr), Arg::Ptr(uq), Arg::Ptr(us), Arg::Ptr(b.xn.ptr), Arg::Ptr(b.mixed.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)]);
             }
         }
         // the same with a Q6_K up matrix (UD-IQ4_XS); ADA_MIXN6=0 keeps the unfused path
-        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (m.down.q8(), m.up.six(), n <= 4 && m.down.rows == 260 && m.down.cols == WIDE && m.up.cols == 256) {
+        if let (Some((dq, ds)), Some((uq, uh, us, compact)), true) = (down.q8(), up.six(), n <= 4 && down.rows == 260 && down.cols == WIDE && up.cols == 256) {
             if !crate::flags::has("ADA_MIXN_OFF") && !crate::flags::is("ADA_MIXN6", "0") {
                 // ADA_MIXN_V2=0: the first versions (a row a warp, a warp per output column)
                 let v2 = !crate::flags::is("ADA_MIXN_V2", "0");
@@ -452,19 +458,22 @@ impl Engine<'_> {
             } else {
                 self.run("rms_h", n * HC, 256, &[Arg::Ptr(b.res.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(b.inputs_half.ptr), Arg::Ptr(b.rstd.ptr), Arg::I32(D as i32), Arg::I32(WIDE as i32), Arg::F32(EPS)])?;
             }
-            self.mm_from(b, &m.down, 0, WIDE, b.lo.ptr, n, true)?;
+            self.mm_from(b, down, 0, WIDE, b.lo.ptr, n, true)?;
             self.each("hc_lo_b", n * 260, &[Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)])?;
-            self.mm(b, &m.up, b.lo.ptr, 260, b.gate.ptr, n)?;
+            self.mm(b, up, b.lo.ptr, 260, b.gate.ptr, n)?;
             return self.each("hc_mixed_r", n * D, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.rstd.ptr), Arg::Ptr(m.norm.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(b.mixed.ptr), Arg::I32(n as i32)]);
         }
         self.norm(b.res.ptr, m.norm.ptr, b.xn.ptr, n * WIDE, D, WIDE)?;
-        self.mm(b, &m.down, b.xn.ptr, WIDE, b.lo.ptr, n)?;
+        self.mm(b, down, b.xn.ptr, WIDE, b.lo.ptr, n)?;
         self.each("hc_lo_b", n * 260, &[Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)])?;
-        self.mm(b, &m.up, b.lo.ptr, 260, b.gate.ptr, n)?;
+        self.mm(b, up, b.lo.ptr, 260, b.gate.ptr, n)?;
         self.each("hc_mixed_b", n * D, &[Arg::Ptr(b.xn.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(b.mixed.ptr), Arg::I32(n as i32)])
     }
 
     fn combine_block(&self, b: &Batch, n: usize) -> Res<()> {
+        if self.plain {
+            return self.each("add_res", n * D, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.block.ptr), Arg::I32((n * D) as i32)]);
+        }
         self.each("hc_combine_b", n * WIDE, &[Arg::Ptr(b.res.ptr), Arg::Ptr(b.block.ptr), Arg::Ptr(b.lo.ptr), Arg::I32(n as i32)])
     }
 
@@ -483,7 +492,34 @@ impl Engine<'_> {
         }
         let count = Arg::I32(n as i32);
         match mix {
-            Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state } => {
+            Mix::Delta { qkvz, beta_alpha, dt, a, conv, norm, out, history, state, z, alpha } => {
+                if let (Some(zm), Some(am)) = (z, alpha) {
+                    self.mm(b, qkvz, b.mixed.ptr, D, b.big.ptr, n)?;
+                    let zpos = at(&b.big, n * 8192);
+                    self.mm(b, zm, b.mixed.ptr, D, zpos, n)?;
+                    self.mm(b, beta_alpha, b.mixed.ptr, D, b.norm.ptr, n)?;
+                    let apos = at(&b.norm, n * 32);
+                    self.mm(b, am, b.mixed.ptr, D, apos, n)?;
+                    self.each("delta_gates35_b", n * 32, &[Arg::Ptr(b.norm.ptr), Arg::Ptr(apos), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
+                    self.run("conv_l2_35", n * 8, 256, &[Arg::Ptr(b.big.ptr), Arg::Ptr(history.ptr), Arg::Ptr(conv.ptr), Arg::Ptr(b.wide.ptr),
+                        Arg::I32(pos as i32), Arg::I32(CONV_RING as i32), count, Arg::F32(EPS)])?;
+                    if !self.mtp_check && crate::flags::has("ADA_DELTA_WARP") {
+                        self.run("delta_step_b", 128, 256, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count])?;
+                    } else {
+                        let one = 32 * 128 * 128;
+                        let slab = (0..LAYERS).filter(|l| l % 4 != 3).count() * one;
+                        let save = match self.save_states.get() {
+                            0 => 0,
+                            base => base + ((il - il / 4) * one * 4) as u64,
+                        };
+                        let keep = if save == 0 { 0 } else { self.check_n as i32 - 1 };
+                        let (kernel, blocks) = if self.mtp_check && n <= 4 && crate::flags::is("ADA_DELTA_C", "1") { ("delta_rows_c", 128) } else { ("delta_rows_b", 64) };
+                        self.run(kernel, blocks, 128, &[Arg::Ptr(state.ptr), Arg::Ptr(b.wide.ptr), Arg::Ptr(b.gates.ptr), Arg::Ptr(b.four.ptr), count, Arg::Ptr(save), Arg::I32(keep), Arg::Size(slab)])?;
+                    }
+                    self.run("rms_silu_b", n * 32, 128, &[Arg::Ptr(b.four.ptr), Arg::Ptr(norm.ptr), Arg::Ptr(b.norm.ptr), Arg::I32(128), Arg::I32(128),
+                        Arg::F32(EPS), Arg::Ptr(zpos), Arg::I32(4096), Arg::I32(4096)])?;
+                    return self.mm(b, out, b.norm.ptr, 4096, b.block.ptr, n);
+                }
                 self.mm(b, qkvz, b.mixed.ptr, D, b.big.ptr, n)?;
                 self.mm_from(b, beta_alpha, b.mixed.ptr, D, b.four.ptr, n, true)?;
                 self.each("delta_gates_b", n * 32, &[Arg::Ptr(b.four.ptr), Arg::Ptr(dt.ptr), Arg::Ptr(a.ptr), Arg::Ptr(b.gates.ptr), count])?;
@@ -1182,7 +1218,8 @@ impl Engine<'_> {
         let done = result.and_then(|()| match out {
             Some(out) => {
                 // The head works on one token: hand it the last one's residual.
-                self.each("copy_f32", WIDE, &[Arg::Ptr(at(&b.res, (n - 1) * WIDE)), Arg::Ptr(self.residual_ptr()), Arg::I32(WIDE as i32)])?;
+                let width = if self.plain { D } else { WIDE };
+                self.each("copy_f32", width, &[Arg::Ptr(at(&b.res, (n - 1) * width)), Arg::Ptr(self.residual_ptr()), Arg::I32(width as i32)])?;
                 self.logits(out)
             }
             // the next block queues behind this one (ADA_BLOCK_SYNC=1: wait for it)
@@ -1308,8 +1345,12 @@ impl Engine<'_> {
         let pinned = self.embd_pinned.as_mut().expect("just made");
         pinned.slice()[..embd.len() * 4].copy_from_slice(unsafe { std::slice::from_raw_parts(embd.as_ptr().cast::<u8>(), embd.len() * 4) });
         // SAFETY: see above.
-        unsafe { crate::cuda::copy_direct(b.block.ptr, pinned.as_ptr(), embd.len() * 4, &crate::cuda::Stream::main())? };
-        self.each("hc_spread", n * WIDE, &[Arg::Ptr(b.block.ptr), Arg::Ptr(b.res.ptr), Arg::I32(n as i32)])?;
+        if self.plain {
+            unsafe { crate::cuda::copy_direct(b.res.ptr, pinned.as_ptr(), embd.len() * 4, &crate::cuda::Stream::main())? };
+        } else {
+            unsafe { crate::cuda::copy_direct(b.block.ptr, pinned.as_ptr(), embd.len() * 4, &crate::cuda::Stream::main())? };
+            self.each("hc_spread", n * WIDE, &[Arg::Ptr(b.block.ptr), Arg::Ptr(b.res.ptr), Arg::I32(n as i32)])?;
+        }
         self.tokens.extend_from_slice(tokens);
         self.assign_positions(pos, n)?;
         // the first layer's experts start coming in while the layers before them compute
@@ -1321,7 +1362,7 @@ impl Engine<'_> {
         // An intermediate block skips the last layer's experts: its prefetch must not fetch them either.
         self.last_experts = need_last || self.mtp_check || (self.mtp.is_some() && self.mtp_fill_needed(pos, n));
         let mut n = n;
-        let fuse = n > 8 && half_dense() && !crate::flags::has("ADA_MIX_OLD")
+        let fuse = !self.plain && n > 8 && half_dense() && !crate::flags::has("ADA_MIX_OLD")
             && crate::flags::is("ADA_COMBINE_RMS", "1");
         let mut pending = false;
         for il in 0..LAYERS {

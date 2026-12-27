@@ -78,7 +78,29 @@ extern "C" __global__ void rms_gate_b(const float * __restrict__ x, const float 
     }
 }
 
+// Qwen3.5/3.6 gated norm for prompt blocks: out = norm(x) * w * silu(z), z of token t at z + t * zstride.
+extern "C" __global__ void rms_silu_b(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out,
+                                      int group, int wlen, float eps, const float * __restrict__ z, int zstride, int width) {
+    __shared__ float partial[32];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) sum += g[i] * g[i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const size_t at = (size_t) blockIdx.x * group + i;
+        const float v = g[i] * k * w[at % wlen];
+        const float zz = z[(at / width) * zstride + at % width];
+        out[at] = v * zz / (1.0f + expf(-zz));
+    }
+}
+
 // DeltaNet's query/key norm: x / sqrt(sum x^2 + eps), per head. One warp per head of `n` values.
+
 extern "C" __global__ void l2norm(float * __restrict__ x, int n, int heads, float eps) {
     const int h = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (h >= heads) return;
@@ -485,6 +507,55 @@ extern "C" __global__ void rms_gate(const float * __restrict__ x, const float * 
     for (int i = threadIdx.x; i < group; i += blockDim.x) {
         const size_t at = (size_t) blockIdx.x * group + i;
         out[at] = g[i] * k * w[at % wlen] / (1.0f + expf(-z[at]));
+    }
+}
+
+// RMS norm per run of `group` values with a weight, then times silu(z) (Qwen3.5/3.6 attention gate). One block per group.
+extern "C" __global__ void rms_silu(const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ z,
+                                    float * __restrict__ out, int group, int wlen, float eps) {
+    __shared__ float partial[32];
+    const float * g = x + (size_t) blockIdx.x * group;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) sum += g[i] * g[i];
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) blockDim.x / 32; ++i) total += partial[i];
+    const float k = rsqrtf(total / group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const size_t at = (size_t) blockIdx.x * group + i;
+        const float zz = z[at];
+        out[at] = g[i] * k * w[at % wlen] * zz / (1.0f + expf(-zz));
+    }
+}
+
+// Standard residual add for Qwen3.5/3.6: res[i] += block[i], over n*2048 values.
+extern "C" __global__ void add_res(float * __restrict__ res, const float * __restrict__ block, int n) {
+    GRID_1D(n) res[i] += block[i];
+}
+
+// Qwen3.5/3.6 expert half end: block = routed + shared * sigmoid(pick), added once to the residual.
+extern "C" __global__ void combine_plain(float * __restrict__ res, const float * __restrict__ routed, const float * __restrict__ shared,
+                                         const float * __restrict__ pick, float * __restrict__ block,
+                                         const float * __restrict__ routed2, const float * __restrict__ routed3) {
+    GRID_1D(2048) {
+        const float v = routed[i] + (routed2 ? routed2[i] : 0.0f) + (routed3 ? routed3[i] : 0.0f) + shared[i] / (1.0f + expf(-pick[0]));
+        res[i] += v;
+        block[i] = v;
+    }
+}
+
+extern "C" __global__ void combine_plain_parts(float * __restrict__ res, const float * __restrict__ parts, const float * __restrict__ shared,
+                                               const float * __restrict__ pick, float * __restrict__ block, unsigned present) {
+    GRID_1D(2048) {
+        float routed = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e)
+            if ((present >> e) & 1u) routed += parts[e * 2048 + i];
+        const float v = routed + shared[i] / (1.0f + expf(-pick[0]));
+        res[i] += v;
+        block[i] = v;
     }
 }
 
@@ -1781,3 +1852,4 @@ extern "C" __global__ void restore_delta_slab(const uint4 * __restrict__ src,
     const int layer = first / vectors;
     dst[layer][first - layer * vectors + threadIdx.x] = src[first + threadIdx.x];
 }
+

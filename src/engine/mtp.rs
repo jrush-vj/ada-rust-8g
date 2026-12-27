@@ -100,7 +100,7 @@ impl Mtp {
         let n = |m: &str| format!("blk.{LAYERS}.{m}");
         let matrix = |name: &str| -> Res<Matrix> { Matrix::load(gpu, model, model.tensor(name)?) };
         let mixer = |prefix: &str, down: &str| -> Res<Mixer> {
-            Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: matrix(&format!("{prefix}_{down}.weight"))?, up: matrix(&format!("{prefix}_up.weight"))? })
+            Ok(Mixer { norm: vector(model, &format!("{prefix}_norm.weight"))?, down: Some(matrix(&format!("{prefix}_{down}.weight"))?), up: Some(matrix(&format!("{prefix}_up.weight"))?) })
         };
         let (keys, values, host) = kv_pages::kv_buffers(window, context, window * 256)?;
         // prompt blocks far from the end may skip filling it (Engine::mtp_fill_needed)
