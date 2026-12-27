@@ -358,18 +358,20 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
         // 2026-12-16: 43.9/38.4/42.5 tok/s against 39.7/33.3/36.4 for "rate"); "rate" follows the recent keep rate;
         // "lookup" and "hybrid" add copies from the prompt.
         let spec = std::env::var("ADA_SPEC").unwrap_or_else(|_| "cost".into());
-        let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid");
+        // P115: opt-in confidence-calibrated controller ("cal"), greedy only.
+        let conf = greedy && fixed.is_none() && spec == "cal";
+        let cost = fixed.is_none() && matches!(spec.as_str(), "cost" | "hybrid" | "cal");
         let lookup = copy || (fixed.is_none() && matches!(spec.as_str(), "lookup" | "hybrid"));
         let mut controller = crate::spec::Controller::default();
         // Use only the committed context and the request limit. Arm zero
         // keeps MTP history valid for subsequent turns and cache reuse.
         let dispatch = crate::flags::is("ADA_TIERED_POLICY", "1")
             && engine.tokens.len() > engine.window && !crate::flags::has("ADA_SPEC_MIN");
-        let budget = greedy && cost && !lookup && !copy && !crate::flags::has("ADA_EXPERIMENTAL_DFLASH")
+        let budget = greedy && cost && !lookup && !copy && !conf && !crate::flags::has("ADA_EXPERIMENTAL_DFLASH")
             && (dispatch || crate::flags::is("ADA_VERIFY_BUDGET", "1"));
         // P15: verified prompt continuations for long greedy MTP requests.
         // Preserve the normal depth controller for all other steps.
-        let mut prompt_draft = (greedy && !copy && cost && !lookup && engine.tokens.len() > engine.window
+        let mut prompt_draft = (greedy && !copy && cost && !lookup && !conf && engine.tokens.len() > engine.window
             && match crate::flags::var("ADA_PROMPT_DRAFT") {
                 // Short answers over large documents can reuse prompt spans.
                 // Keep open-ended generation on the cost controller.
@@ -393,6 +395,7 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
         let mut rollback_ms = 0.0;
         let mut refill_ms = 0.0;
         let mut drafted = 0usize;
+        let mut cal_last = 3usize;
         let (mut steps, mut kept_total, loop_start) = (0usize, 0usize, Instant::now());
         let mut next = sampler.pick(&logits, o);
         'gen: while stats.generated < max_tokens {
@@ -418,7 +421,30 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
                 else if lookup { index.predict(&engine.tokens, next, room, engine.eos()) }
                 else { vec![] };
             let from_prompt = prompt_draft.is_some() && !candidates.is_empty();
-            let arm = if from_prompt { crate::spec::LOOKUP }
+            let mut cal_probs: Vec<f32> = Vec::new();
+            let mut cal_drafts: Vec<u32> = Vec::new();
+            let mut cal_arm: Option<usize> = None;
+            if conf && !from_prompt {
+                // Draft only as many as the controller's last choice unless probing, so the
+                // extra drafting for confidence collection is not paid on every step.
+                let wantk = if controller.probing() { 3 } else { cal_last.clamp(1, 3) };
+                let maxk = wantk.min(room);
+                if maxk == 0 {
+                    cal_arm = Some(0);
+                } else {
+                    engine.mtp_ring(pos, 0, maxk + 1, false)?;
+                    let (mut d, mut p) = engine.mtp_drafts_conf(next, maxk)?;
+                    let arm = controller.choose_conf(&p, false);
+                    d.truncate(arm);
+                    p.truncate(arm);
+                    if arm > 0 { cal_last = arm; }
+                    cal_drafts = d;
+                    cal_probs = p;
+                    cal_arm = Some(arm);
+                }
+            }
+            let arm = if let Some(a) = cal_arm { a }
+                else if from_prompt { crate::spec::LOOKUP }
                 else if budget && dispatch && max_tokens <= 256 { 0 }
                 else if budget { controller.budget(dispatch) }
                 else if cost { controller.choose(!candidates.is_empty()) }
@@ -452,8 +478,12 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
             }
             let from_lookup = arm == crate::spec::LOOKUP;
             let proposed = if from_lookup { candidates.len() } else { arm.min(room) };
-            engine.mtp_ring(pos, 0, proposed + 1, false)?;
-            let drafts = if from_lookup { candidates } else { engine.mtp_drafts(next, arm.min(room), greedy)? };
+            if cal_arm.is_none() {
+                engine.mtp_ring(pos, 0, proposed + 1, false)?;
+            }
+            let drafts = if cal_arm.is_some() { cal_drafts }
+                else if from_lookup { candidates }
+                else { engine.mtp_drafts(next, arm.min(room), greedy)? };
             let t1 = Instant::now();
             let tokens: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
             let mut ids = [0u32; 4];
@@ -503,7 +533,11 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
                 prompt_kept += a;
                 if let Some(d) = &mut prompt_draft { d.observe(a); }
             } else if cost && (from_lookup || arm <= room) {
-                controller.observe(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+                if conf {
+                    controller.observe_conf(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos, &cal_probs);
+                } else {
+                    controller.observe(arm, a, t0.elapsed().as_secs_f64()*1000., engine.cache.misses-before, pos);
+                }
             }
             refill_ms += refill.elapsed().as_secs_f64() * 1000.0;
             kept_total += a;

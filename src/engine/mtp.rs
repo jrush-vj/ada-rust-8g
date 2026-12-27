@@ -206,12 +206,27 @@ impl Engine<'_> {
         self.mtp_drafts_mode(token, k, greedy, None)
     }
 
+    /// P115: greedy drafts within the configured min-p window, returning each draft's top
+    /// probability for the confidence-calibrated controller. Falls back to probability 1.0 when
+    /// the draft path cannot report probabilities (dflash).
+    pub fn mtp_drafts_conf(&mut self, token: u32, k: usize) -> Res<(Vec<u32>, Vec<f32>)> {
+        let mut probs = Vec::with_capacity(k);
+        let drafts = self.mtp_drafts_inner(token, k, true, None, Some(&mut probs))?;
+        if probs.len() != drafts.len() { probs.resize(drafts.len(), 1.0); }
+        Ok((drafts, probs))
+    }
+
     /// Diagnostic entry point for replay tests: `min_p_override` None uses the configured default,
     /// Some(None) disables confidence gating, Some(Some(p)) forces threshold p. Production calls use mtp_drafts.
     pub(crate) fn mtp_drafts_mode(&mut self, token: u32, k: usize, greedy: bool, min_p_override: Option<Option<f32>>) -> Res<Vec<u32>> {
+        self.mtp_drafts_inner(token, k, greedy, min_p_override, None)
+    }
+
+    fn mtp_drafts_inner(&mut self, token: u32, k: usize, greedy: bool, min_p_override: Option<Option<f32>>, mut probs: Option<&mut Vec<f32>>) -> Res<Vec<u32>> {
         let p = self.tokens.len();
         if greedy && self.draft.is_some() {
             if let Some(ids)=self.df_propose(token,k)? {
+                if let Some(pr) = probs.as_deref_mut() { pr.extend(std::iter::repeat(1.0f32).take(ids.len())); }
                 if let Some(m)=self.mtp.as_mut(){m.drafted+=ids.len() as u64;}
                 return Ok(ids);
             }
@@ -246,13 +261,26 @@ impl Engine<'_> {
             // are queued together and read after one wait.
             let min_p = if i > 0 && greedy { min_p_override.unwrap_or_else(draft_min_p) } else { None };
             let best = if greedy {
-                match min_p {
-                    Some(min_p) => {
-                        let (best, prob) = self.argmax_prob_first(self.s.logits.ptr, words)?;
-                        if prob < min_p { break; }
-                        best
+                if let Some(pr) = probs.as_deref_mut() {
+                    let (best, prob) = self.argmax_prob_first(self.s.logits.ptr, words)?;
+                    // Same min-p window as the default drafter, so confidence collection adds
+                    // no extra draft cost; the calibrated controller chooses within this window.
+                    if i > 0 {
+                        if let Some(min_p) = draft_min_p() {
+                            if prob < min_p { break; }
+                        }
                     }
-                    None => self.argmax_first(self.s.logits.ptr, words)?,
+                    pr.push(prob);
+                    best
+                } else {
+                    match min_p {
+                        Some(min_p) => {
+                            let (best, prob) = self.argmax_prob_first(self.s.logits.ptr, words)?;
+                            if prob < min_p { break; }
+                            best
+                        }
+                        None => self.argmax_first(self.s.logits.ptr, words)?,
+                    }
                 }
             } else {
                 self.s.logits.read(&mut logits)?;

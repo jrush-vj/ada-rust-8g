@@ -23,14 +23,114 @@ fn min_drafts() -> usize {
     *N.get_or_init(|| crate::flags::var("ADA_SPEC_MIN").and_then(|v| v.parse().ok()).unwrap_or(if crate::engine::hybrid::on() { 1usize } else { 0 }).min(3))
 }
 
+const CAL_BINS: usize = 12;
+
+#[derive(Clone, Copy, Default)]
+struct Bin {
+    right: f64,
+    seen: f64,
+}
+
+/// P115: per-draft-position calibration of the drafter's top probability to the chance that
+/// the main model keeps that draft when reached. Exponential decay (0.99) tracks drift.
+#[derive(Default)]
+struct Fit {
+    bins: [[Bin; CAL_BINS]; 3],
+}
+
+impl Fit {
+    fn bin(p: f32) -> usize {
+        ((f64::from(p).clamp(0.0, 1.0) * CAL_BINS as f64) as usize).min(CAL_BINS - 1)
+    }
+
+    /// Smoothed acceptance estimate: the raw probability is the prior (weight 2).
+    fn rate(&self, pos: usize, p: f32) -> f64 {
+        let p = f64::from(p).clamp(0.0, 1.0);
+        let b = Self::bin(p as f32);
+        let bin = self.bins[pos.min(2)][b];
+        (bin.right + 2.0 * p) / (bin.seen + 2.0)
+    }
+
+    fn observe(&mut self, pos: usize, p: f32, kept: bool) {
+        let b = Self::bin(p);
+        let bin = &mut self.bins[pos.min(2)][b];
+        bin.seen = bin.seen * 0.99 + 1.0;
+        bin.right = bin.right * 0.99 + if kept { 1.0 } else { 0.0 };
+    }
+}
+
 #[derive(Default)]
 pub struct Controller {
     arms: [Arm; 5],
     current: usize,
     steps: usize,
+    fit: Fit,
 }
 
 impl Controller {
+    /// Estimated cost of a step that verified `depth` drafts, from observed arm timings,
+    /// linearly extrapolated to arms not tried yet.
+    fn cost(&self, depth: usize) -> f64 {
+        if self.arms[depth].trials > 0 && self.arms[depth].ms > 0.0 {
+            return self.arms[depth].ms;
+        }
+        let known: Vec<(f64, f64)> = self.arms.iter().enumerate()
+            .filter(|(_, a)| a.trials > 0 && a.ms > 0.0)
+            .map(|(d, a)| (d as f64, a.ms)).collect();
+        if known.is_empty() { return 35.0 + 8.0 * depth as f64; }
+        let (x0, y0) = known[0];
+        let (x1, y1) = known[known.len() - 1];
+        let slope = if (x1 - x0).abs() > 0.5 && y1 > y0 {
+            ((y1 - y0) / (x1 - x0)).clamp(2.0, 20.0)
+        } else { 8.0 };
+        (y0 + slope * (depth as f64 - x0)).max(1.0)
+    }
+
+    /// True while the confidence controller still needs to try an arm or is due its
+    /// periodic revisit, so the caller should allow the full draft window.
+    pub fn probing(&self) -> bool {
+        (1..=3).any(|d| self.arms[d].trials < 3) || (self.steps > 0 && self.steps % 32 == 0)
+    }
+
+    /// P115: choose how many of the `probs.len()` already-drafted tokens to verify.
+    /// Expected tokens at depth d is 1 + sum_{j<d} prod_{i<=j} calibrated_rate(i, p_i);
+    /// score is expected tokens per estimated step ms. Explores each depth briefly and
+    /// revisits periodically, with the same 5% switch hysteresis as the cost controller.
+    pub fn choose_conf(&mut self, probs: &[f32], allow_plain: bool) -> usize {
+        let lo = if allow_plain { 0 } else { min_drafts() };
+        let hi = probs.len().min(3);
+        if hi <= lo { return hi; }
+        if let Some(d) = (lo..=hi).find(|&d| self.arms[d].trials < 3) {
+            return d;
+        }
+        if self.steps > 0 && self.steps % 32 == 0 {
+            return lo + (self.steps / 32) % (hi - lo + 1);
+        }
+        let mut expected = [1.0f64; 4];
+        let mut reach = 1.0f64;
+        for j in 0..hi {
+            reach *= self.fit.rate(j, probs[j]);
+            expected[j + 1] = expected[j] + reach;
+        }
+        let score = |c: &Self, d: usize| expected[d] / c.cost(d).max(0.001);
+        if self.current < lo || self.current > hi { self.current = lo; }
+        let best = (lo..=hi).max_by(|&a, &b| score(self, a).total_cmp(&score(self, b))).unwrap();
+        if score(self, best) > 1.05 * score(self, self.current) {
+            self.current = best;
+        }
+        self.current
+    }
+
+    /// Observe a calibrated step: `probs[j]` is the drafter's top probability for draft j.
+    /// Only drafts actually tried (up to and including the first rejected one) say anything
+    /// about that position's acceptance.
+    pub fn observe_conf(&mut self, arm: usize, accepted: usize, ms: f64, misses: u64, context: usize, probs: &[f32]) {
+        self.observe(arm, accepted, ms, misses, context);
+        let tried = arm.min(accepted + 1).min(probs.len());
+        for (j, &p) in probs.iter().enumerate().take(tried) {
+            self.fit.observe(j, p, j < accepted);
+        }
+    }
     // Pool evidence by draft position across depths. A depth-one check
     // says nothing about the second draft. Keep timings depth-specific.
     fn budget_rate(&self, depth: usize) -> f64 {
@@ -312,6 +412,27 @@ mod tests {
         assert_eq!(l.predict(&h,4,1,9), [5]);
         assert!(l.predict(&h,7,3,9).is_empty());
     }
+}
+
+#[test]
+fn confidence_controller_calibrates_and_picks_depth() {
+    let mut c = Controller::default();
+    for d in 1..=3 { c.observe(d, d, 20.0 + 5.0 * d as f64, 0, 0); }
+    for d in 1..=3 { c.observe_conf(d, 0, 30.0, 0, 0, &[0.2, 0.2, 0.2]); }
+    assert!((c.fit.rate(1, 0.2) - 0.2).abs() < 1e-6, "positions after the first rejection are not observed");
+    assert!(c.fit.rate(0, 0.2) < 0.2);
+    for _ in 0..8 { c.observe_conf(3, 3, 35.0, 0, 0, &[0.9, 0.9, 0.9]); }
+    assert!(c.fit.rate(2, 0.9) > 0.85);
+    let mut low = Controller::default();
+    let mut high = Controller::default();
+    for _ in 0..3 {
+        for d in 1..=3 {
+            low.observe(d, 0, 20.0 + 20.0 * d as f64, 0, 0);
+            high.observe(d, d, 20.0 + 5.0 * d as f64, 0, 0);
+        }
+    }
+    assert_eq!(low.choose_conf(&[0.02, 0.02, 0.02], false), 1);
+    assert_eq!(high.choose_conf(&[0.99, 0.99, 0.99], false), 3);
 }
 
 #[test]
