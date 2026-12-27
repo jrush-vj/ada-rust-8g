@@ -157,8 +157,13 @@ fn stop_across_tokens() {
     assert!(Stops::parse(&json!([""])).is_err());
 }
 
+fn model_name(engine: &Engine) -> &'static str {
+    if engine.plain { "qwen3.6-ada" } else { "qwen4-ada" }
+}
+
 fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
     let v: Value = serde_json::from_slice(body)?;
+    let base = model_name(engine);
     let _live = crate::run::Serving::begin();
     let (ids, spans) = chat_tokens(engine, vision, tokenizer, &messages(&v)?)?;
     if ids.len() + 1 >= engine.context {
@@ -168,9 +173,9 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         max_tokens: v["max_tokens"].as_u64().or(v["max_completion_tokens"].as_u64()).unwrap_or(1024) as usize,
         temperature: v["temperature"].as_f64().unwrap_or(0.7) as f32,
         top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
-        // "qwen4-ada-mtp": the same model, drafting with its MTP layer
+        // "<model>-mtp": the same model, drafting with its MTP layer
         mtp: v["model"].as_str().is_some_and(|m| {
-            if engine.mtp.is_some() { m.ends_with("-mtp") } else { m == "qwen4-ada-copy" }
+            if engine.mtp.is_some() { m.ends_with("-mtp") } else { m == format!("{base}-copy") }
         }),
     };
     let mut stops = Stops::parse(&v["stop"])?;
@@ -182,13 +187,13 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         text.push_str(&stops.pending);
         let finish = if stops.matched || stats.eos { "stop" } else { "length" };
         return reply(stream, "200 OK", &json!({
-            "object": "chat.completion", "model": "qwen4-ada",
+            "object": "chat.completion", "model": base,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
             "usage": usage(&stats), "timings": timings(&stats),
         }));
     }
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-    let chunk = |delta: Value, finish: Value| json!({"object": "chat.completion.chunk", "model": "qwen4-ada", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    let chunk = |delta: Value, finish: Value| json!({"object": "chat.completion.chunk", "model": base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let mut gone = false;
     let mut send = |t: &str| {
         // A client that hangs up ends the generation.
@@ -213,13 +218,14 @@ fn handle(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, m
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     let r = read_request(&stream)?;
     match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok", "service": "ada", "model": "qwen4-ada", "max_context": engine.context})),
+        ("GET", "/health") => reply(&mut stream, "200 OK", &json!({"status": "ok", "service": "ada", "model": model_name(engine), "max_context": engine.context})),
         ("GET", "/v1/models") => {
-            let mut data = vec![json!({"id": "qwen4-ada", "object": "model"})];
+            let base = model_name(engine);
+            let mut data = vec![json!({"id": base, "object": "model"})];
             if engine.mtp.is_some() {
-                data.push(json!({"id": "qwen4-ada-mtp", "object": "model"}));
+                data.push(json!({"id": format!("{base}-mtp"), "object": "model"}));
             } else if engine.verifier.is_some() {
-                data.push(json!({"id": "qwen4-ada-copy", "object": "model"}));
+                data.push(json!({"id": format!("{base}-copy"), "object": "model"}));
             }
             reply(&mut stream, "200 OK", &json!({"object": "list", "data": data}))
         }
