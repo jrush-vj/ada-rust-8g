@@ -126,8 +126,9 @@ fn hash(bytes: &[u8]) -> u64 {
 /// `tokenizer.encode(&chat_prompt(..))`.
 pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, tokenizer: &Tokenizer, messages: &[(String, Vec<Part>)]) -> Res<(Vec<u32>, Vec<ImageSpan>)> {
     let image_id = engine.model.int("qwen4exp.ple.image_token_id").ok().map(|v| v as u32);
+    let thinking = engine.plain && !crate::flags::is("ADA_THINKING", "0");
     let (mut ids, mut spans) = (Vec::new(), Vec::new());
-    let mut text = String::from(EFFORT_OFF);
+    let mut text = if thinking { String::new() } else { String::from(EFFORT_OFF) };
     for (role, parts) in messages {
         let (head, tail) = turn(role);
         text += &head;
@@ -161,7 +162,7 @@ pub fn chat_tokens(engine: &mut Engine, vision: Option<&crate::vision::Vision>, 
         }
         text += tail;
     }
-    text += REPLY;
+    text += if thinking { REPLY_THINK } else { REPLY };
     ids.extend(tokenizer.encode(&text)?);
     Ok((ids, spans))
 }
@@ -654,20 +655,27 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
 
 /// Qwen's chat format with thinking switched off.
 pub fn chat_prompt(messages: &[(String, String)]) -> String {
-    let mut p = String::from(EFFORT_OFF);
+    chat_prompt_for(false, messages)
+}
+
+pub fn chat_prompt_for(thinking: bool, messages: &[(String, String)]) -> String {
+    let mut p = if thinking { String::new() } else { String::from(EFFORT_OFF) };
     for (role, content) in messages {
         let (head, tail) = turn(role);
         p += &head;
         p += if role == "assistant" { content.trim() } else { content };
         p += tail;
     }
-    p + REPLY
+    p + if thinking { REPLY_THINK } else { REPLY }
 }
 
 /// The model's own template (tokenizer.chat_template) with thinking off begins with this system line ...
 const EFFORT_OFF: &str = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
 /// ... and ends with the reply's header, its think block already closed.
 const REPLY: &str = "<|im_start|>assistant\n<think></think>";
+
+/// Qwen3.6 thinking-on reply header: the model writes its reasoning before closing the block.
+const REPLY_THINK: &str = "<|im_start|>assistant\n\x3cthink\x3e\n";
 
 /// The text before and after a message's content in that template.
 fn turn(role: &str) -> (String, &'static str) {
@@ -687,7 +695,8 @@ pub fn run_prompt(path: &str, prompt: &str, o: &Options, raw: bool, pictures: &[
     let mut engine = Engine::load(&gpu, &model, context(), cache_bytes())?;
     eprintln!("model loaded in {:.1} s; expert cache {} slots", start.elapsed().as_secs_f64(), engine.cache.slots());
     let (ids, spans) = if pictures.is_empty() {
-        let text = if raw { prompt.to_string() } else { chat_prompt(&[("user".into(), prompt.into())]) };
+        let thinking = engine.plain && !crate::flags::is("ADA_THINKING", "0");
+        let text = if raw { prompt.to_string() } else { chat_prompt_for(thinking, &[("user".into(), prompt.into())]) };
         (tokenizer.encode(&text)?, Vec::new())
     } else {
         let path = crate::vision::Vision::path().ok_or("set ADA_MMPROJ to the mmproj file to read pictures")?;

@@ -157,6 +157,52 @@ fn stop_across_tokens() {
     assert!(Stops::parse(&json!([""])).is_err());
 }
 
+const THINK_END: &str = r"</think>";
+
+/// Splits a Qwen3.6 reply at `</think>` into reasoning_content before it and content after it.
+struct ThinkSplit {
+    active: bool,
+    pending: String,
+}
+
+impl ThinkSplit {
+    fn new(active: bool) -> Self {
+        Self { active, pending: String::new() }
+    }
+
+    fn push(&mut self, piece: &str, emit: &mut impl FnMut(bool, &str) -> bool) -> bool {
+        if !self.active { return emit(false, piece); }
+        self.pending.push_str(piece);
+        if let Some(i) = self.pending.find(THINK_END) {
+            let before = self.pending[..i].to_string();
+            let after = self.pending[i + THINK_END.len()..].to_string();
+            self.pending.clear();
+            self.active = false;
+            let ok = before.is_empty() || emit(true, &before);
+            return ok && (after.is_empty() || emit(false, &after));
+        }
+        let cut = self.pending.char_indices().find(|(i, _)| THINK_END.starts_with(&self.pending[*i..]))
+            .map_or(self.pending.len(), |(i, _)| i);
+        let ok = cut == 0 || emit(true, &self.pending[..cut]);
+        self.pending.drain(..cut);
+        ok
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(bool, &str) -> bool) -> bool {
+        if self.pending.is_empty() { return true; }
+        let rest = std::mem::take(&mut self.pending);
+        emit(self.active, &rest)
+    }
+}
+
+fn split_think(text: &str, active: bool) -> (&str, &str) {
+    if !active { return ("", text); }
+    match text.find(THINK_END) {
+        Some(i) => (&text[..i], &text[i + THINK_END.len()..]),
+        None => (text, ""),
+    }
+}
+
 fn model_name(engine: &Engine) -> &'static str {
     if engine.plain { "qwen3.6-ada" } else { "qwen4-ada" }
 }
@@ -164,6 +210,7 @@ fn model_name(engine: &Engine) -> &'static str {
 fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, stream: &mut TcpStream, body: &[u8]) -> Res<()> {
     let v: Value = serde_json::from_slice(body)?;
     let base = model_name(engine);
+    let thinking = engine.plain && !crate::flags::is("ADA_THINKING", "0");
     let _live = crate::run::Serving::begin();
     let (ids, spans) = chat_tokens(engine, vision, tokenizer, &messages(&v)?)?;
     if ids.len() + 1 >= engine.context {
@@ -186,25 +233,36 @@ fn chat(engine: &mut Engine, vision: Option<&Vision>, tokenizer: &Tokenizer, str
         let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| stops.push(t, &mut append))?;
         text.push_str(&stops.pending);
         let finish = if stops.matched || stats.eos { "stop" } else { "length" };
+        let (reasoning, content) = split_think(&text, thinking);
+        let mut message = json!({"role": "assistant", "content": content});
+        if !reasoning.is_empty() {
+            message["reasoning_content"] = json!(reasoning);
+        }
         return reply(stream, "200 OK", &json!({
             "object": "chat.completion", "model": base,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": usage(&stats), "timings": timings(&stats),
         }));
     }
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
     let chunk = |delta: Value, finish: Value| json!({"object": "chat.completion.chunk", "model": base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-    let mut gone = false;
-    let mut send = |t: &str| {
+    let gone = std::cell::Cell::new(false);
+    let mut emit_think = |is_reasoning: bool, t: &str| {
+        let delta = if is_reasoning { json!({"reasoning_content": t}) } else { json!({"content": t}) };
         // A client that hangs up ends the generation.
-        gone = write!(stream, "data: {}\n\n", chunk(json!({"content": t}), Value::Null)).and_then(|_| stream.flush()).is_err();
-        !gone
+        let err = write!(stream, "data: {}\n\n", chunk(delta, Value::Null)).and_then(|_| stream.flush()).is_err();
+        if err { gone.set(true); }
+        !err
     };
-    let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| stops.push(t, &mut send))?;
-    if !stops.pending.is_empty() && !gone {
-        write!(stream, "data: {}\n\n", chunk(json!({"content": stops.pending}), Value::Null))?;
+    let mut think = ThinkSplit::new(thinking);
+    let stats = generate_with(engine, tokenizer, &ids, spans, &o, &mut |t| {
+        stops.push(t, &mut |visible| think.push(visible, &mut emit_think))
+    })?;
+    if !stops.pending.is_empty() {
+        let _ = think.push(&stops.pending, &mut emit_think);
     }
-    if !gone {
+    let _ = think.finish(&mut emit_think);
+    if !gone.get() {
         let mut last = chunk(json!({}), json!(if stops.matched || stats.eos { "stop" } else { "length" }));
         last["usage"] = usage(&stats);
         last["timings"] = timings(&stats);
