@@ -339,6 +339,12 @@ pub struct Snapshot {
     /// buffer exactly as read from disk (loading copies nothing).
     data: std::sync::Arc<Vec<u8>>,
     ranges: Vec<(usize, usize)>,
+    /// P112: host KV tier slices (keys, values per attention layer, in layer order) when the snapshot is longer than
+    /// the GPU window. Empty for window-bounded snapshots, which rebuild the tier from the ring on restore.
+    host: Vec<(usize, usize)>,
+    /// P112: a snapshot longer than the GPU window is streamed to this file instead of kept in RAM (`ranges` and
+    /// `host` are offsets in it), then read back part by part on restore.
+    file: Option<(std::path::PathBuf, usize)>,
     mpos: Vec<[i32; 3]>,
     pos_next: i32,
 }
@@ -1094,15 +1100,84 @@ impl<'g> Engine<'g> {
     }
 
     /// The state now, for `restore`.
+    /// P112: ADA_LONG_PREFIX=1 allows prompt-prefix snapshots longer than the GPU window. They also hold the host KV
+    /// tier (q8 rows for every position), so restore can continue an exact extended prompt without a full prefill.
+    fn long_prefix() -> bool {
+        crate::flags::has("ADA_LONG_PREFIX")
+    }
+
+    /// Host KV tier buffers a long snapshot at `pos` holds, in restore order (keys, values per attention layer, main
+    /// layers then the draft layer when it has the indexer). Fails for configurations whose host tier is a paged cache.
+    fn host_tier_sources(&self, pos: usize) -> Res<Vec<(*const u8, usize)>> {
+        let mut out = Vec::new();
+        if pos <= self.window { return Ok(out); }
+        if pos > self.context { return Err("snapshot exceeds the context".into()); }
+        let mut push = |h: &HostKv| -> Res<()> {
+            if h.pages.is_some() { return Err("long snapshots need the far cache (ADA_KV_PAGES off)".into()); }
+            out.push((h._keys.as_ptr(), h._keys.len()));
+            out.push((h._values.as_ptr(), h._values.len()));
+            Ok(())
+        };
+        for l in &self.layers {
+            if let Mix::Attention { host: Some(h), .. } = &l.mix { push(h)?; }
+        }
+        if let Some(m) = &self.mtp {
+            if let Mix::Attention { host: Some(h), qsa: Some(_), .. } = &m.mix { push(h)?; }
+        }
+        Ok(out)
+    }
+
     pub fn snapshot(&self) -> Res<Snapshot> {
         self.gpu.sync()?;
         let pos = self.tokens.len();
-        if pos > self.window {
+        if pos > self.context {
+            return Err("snapshot exceeds the context".into());
+        }
+        if pos > self.window && !Self::long_prefix() {
             return Err("a snapshot holds at most the GPU window of positions".into());
         }
         let parts = self.snapshot_parts(pos);
+        let sources = self.host_tier_sources(pos)?;
+        if pos > self.window {
+            use std::io::Write;
+            let path = saved_path(self.model, "longprefix");
+            let f = std::fs::File::create(&path).map_err(|e| format!("long prefix file: {e}"))?;
+            let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+            let mut buf = vec![0u8; 8 << 20];
+            let mut ranges = Vec::with_capacity(parts.len());
+            let mut at = 0;
+            for (m, n) in parts {
+                ranges.push((at, n));
+                let mut done = 0;
+                while done < n {
+                    let c = (n - done).min(buf.len());
+                    m.read_at(done, &mut buf[..c])?;
+                    w.write_all(&buf[..c]).map_err(|e| format!("long prefix file: {e}"))?;
+                    done += c;
+                }
+                at += n;
+            }
+            let mut host = Vec::with_capacity(sources.len());
+            for (src, n) in sources {
+                host.push((at, n));
+                let mut done = 0;
+                while done < n {
+                    let c = (n - done).min(buf.len());
+                    // SAFETY: the pinned host tier buffers live for the engine's lifetime and were filled before `gpu.sync()`.
+                    let s = unsafe { std::slice::from_raw_parts(src.add(done), c) };
+                    w.write_all(s).map_err(|e| format!("long prefix file: {e}"))?;
+                    done += c;
+                }
+                at += n;
+            }
+            w.flush().map_err(|e| format!("long prefix file: {e}"))?;
+            eprintln!("saved long prefix snapshot ({pos} tokens, {} MB) in {}", at >> 20, path.display());
+            return Ok(Snapshot { tokens: self.tokens.clone(), data: std::sync::Arc::new(Vec::new()), ranges, host, file: Some((path, at)), mpos: self.mpos_host.clone(), pos_next: self.pos_next });
+        }
         // one buffer for all of it, each GPU buffer read straight into its place
-        let mut data = vec![0u8; parts.iter().map(|p| p.1).sum()];
+        let gpu_bytes: usize = parts.iter().map(|p| p.1).sum();
+        let host_bytes: usize = sources.iter().map(|p| p.1).sum();
+        let mut data = vec![0u8; gpu_bytes + host_bytes];
         let mut ranges = Vec::with_capacity(parts.len());
         let mut at = 0;
         for (m, n) in parts {
@@ -1110,12 +1185,21 @@ impl<'g> Engine<'g> {
             ranges.push((at, n));
             at += n;
         }
-        Ok(Snapshot { tokens: self.tokens.clone(), data: std::sync::Arc::new(data), ranges, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
+        let mut host = Vec::with_capacity(sources.len());
+        for (src, n) in sources {
+            // SAFETY: the pinned host tier buffers live for the engine's lifetime and were filled before `gpu.sync()`.
+            unsafe { std::ptr::copy_nonoverlapping(src, data[at..at + n].as_mut_ptr(), n); }
+            host.push((at, n));
+            at += n;
+        }
+        Ok(Snapshot { tokens: self.tokens.clone(), data: std::sync::Arc::new(data), ranges, host, file: None, mpos: self.mpos_host.clone(), pos_next: self.pos_next })
     }
 
     /// What a snapshot at `pos` positions holds, in order: each GPU buffer and how many of its bytes.
     fn snapshot_parts(&self, pos: usize) -> Vec<(&Mem, usize)> {
         let mut parts: Vec<(&Mem, usize)> = Vec::new();
+        // A long snapshot copies the whole KV ring (all `window` rows); shorter ones only the rows in use.
+        let kv = |m: &Mem| if pos <= self.window { pos * 1024 } else { m.bytes };
         for l in &self.layers {
             match &l.mix {
                 Mix::Delta { history, state, .. } => {
@@ -1123,8 +1207,8 @@ impl<'g> Engine<'g> {
                     parts.push((state, state.bytes));
                 }
                 Mix::Attention { keys, values, qsa, .. } => {
-                    parts.push((keys, pos * 512 * 2));
-                    parts.push((values, pos * 512 * 2));
+                    parts.push((keys, kv(keys)));
+                    parts.push((values, kv(values)));
                     if let Some(x) = qsa {
                         parts.push((&x.ring, x.ring.bytes));
                         parts.push((&x.pooled, pos / QSA_POOL * 128 * 2));
@@ -1138,8 +1222,8 @@ impl<'g> Engine<'g> {
         if let Some(m) = &self.mtp {
             parts.push((&m.h_prev, m.h_prev.bytes));
             if let Mix::Attention { keys, values, qsa: Some(x), .. } = &m.mix {
-                parts.push((keys, pos * 1024));
-                parts.push((values, pos * 1024));
+                parts.push((keys, kv(keys)));
+                parts.push((values, kv(values)));
                 parts.push((&x.ring, x.ring.bytes));
                 parts.push((&x.pooled, pos / QSA_POOL * 256));
             }
@@ -1194,7 +1278,7 @@ impl<'g> Engine<'g> {
         let mpos: Vec<[i32; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let ranges = l.parts[2..].to_vec();
         let mb = l.bytes.len() >> 20;
-        self.saved = Some(Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, mpos, pos_next: pos_next as i64 as i32 });
+        self.saved = Some(Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, host: Vec::new(), file: None, mpos, pos_next: pos_next as i64 as i32 });
         eprintln!("loaded the saved system-prompt state ({n} tokens, {mb} MB) in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
         true
     }
@@ -1252,7 +1336,7 @@ impl<'g> Engine<'g> {
         let logits: Vec<f32> = lg.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         let ranges = l.parts[3..].to_vec();
         let mb = l.bytes.len() >> 20;
-        self.prefix = Some((Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, mpos, pos_next }, logits));
+        self.prefix = Some((Snapshot { tokens, data: std::sync::Arc::new(l.bytes), ranges, host: Vec::new(), file: None, mpos, pos_next }, logits));
         eprintln!("loaded persisted prefix ({n} tokens, {mb} MB)");
         true
     }
@@ -1260,6 +1344,7 @@ impl<'g> Engine<'g> {
     /// P77: write the one in-memory prefix (state and next-token logits) to the explicitly configured private file.
     fn save_persisted_prefix(&self, s: &Snapshot, logits: &[f32]) {
         let Some(path) = prefix_path() else { return };
+        if s.file.is_some() { return; }
         let id = crate::saved::identity(&self.model.paths);
         let words = [s.tokens.len() as u64, s.pos_next as i64 as u64, s.mpos.len() as u64, logits.len() as u64];
         let tokens: Vec<u8> = s.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -1278,12 +1363,19 @@ impl<'g> Engine<'g> {
     pub fn save_prefix(&mut self, logits: &[f32]) {
         if crate::flags::is("ADA_PREFIX_REUSE", "0") || !self.images.is_empty() { return; }
         let n = self.tokens.len();
-        if n < 1024 || n > self.window { return; }
+        if n < 1024 || n > self.context { return; }
+        if n > self.window && !Self::long_prefix() { return; }
         if let Some((s, _)) = &self.prefix {
             if s.tokens == self.tokens { return; }
         }
-        let bytes: usize = self.snapshot_parts(n).iter().map(|p| p.1).sum();
-        if available_ram() < bytes.saturating_add(768 << 20) { return; }
+        let mut bytes: usize = self.snapshot_parts(n).iter().map(|p| p.1).sum();
+        if n > self.window {
+            match self.host_tier_sources(n) {
+                Ok(v) => bytes = bytes.saturating_add(v.iter().map(|p| p.1).sum()),
+                Err(_) => return,
+            }
+        }
+        if n <= self.window && available_ram() < bytes.saturating_add(768 << 20) { return; }
         if let Ok(s) = self.snapshot() {
             self.save_persisted_prefix(&s, logits);
             self.prefix = Some((s, logits.to_vec()));
@@ -1299,21 +1391,53 @@ impl<'g> Engine<'g> {
     /// P24: restore the saved prefix state and return its next-token logits.
     pub fn restore_prefix(&mut self) -> Res<Vec<f32>> {
         let Some((s, l)) = self.prefix.take() else { return Err("no saved prefix".into()); };
-        let r = self.restore(&s);
-        let out = l.clone();
-        self.prefix = Some((s, l));
-        r?;
-        Ok(out)
+        match self.restore(&s) {
+            Ok(()) => {
+                self.prefix = Some((s, l.clone()));
+                Ok(l)
+            }
+            Err(e) => {
+                // Incompatible state: drop the prefix; the caller resets and does a full prefill.
+                self.prefix = None;
+                Err(e)
+            }
+        }
     }
 
     /// Puts back the state of a `snapshot`.
     pub fn restore(&mut self, s: &Snapshot) -> Res<()> {
         self.df_reset();
         self.end_prompt();
-        self.kv_need(s.tokens.len())?;
+        let n = s.tokens.len();
+        if n > self.context {
+            return Err("snapshot exceeds the context".into());
+        }
+        let with_host = !s.host.is_empty();
+        if n > self.window && (!with_host || s.host.len() != self.host_tier_sources(n)?.len()) {
+            return Err("snapshot does not hold the host KV tier".into());
+        }
+        if with_host {
+            // The host tier is written from the CPU: wait for the previous request's kernels to finish first.
+            self.gpu.sync()?;
+        }
+        if let Some((path, _)) = &s.file {
+            return self.restore_file(s, path);
+        }
+        self.kv_need(n)?;
         self.forget_far()?;
-        let mut parts = s.ranges.iter().map(|&(o, n)| &s.data[o..o + n]);
+        let mut parts = s.ranges.iter().map(|&(o, len)| &s.data[o..o + len]);
+        let mut host_parts = s.host.iter().map(|&(o, len)| &s.data[o..o + len]);
         let mut next = || parts.next().ok_or("snapshot does not fit this engine");
+        let mut next_host = || -> Res<&[u8]> {
+            if !with_host { return Err("snapshot does not hold the host KV tier".into()); }
+            host_parts.next().ok_or("snapshot does not hold the host KV tier".into())
+        };
+        let write_host = |dst: &Pinned, src: &[u8]| -> Res<()> {
+            if src.len() != dst.len() { return Err("host KV tier slice does not fit this engine".into()); }
+            // SAFETY: source and pinned destination do not overlap; the GPU is idle between requests here.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr() as *mut u8, src.len()); }
+            Ok(())
+        };
         for l in &self.layers {
             match &l.mix {
                 Mix::Delta { history, state, .. } => {
@@ -1324,8 +1448,12 @@ impl<'g> Engine<'g> {
                     keys.write(0, next()?)?;
                     values.write(0, next()?)?;
                     if let Some(h) = host {
-                        let n = s.tokens.len();
-                        self.run("kv_ring_to_host", (n * 4).div_ceil(4).max(1), 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::I32(n as i32)])?;
+                        if with_host {
+                            write_host(&h._keys, next_host()?)?;
+                            write_host(&h._values, next_host()?)?;
+                        } else {
+                            self.run("kv_ring_to_host", (n * 4).div_ceil(4).max(1), 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr), Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::I32(n as i32)])?;
+                        }
                     }
                     if let Some(x) = qsa {
                         x.ring.write(0, next()?)?;
@@ -1347,11 +1475,115 @@ impl<'g> Engine<'g> {
                 if let Some(h) = host {
                     h.tags.clear()?;
                     h.claim.clear()?;
-                    let n = s.tokens.len();
-                    self.run("kv_ring_to_host", n.max(1), 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr),
-                        Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::I32(n as i32)])?;
+                    if with_host {
+                        write_host(&h._keys, next_host()?)?;
+                        write_host(&h._values, next_host()?)?;
+                    } else {
+                        self.run("kv_ring_to_host", n.max(1), 128, &[Arg::Ptr(keys.ptr), Arg::Ptr(values.ptr),
+                            Arg::Ptr(h.k), Arg::Ptr(h.v), Arg::I32(n as i32)])?;
+                    }
                 }
             }
+        }
+        if with_host && (parts.next().is_some() || host_parts.next().is_some()) {
+            return Err("snapshot does not fit this engine".into());
+        }
+        self.tokens = s.tokens.clone();
+        self.images.clear();
+        self.mpos_host = s.mpos.clone();
+        self.pos_next = s.pos_next;
+        let flat: Vec<i32> = self.mpos_host.iter().flatten().copied().collect();
+        self.mpos.write(0, &flat)
+    }
+
+    /// P112: restore a long snapshot from its streamed file, part by part into the GPU buffers and the pinned host
+    /// KV tier, so no snapshot-sized allocation is needed in RAM.
+    fn restore_file(&mut self, s: &Snapshot, path: &std::path::Path) -> Res<()> {
+        use std::os::unix::fs::FileExt;
+        self.gpu.sync()?;
+        let n = s.tokens.len();
+        self.kv_need(n)?;
+        self.forget_far()?;
+        let f = std::fs::File::open(path).map_err(|e| format!("long prefix file: {e}"))?;
+        let mut buf = vec![0u8; 8 << 20];
+        let read_gpu = |(off, len): (usize, usize), m: &Mem, buf: &mut [u8]| -> Res<()> {
+            let mut done = 0;
+            while done < len {
+                let c = (len - done).min(buf.len());
+                f.read_exact_at(&mut buf[..c], (off + done) as u64).map_err(|e| format!("long prefix file: {e}"))?;
+                m.write(done, &buf[..c])?;
+                done += c;
+            }
+            Ok(())
+        };
+        let read_host = |(off, len): (usize, usize), dst: &Pinned, buf: &mut [u8]| -> Res<()> {
+            if len != dst.len() { return Err("host KV tier slice does not fit this engine".into()); }
+            let dst = dst.as_ptr() as *mut u8;
+            let mut done = 0;
+            while done < len {
+                let c = (len - done).min(buf.len());
+                f.read_exact_at(&mut buf[..c], (off + done) as u64).map_err(|e| format!("long prefix file: {e}"))?;
+                // SAFETY: `done + c <= dst.len()` and the source is a separate buffer.
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(done), c); }
+                done += c;
+            }
+            Ok(())
+        };
+        let (mut gi, mut hi) = (0usize, 0usize);
+        macro_rules! gpu_part {
+            ($m:expr) => {{
+                let r = *s.ranges.get(gi).ok_or("snapshot does not fit this engine")?;
+                gi += 1;
+                read_gpu(r, $m, &mut buf)?;
+            }};
+        }
+        macro_rules! host_part {
+            ($m:expr) => {{
+                let r = *s.host.get(hi).ok_or("snapshot does not hold the host KV tier")?;
+                hi += 1;
+                read_host(r, $m, &mut buf)?;
+            }};
+        }
+        for l in &self.layers {
+            match &l.mix {
+                Mix::Delta { history, state, .. } => {
+                    gpu_part!(history);
+                    gpu_part!(state);
+                }
+                Mix::Attention { keys, values, host, qsa, .. } => {
+                    gpu_part!(keys);
+                    gpu_part!(values);
+                    if let Some(h) = host {
+                        host_part!(&h._keys);
+                        host_part!(&h._values);
+                    }
+                    if let Some(x) = qsa {
+                        gpu_part!(&x.ring);
+                        gpu_part!(&x.pooled);
+                    }
+                }
+            }
+            if let Some(p) = &l.ple {
+                gpu_part!(&p.history);
+            }
+        }
+        if let Some(m) = &self.mtp {
+            gpu_part!(&m.h_prev);
+            if let Mix::Attention { keys, values, host, qsa: Some(x), .. } = &m.mix {
+                gpu_part!(keys);
+                gpu_part!(values);
+                gpu_part!(&x.ring);
+                gpu_part!(&x.pooled);
+                if let Some(h) = host {
+                    h.tags.clear()?;
+                    h.claim.clear()?;
+                    host_part!(&h._keys);
+                    host_part!(&h._values);
+                }
+            }
+        }
+        if gi != s.ranges.len() || hi != s.host.len() {
+            return Err("snapshot does not fit this engine".into());
         }
         self.tokens = s.tokens.clone();
         self.images.clear();

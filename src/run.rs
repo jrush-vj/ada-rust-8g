@@ -202,18 +202,30 @@ fn generate_inner(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &[u32], im
     // need a full staging buffer even when it contains only a few tokens.
     engine.end_prompt();
     let draft_valid = engine.mtp.as_ref().is_none_or(|m| m.valid);
-    let keep = engine.tokens.len();
+    let mut keep = engine.tokens.len();
     let snapshots = !crate::flags::has("ADA_NO_SNAPSHOT");
     let fed = |list: &[ImageSpan]| -> Vec<(usize, u64)> { list.iter().filter(|s| s.start < keep).map(|s| (s.start, s.hash)).collect() };
     let same_pictures = fed(&engine.images) == fed(&images);
     let mut images = images;
-    // P24: a saved prompt prefix (exact repeat or extension) beats conversation and system-prompt restoration.
-    let prefix_match = if snapshots && images.is_empty() { engine.prefix_match(prompt) } else { None };
+    // P24/P112: a saved prompt prefix (exact repeat or extension) beats conversation and system-prompt restoration.
+    let mut prefix_match = if snapshots && images.is_empty() { engine.prefix_match(prompt) } else { None };
     let mut prefix_logits = None;
     if let Some(m) = prefix_match {
-        prefix_logits = Some(engine.restore_prefix()?);
-        eprintln!("prefix reuse: {m} prompt tokens restored");
-    } else {
+        match engine.restore_prefix() {
+            Ok(l) => {
+                prefix_logits = Some(l);
+                eprintln!("prefix reuse: {m} prompt tokens restored");
+            }
+            Err(e) => {
+                // Incompatible state: fall back to a full prefill from a clean engine.
+                eprintln!("prefix reuse rejected ({e}); full prefill");
+                prefix_match = None;
+                engine.reset()?;
+                keep = 0;
+            }
+        }
+    }
+    if prefix_match.is_none() {
         // How much of the prompt the saved system-prompt state already holds: when it holds more than the engine (an
         // empty engine after a start or a reset continues every prompt), restoring it beats continuing.
         let saved_len = engine.saved.as_ref()
